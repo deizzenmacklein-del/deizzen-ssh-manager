@@ -186,11 +186,24 @@ def state_dir(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def paths(state_dir: Path) -> Paths:
+def utmp_file(state_dir: Path) -> Path:
+    """The session records ``pam_limits`` counts logins in.
+
+    Tests create their own file so a limit is judged on PAM configuration alone,
+    not on whether the machine running the tests happens to have ``/run/utmp``.
+    """
+    path = state_dir / "utmp"
+    path.touch()
+    return path
+
+
+@pytest.fixture
+def paths(state_dir: Path, utmp_file: Path) -> Paths:
     return Paths(
         config_file=state_dir / "deizzen.yaml",
         state_dir=state_dir,
         log_dir=state_dir / "log",
+        utmp_file=utmp_file,
     )
 
 

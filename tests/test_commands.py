@@ -40,12 +40,15 @@ def context(
     pam_dir = tmp_path / "pam.d"
     pam_dir.mkdir()
     (pam_dir / "sshd").write_text("session required pam_limits.so\n", encoding="utf-8")
+    utmp_file = tmp_path / "utmp"
+    utmp_file.touch()
     paths = Paths(
         config_file=config_file,
         state_dir=tmp_path / "state",
         log_dir=tmp_path / "log",
         limits_file=tmp_path / "limits.d" / "deizzen.conf",
         pam_dir=pam_dir,
+        utmp_file=utmp_file,
     )
     configured = Config(
         paths=paths,

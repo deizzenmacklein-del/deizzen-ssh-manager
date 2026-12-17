@@ -289,6 +289,13 @@ def limits_screen(context: AppContext, theme: Theme | None = None, width: int | 
                     ("Detail", support.detail),
                     ("Limits file", str(context.config.paths.limits_file)),
                     (
+                        "Counted",
+                        stream.dim(
+                            "login sessions with a terminal; a command run without one "
+                            "is not counted by pam_limits"
+                        ),
+                    ),
+                    (
                         "Accounts with a limit",
                         stream.value(str(sum(1 for row in rows if row[1] != "unlimited"))),
                     ),
@@ -344,10 +351,9 @@ def limits_screen(context: AppContext, theme: Theme | None = None, width: int | 
                     [
                         stream.yellow(
                             "DEIZZEN will refuse to create or change a connection limit "
-                            "until pam_limits.so is part of the sshd PAM session stack."
+                            "until this host can enforce one."
                         ),
-                        "Add this line to /etc/pam.d/sshd after backing it up:",
-                        "  session required pam_limits.so",
+                        *([f"{support.remedy}."] if support.remedy else []),
                         "Then re-run this screen (or 'deizzen diagnose').",
                         stream.dim(
                             "Writing a limit that no service reads would look like "

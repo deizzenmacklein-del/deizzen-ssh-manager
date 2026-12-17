@@ -128,4 +128,5 @@ def test_to_mapping_hides_nothing_secret_and_lists_settings(tmp_path: Path) -> N
         "sshd_config_path",
         "limits_file",
         "pam_dir",
+        "utmp_file",
     }

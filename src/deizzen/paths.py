@@ -23,6 +23,8 @@ DEFAULT_LOG_DIR = Path("/var/log/deizzen")
 #: DEIZZEN manages one marked block in this file. Other lines are preserved.
 DEFAULT_LIMITS_FILE = Path("/etc/security/limits.d/deizzen.conf")
 DEFAULT_PAM_DIR = Path("/etc/pam.d")
+#: Session records ``pam_limits`` counts logins in (systemd creates it at boot).
+DEFAULT_UTMP_FILE = Path("/run/utmp")
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,9 @@ class Paths:
     sshd_config: Path = field(default_factory=lambda: Path("/etc/ssh/sshd_config"))
     limits_file: Path = DEFAULT_LIMITS_FILE
     pam_dir: Path = DEFAULT_PAM_DIR
+    #: A missing session-records file means no limit is enforced, which is why
+    #: the enforcement check looks at it.
+    utmp_file: Path = DEFAULT_UTMP_FILE
 
     @property
     def database_file(self) -> Path:

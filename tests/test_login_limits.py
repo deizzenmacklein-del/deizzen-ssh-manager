@@ -22,6 +22,26 @@ session    required   pam_limits.so
 session    required   pam_unix.so
 """
 
+#: The real Ubuntu 22.04/24.04 ``openssh-server`` sshd stack, shortened to the
+#: lines that matter: a flat ``@include`` plus the package's own limits rule.
+PAM_SSH_UBUNTU = """\
+#%PAM-1.0
+@include common-auth
+account    required     pam_nologin.so
+@include common-account
+session    required     pam_loginuid.so
+@include common-session
+session    required     pam_limits.so
+"""
+
+#: The Red Hat style outer file: the include carries its own line type.
+PAM_SSH_REDHAT = """\
+#%PAM-1.0
+auth       substack     password-auth
+account    include      password-auth
+session    include      password-auth
+"""
+
 
 @pytest.fixture
 def pam_dir(tmp_path: Path) -> Path:
@@ -36,15 +56,23 @@ def limits_file(tmp_path: Path) -> Path:
     return tmp_path / "security" / "limits.d" / "deizzen.conf"
 
 
+def utmp_at(directory: Path) -> Path:
+    """Create the file ``pam_limits`` counts sessions in, inside ``directory``."""
+    path = directory / "utmp"
+    path.touch()
+    return path
+
+
 def store(limits_file: Path, pam_dir: Path, dry_run: bool = False) -> LoginLimitStore:
-    return LoginLimitStore(limits_file, pam_dir, dry_run=dry_run)
+    return LoginLimitStore(limits_file, pam_dir, dry_run=dry_run, utmp_file=utmp_at(pam_dir))
 
 
 class TestPamDetection:
     def test_direct_session_rule_counts(self, pam_dir: Path) -> None:
-        support = inspect_pam_limits(pam_dir)
+        support = inspect_pam_limits(pam_dir, utmp_at(pam_dir))
         assert support.enforced is True
         assert "pam_limits.so" in support.detail
+        assert support.remedy == ""
 
     def test_include_is_followed(self, tmp_path: Path) -> None:
         directory = tmp_path / "pam.d"
@@ -53,31 +81,93 @@ class TestPamDetection:
         (directory / "common-session").write_text(
             "session required pam_limits.so\n", encoding="utf-8"
         )
-        assert inspect_pam_limits(directory).enforced is True
+        assert inspect_pam_limits(directory, utmp_at(directory)).enforced is True
+
+    def test_ubuntu_shipped_stack_counts(self, tmp_path: Path) -> None:
+        directory = tmp_path / "pam.d"
+        directory.mkdir()
+        (directory / "sshd").write_text(PAM_SSH_UBUNTU, encoding="utf-8")
+        for name in ("common-auth", "common-account", "common-session"):
+            (directory / name).write_text("session required pam_unix.so\n", encoding="utf-8")
+        assert inspect_pam_limits(directory, utmp_at(directory)).enforced is True
+
+    def test_ubuntu_stack_without_the_limits_line_is_not_enforced(self, tmp_path: Path) -> None:
+        """``common-session`` does not carry pam_limits; the sshd file does."""
+        directory = tmp_path / "pam.d"
+        directory.mkdir()
+        (directory / "sshd").write_text(
+            PAM_SSH_UBUNTU.replace("session    required     pam_limits.so\n", ""),
+            encoding="utf-8",
+        )
+        (directory / "common-session").write_text(
+            "session required pam_unix.so\n", encoding="utf-8"
+        )
+        support = inspect_pam_limits(directory, utmp_at(directory))
+        assert support.enforced is False
+        assert "session required pam_limits.so" in support.remedy
+
+    def test_typed_include_is_followed(self, tmp_path: Path) -> None:
+        """Red Hat style: ``session include password-auth``."""
+        directory = tmp_path / "pam.d"
+        directory.mkdir()
+        (directory / "sshd").write_text(PAM_SSH_REDHAT, encoding="utf-8")
+        (directory / "password-auth").write_text(
+            "session     required      pam_limits.so\n", encoding="utf-8"
+        )
+        support = inspect_pam_limits(directory, utmp_at(directory))
+        assert support.enforced is True
+        assert "password-auth" in support.detail
+
+    def test_nested_typed_include_is_followed(self, tmp_path: Path) -> None:
+        directory = tmp_path / "pam.d"
+        directory.mkdir()
+        (directory / "sshd").write_text("session include postlogin\n", encoding="utf-8")
+        (directory / "postlogin").write_text("session include system-auth\n", encoding="utf-8")
+        (directory / "system-auth").write_text("session required pam_limits.so\n", encoding="utf-8")
+        assert inspect_pam_limits(directory, utmp_at(directory)).enforced is True
+
+    def test_a_non_session_typed_include_is_not_followed(self, tmp_path: Path) -> None:
+        """An ``account include`` cannot add a session rule."""
+        directory = tmp_path / "pam.d"
+        directory.mkdir()
+        (directory / "sshd").write_text("account include password-auth\n", encoding="utf-8")
+        (directory / "password-auth").write_text(
+            "session required pam_limits.so\n", encoding="utf-8"
+        )
+        assert inspect_pam_limits(directory, utmp_at(directory)).enforced is False
 
     def test_auth_rule_does_not_count(self, tmp_path: Path) -> None:
         directory = tmp_path / "pam.d"
         directory.mkdir()
         (directory / "sshd").write_text("auth required pam_limits.so\n", encoding="utf-8")
-        support = inspect_pam_limits(directory)
+        support = inspect_pam_limits(directory, utmp_at(directory))
         assert support.enforced is False
 
     def test_dash_session_rule_counts(self, tmp_path: Path) -> None:
         directory = tmp_path / "pam.d"
         directory.mkdir()
         (directory / "sshd").write_text("-session required pam_limits.so\n", encoding="utf-8")
-        assert inspect_pam_limits(directory).enforced is True
+        assert inspect_pam_limits(directory, utmp_at(directory)).enforced is True
 
     def test_commented_rule_does_not_count(self, tmp_path: Path) -> None:
         directory = tmp_path / "pam.d"
         directory.mkdir()
         (directory / "sshd").write_text("# session required pam_limits.so\n", encoding="utf-8")
-        assert inspect_pam_limits(directory).enforced is False
+        assert inspect_pam_limits(directory, utmp_at(directory)).enforced is False
+
+    def test_missing_session_records_are_not_enforcement(self, pam_dir: Path) -> None:
+        """pam_limits counts through utmp: without it the limit is not applied."""
+        missing = pam_dir / "no-such-utmp"
+        support = inspect_pam_limits(pam_dir, missing)
+        assert support.enforced is False
+        assert str(missing) in support.detail
+        assert str(missing) in support.remedy
 
     def test_missing_sshd_is_reported_not_assumed(self, tmp_path: Path) -> None:
-        support = inspect_pam_limits(tmp_path)
+        support = inspect_pam_limits(tmp_path, utmp_at(tmp_path))
         assert support.enforced is False
         assert "sshd" in support.detail
+        assert support.remedy
 
 
 class TestManagedBlock:

@@ -38,6 +38,7 @@ def installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: FakeHost
     pam_dir = state / "pam.d"
     pam_dir.mkdir()
     (pam_dir / "sshd").write_text("session required pam_limits.so\n", encoding="utf-8")
+    (pam_dir / "utmp").touch()
     config.write_text(
         "primary_domain: panel.example.com\n"
         "ssh_port: 22\n"
@@ -45,7 +46,8 @@ def installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: FakeHost
         "timezone: UTC\n"
         "environment: lab\n"
         f"limits_file: {state / 'limits.d' / 'deizzen.conf'}\n"
-        f"pam_dir: {pam_dir}\n",
+        f"pam_dir: {pam_dir}\n"
+        f"utmp_file: {pam_dir / 'utmp'}\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("DEIZZEN_CONFIG", str(config))

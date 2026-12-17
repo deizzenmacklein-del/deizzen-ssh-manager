@@ -20,14 +20,14 @@ row names the check that was run.
 
 | Item | Fact |
 | --- | --- |
-| Machine used for real-host testing | The development sandbox: **Amazon Linux 2023** (kernel 6.18), not Ubuntu |
-| Interpreter | Python 3.10.22 and 3.12.16 (the releases Ubuntu 22.04 and 24.04 ship) |
+| Machine used for real-host testing | **Amazon Linux 2023** (kernel 6.18) and real **Ubuntu 22.04.5** / **24.04.5** root filesystems from the official Ubuntu base images |
+| Interpreter | Python 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5), 3.10.22 and 3.12.16 (development) |
 | Real host, exercised with root | `useradd`, `chpasswd`, `chage`, `usermod`, `userdel` through DEIZZEN: create, renew, suspend, activate, password change, connection-limit write/remove, expiry revocation, delete |
-| Login limit enforcement | The marked limits block, its read-back and the PAM chain check were exercised; a real SSH login blocked by `maxlogins` was **not** run (no sshd/systemd PAM session in the sandbox) |
+| Login limit enforcement | Real `sshd` + `pam_limits` on all three hosts: limit 1 refused the second login (`There were too many logins for '<user>'`, exit 254), limit 2 refused the third, removal let it through. A host without `/run/utmp` enforces nothing, so DEIZZEN refuses to store a limit there |
 | Client connection formats | Checked against published HTTP Custom guides; **no Android client was driven** |
 | Real host, verified independently | `getent passwd`, `getent shadow`, `chage --list` after every step; `/home/<user>` gone after delete |
-| Simulated | systemd unit states, a real `sshd_config`, and Ubuntu-only file layouts (the sandbox has no systemd) |
-| Ubuntu 24.04 LTS | **Not tested.** No such machine was available |
+| Simulated | systemd unit states and the simulated host used by the test suite. The Ubuntu runs are userspace-only: no systemd, so service start/stop, timers and reboot recovery are unverified |
+| Ubuntu 22.04 / 24.04 LTS | **Tested** (22.04.5, 24.04.5 userspaces): full suite on the distro Python, `deizzen diagnose`, account lifecycle, live PAM-enforced login |
 | Ubuntu 22.04 LTS | **Not tested** |
 | Browser QA | Not applicable: the interface is a terminal application |
 
@@ -86,7 +86,7 @@ non-Ubuntu host as `WARN` for exactly this reason.
 | Online accounts / devices | `IMPLEMENTED AND VERIFIED` | `reports.render_sessions` from `who` |
 | Expired accounts | `IMPLEMENTED AND VERIFIED` | Filter over the account records |
 | Bandwidth usage | `PARTIALLY IMPLEMENTED` | Server-wide measured; per-account `not measured` |
-| Connection limits | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `login_limits.py` writes PAM `maxlogins`; the limits screen compares the record with the host. A live blocked login was not run, and stock Ubuntu may need `session required pam_limits.so` added to `/etc/pam.d/sshd`; DEIZZEN refuses the limit while it is missing |
+| Connection limits | `IMPLEMENTED AND VERIFIED` | `login_limits.py` writes PAM `maxlogins`; the limits screen compares the record with the host. Ubuntu 22.04/24.04 ship `session required pam_limits.so` in `/etc/pam.d/sshd`, and a real second login is refused while the limit is 1. It counts sessions with a terminal; see the limits screen and README |
 | Account history | `IMPLEMENTED AND VERIFIED` | `operations` and `audit_events` rendered by the log screen |
 | Pagination for large lists | `IMPLEMENTED AND VERIFIED` | 10 rows per page, `N`/`P`/`B`, tested with 12 accounts (`tests/test_menu.py`) |
 | `B` returns to the main menu | `IMPLEMENTED AND VERIFIED` | `InteractiveMenu._submenu` |
@@ -99,7 +99,7 @@ non-Ubuntu host as `WARN` for exactly this reason.
 | No application-specific password complexity rules | `IMPLEMENTED AND VERIFIED` | No length, repetition or username rule; only `:`, CR, LF, NUL and the 128 character ceiling are rejected. Weak choices produce a receipt warning (`tests/test_validation.py`) |
 | Expiry in days, date calculated | `IMPLEMENTED AND VERIFIED` | The menu and CLI accept days; `context.now` supplies the reference date, and the receipt prints both the period and the date |
 | Unlimited quota when 0 | `IMPLEMENTED AND VERIFIED` | `_quota_input` maps `0` to unlimited; `parse_quota` keeps "unlimited" explicit |
-| Maximum simultaneous connections | `IMPLEMENTED BUT NOT FULLY VERIFIED` | Stored in `accounts.max_connections`, written to the PAM block and refused when PAM cannot enforce it; live login enforcement not tested |
+| Maximum simultaneous connections | `IMPLEMENTED AND VERIFIED` | Stored in `accounts.max_connections`, written to the PAM block, refused when PAM cannot enforce it, and proven with real SSH logins (limit, boundary, removal) on Ubuntu 22.04.5, Ubuntu 24.04.5 and Amazon Linux 2023; interactive sessions only |
 | Never pass credentials through a shell | `IMPLEMENTED AND VERIFIED` | argv lists only; password on stdin |
 | Passwords protected from disclosure | `IMPLEMENTED AND VERIFIED` | Not in argv, logs, database or dry-run transcript; verified with `grep` over both log files |
 
@@ -205,11 +205,11 @@ DEIZZEN, and the screen says exactly that.
 | Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | Full suite run on 3.10.22 and 3.12.16 |
 | Lint, format, strict typing | `IMPLEMENTED AND VERIFIED` | `ruff check`, `ruff format --check`, `mypy --strict` |
 | SSH lifecycle on a real host | `IMPLEMENTED AND VERIFIED` | See the verification record |
-| Ubuntu 22.04 / 24.04 | `BLOCKED` | No machine available; must be run before any production use |
+| Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` for userspace work; booted-host behaviour (services, timers, reboot) remains `BLOCKED` |
 | Dashboard rendering tests | `IMPLEMENTED AND VERIFIED` | `tests/test_dashboard.py`, `tests/test_console.py` |
 | Login-limit file tests | `IMPLEMENTED AND VERIFIED` | `tests/test_login_limits.py`: PAM chain, atomic write, malformed block, external conflict, dry run, permissions |
 | Receipt/connection-format tests | `IMPLEMENTED AND VERIFIED` | `tests/test_dashboard.py`: quick field, both payloads, inactive relay warning, IPv6 bracket |
-| Connection-limit enforcement tests | `PARTIALLY IMPLEMENTED` | Provisioning rollback, DB restore, host/record comparison tested; a live PAM login was not |
+| Connection-limit enforcement tests | `IMPLEMENTED AND VERIFIED` | Provisioning rollback, DB restore, host/record comparison and PAM include styles tested; live enforcement proven with real SSH logins on Ubuntu 22.04.5, Ubuntu 24.04.5 and Amazon Linux 2023 |
 | Client compatibility tests | `BLOCKED` | No Android client or relay; documented in `docs/CLIENT_COMPATIBILITY.md` |
 | Traffic accounting tests | `IMPLEMENTED AND VERIFIED` | `tests/test_traffic.py` |
 | Session tests | `IMPLEMENTED AND VERIFIED` | `tests/test_sessions.py` |
@@ -236,7 +236,7 @@ DEIZZEN, and the screen says exactly that.
 | Phase | Status |
 | --- | --- |
 | 1 — Foundation and corrections | `IMPLEMENTED AND VERIFIED` for everything that does not need Ubuntu |
-| 2 — SSH account experience | `IMPLEMENTED BUT NOT FULLY VERIFIED` — credentials, expiry, receipts, formats, paging and PAM limits are in place; a real client connection and a live blocked login are open |
+| 2 — SSH account experience | `IMPLEMENTED BUT NOT FULLY VERIFIED` — credentials, expiry, receipts, formats, paging and PAM limits are in place and a live blocked login is proven; a real client connection is still open |
 | 3 — Domain and welcome messages | `PARTIALLY IMPLEMENTED` — domain change works; welcome message open |
 | 4 — Protocol integrations | `NOT IMPLEMENTED` (blocked on Xray) |
 | 5 — Bandwidth and connection monitoring | `PARTIALLY IMPLEMENTED` — server-wide accounting and sessions done; per-account accounting open |

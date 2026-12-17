@@ -28,7 +28,7 @@ configuration: SSH from `sshd_config` (or the `ssh_port` override), SSH-WS from
 
 | Format | Target client | Status | Evidence / limitation |
 | --- | --- | --- | --- |
-| `host:port@username:password` | HTTP Custom (Android) | **Documented format, not tested by DEIZZEN** | Multiple independent setup guides describe this exact field for HTTP Custom's SSH screen. DEIZZEN has not installed the app or completed a connection. |
+| `host:port@username:password` | HTTP Custom (Android) | **Documented format, not tested by DEIZZEN** | Independent setup guides (listed below) describe this exact field for HTTP Custom's SSH screen. The values DEIZZEN puts in it (host, port, username, password) were confirmed against a real SSH login; the app's own parsing path was not exercised. |
 | WebSocket payload with `[crlf]` | HTTP Custom (Android) | **Constructed, not tested** | The headers match published SSH-WS payload examples. It cannot work until the SSH-WebSocket relay exists and runs; the receipt marks it reference-only while the relay is inactive. |
 | `CONNECT host:port HTTP/1.1` + `Host: host:port` | Nginx / HTTP relay | **Constructed from the project specification, not tested** | No relay is implemented in this release, so no request can reach a server that accepts this form. |
 | Importable `.hc` profile | HTTP Custom | **Not offered** | No profile format has been verified. DEIZZEN does not generate one. |
@@ -41,13 +41,19 @@ The field shape was checked against published setup guides, not against the app:
 * LitronSSH, "Set up an SSH or SSH SSL account in HTTP Custom on Android":
   <https://litronssh.com/guides/http-custom-ssh-setup>
 * SSHSUPER tutorial: <https://sshsuper.net/tutorial>
+* SmartBuzzing, "How To Setup HTTP Custom With Free GLOBAL SSH Account", which
+  shows the app's SSH tab filled as `IP Address:Port@Username:Password`:
+  <https://smartbuzzing.com/setup-http-custom-with-free-global-ssh-account/>
 * VPN Configs, "How to Create HTTP Custom Config Files (.hc)":
   <https://www.vpnconfigs.com/guides/how-to-create-http-custom-config-files>
 
 These pages are third-party documentation. They are enough to say the shape is
 the one HTTP Custom users are told to enter; they are not proof that a DEIZZEN
 account connects. The Android app, its version and the network path would all
-need to be exercised for that.
+need to be exercised for that. What DEIZZEN did confirm on a real host is the
+content of the field: the printed port accepted an SSH login and the printed
+password authenticated it, so a failure to connect would point at the transport,
+not at the values.
 
 ## What would change a row to "tested"
 

@@ -189,7 +189,9 @@ def check_ssh_service(probe: ServiceProbe) -> Check:
 def check_login_limits(config: Config) -> list[Check]:
     """Is a stored simultaneous-login limit actually enforceable here?"""
     try:
-        store = LoginLimitStore(config.paths.limits_file, config.paths.pam_dir)
+        store = LoginLimitStore(
+            config.paths.limits_file, config.paths.pam_dir, utmp_file=config.paths.utmp_file
+        )
         support = store.support()
         managed = store.managed()
     except LimitError as exc:
@@ -197,11 +199,7 @@ def check_login_limits(config: Config) -> list[Check]:
             Check("PAM login limits", CheckStatus.WARN, "login-limit configuration unreadable"),
             Check("Login limits file", CheckStatus.FAIL, str(exc)),
         ]
-    hint = (
-        ""
-        if support.enforced
-        else ("; add 'session required pam_limits.so' to /etc/pam.d/sshd after a backup")
-    )
+    hint = f"; {support.remedy}" if support.remedy else ""
     checks = [
         Check(
             "PAM login limits",

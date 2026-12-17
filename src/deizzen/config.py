@@ -36,6 +36,7 @@ ALLOWED_KEYS = frozenset(
         "sshd_config_path",
         "limits_file",
         "pam_dir",
+        "utmp_file",
     }
 )
 
@@ -136,6 +137,9 @@ class Config:
         pam_override = _optional_path(raw.get("pam_dir"), "pam_dir")
         if pam_override is not None:
             config = replace(config, paths=replace(config.paths, pam_dir=pam_override))
+        utmp_override = _optional_path(raw.get("utmp_file"), "utmp_file")
+        if utmp_override is not None:
+            config = replace(config, paths=replace(config.paths, utmp_file=utmp_override))
         return config
 
     @classmethod
@@ -156,6 +160,7 @@ class Config:
             "sshd_config_path": str(self.paths.sshd_config),
             "limits_file": str(self.paths.limits_file),
             "pam_dir": str(self.paths.pam_dir),
+            "utmp_file": str(self.paths.utmp_file),
         }
 
 

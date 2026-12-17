@@ -38,3 +38,7 @@
 
 # PAM service directory inspected to confirm that pam_limits applies to sshd.
 # pam_dir: /etc/pam.d
+
+# Session records pam_limits counts logins in. systemd creates it at boot; when it
+# is missing, a login limit would not be enforced and DEIZZEN refuses to store one.
+# utmp_file: /run/utmp

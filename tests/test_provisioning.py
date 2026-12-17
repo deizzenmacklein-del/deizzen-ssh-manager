@@ -74,7 +74,11 @@ def make_limit_store(tmp_path: Path, *, dry_run: bool = False) -> LoginLimitStor
     pam_dir = tmp_path / "pam.d"
     pam_dir.mkdir(parents=True, exist_ok=True)
     (pam_dir / "sshd").write_text("session required pam_limits.so\n", encoding="utf-8")
-    return LoginLimitStore(tmp_path / "limits.d" / "deizzen.conf", pam_dir, dry_run=dry_run)
+    utmp = pam_dir / "utmp"
+    utmp.touch()
+    return LoginLimitStore(
+        tmp_path / "limits.d" / "deizzen.conf", pam_dir, dry_run=dry_run, utmp_file=utmp
+    )
 
 
 def test_create_creates_the_linux_account_and_the_record(

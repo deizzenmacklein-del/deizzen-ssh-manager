@@ -75,6 +75,7 @@ class SshAccountService:
             config.paths.limits_file,
             config.paths.pam_dir,
             dry_run=self._dry_run,
+            utmp_file=config.paths.utmp_file,
         )
         # A dry run must never reach the host, even if the caller supplied a real
         # runner: the commands are recorded instead of executed.
@@ -352,11 +353,10 @@ class SshAccountService:
         support = self._limits.support()
         if support.enforced:
             return
+        advice = f" {support.remedy}." if support.remedy else ""
         raise LimitEnforcementError(
             "connection limits cannot be enforced on this host: "
-            f"{support.detail}. Add 'session required pam_limits.so' to "
-            "/etc/pam.d/sshd after backing it up, then re-check with 'deizzen limits'; "
-            "or create the account without a connection limit"
+            f"{support.detail}.{advice} Or create the account without a connection limit."
         )
 
     def _all_planned(self) -> tuple[str, ...]:

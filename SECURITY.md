@@ -50,8 +50,9 @@ Do not include passwords, keys or host details in a public report.
   `SshAccountBackend` is always wired to a recording-only runner in that mode,
   and `LoginLimitStore` records its file change instead of writing it.
 * Before a limit is stored, DEIZZEN checks that `pam_limits.so` is part of the
-  sshd PAM session chain. If it is not, the operation fails instead of writing a
-  limit no service will read.
+  sshd PAM session stack and that the session records it counts in
+  (`/run/utmp`) exist. If either is missing, the operation fails instead of
+  writing a limit no service will read.
 * Services DEIZZEN manages in this phase are read through systemd; nothing is
   started, stopped or restarted yet.
 

@@ -46,13 +46,13 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | Automatic expiry calculation from a chosen number of days | implemented and verified |
 | Full creation receipt: account, expiry, quota, limit, ports | implemented and verified |
 | Paginated account list with limit and online columns | implemented and verified |
-| PAM `maxlogins` connection limits, stored and enforced at login | implemented and verified for the file and PAM chain; **live blocked login not verified** |
+| PAM `maxlogins` connection limits, stored and enforced at login | implemented and verified, including real blocked logins on Ubuntu 22.04.5, Ubuntu 24.04.5 and Amazon Linux 2023 (limit, boundary and removal) |
 | Limit change action with host/record comparison | implemented and verified |
 | Quick connection field (`host:port@user:password`) | implemented; format documented, **no real client test** |
 | Nginx `CONNECT` payload | implemented; **relay absent, not tested** |
 | HTTP Custom WebSocket payload | implemented; **relay absent, not tested** |
 | Client compatibility matrix | implemented as `docs/CLIENT_COMPATIBILITY.md`; it states what is unverified |
-| Ubuntu 22.04 / 24.04 for the above | **not verified** - no machine available |
+| Ubuntu 22.04 / 24.04 for the above | userspace verified on the official 22.04.5 and 24.04.5 base images; booted-host behaviour (systemd services, timers, reboot) still unverified |
 
 ### Not implemented
 
@@ -107,10 +107,12 @@ Exit criteria, all met except the Ubuntu item:
 * Every menu option opens a real screen; a test fails if one does not.
 * Tests, lint and type checks pass on Python 3.10 and 3.12.
 
-Verified on the development machine (Amazon Linux 2023). **Ubuntu 22.04 and
-24.04 remain unverified**, which is the first open item for the next phase.
+Verified on the development machine (Amazon Linux 2023) and in real
+Ubuntu 22.04.5 and 24.04.5 userspaces. **A booted Ubuntu server with systemd
+remains unverified**, so service management, timers and reboot recovery are
+still the first open item on a disposable VPS.
 
-### Phase 2 - SSH account experience (implemented, verification open)
+### Phase 2 - SSH account experience (implemented, client verification open)
 
 Scope: the creation form, connection output for real clients, connection limits,
 account list paging.
@@ -126,10 +128,12 @@ tested and which were not; connection limits are enforced by the mechanism the
 protocol actually supports, or are not offered; `deizzen diagnose` and one full
 lifecycle run on disposable Ubuntu 22.04 and 24.04 machines.
 
-State: the code and the compatibility matrix are in place, the limits file and
-PAM chain are verified, but a real client connection and the Ubuntu lifecycle
-have **not** been run. Phase 2 therefore stays open on verification, not on
-implementation.
+State: the code and the compatibility matrix are in place, the limits file, PAM
+chain and live blocked logins are verified on Ubuntu 22.04.5, Ubuntu 24.04.5 and
+Amazon Linux 2023, and `deizzen diagnose` plus one account lifecycle were run in
+both Ubuntu userspaces. What remains is a real HTTP Custom connection (needs the
+relay and the app) and a booted Ubuntu host. Phase 2 therefore stays open on that
+client verification, not on implementation.
 
 ### Phase 3 - Domain and welcome messages
 

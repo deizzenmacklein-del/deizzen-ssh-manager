@@ -34,10 +34,13 @@ class BrokenSystemd:
 
 @pytest.fixture
 def paths(tmp_path: Path) -> Paths:
+    utmp = tmp_path / "utmp"
+    utmp.touch()
     return Paths(
         config_file=tmp_path / "deizzen.yaml",
         state_dir=tmp_path,
         log_dir=tmp_path / "log",
+        utmp_file=utmp,
     )
 
 

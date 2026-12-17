@@ -3,8 +3,10 @@
 OpenSSH has no per-user connection limit of its own: ``MaxSessions`` limits the
 channels of one TCP connection and ``MaxStartups`` is global. Linux PAM's
 ``pam_limits`` module does enforce ``maxlogins`` per user when a session is
-opened, and Ubuntu's PAM chain for sshd includes it. DEIZZEN therefore owns one
-small, marked block in ``/etc/security/limits.d``:
+opened. Ubuntu's ``openssh-server`` package ships the required
+``session required pam_limits.so`` line in ``/etc/pam.d/sshd``; the Red Hat
+family reaches the same module through ``session include password-auth``.
+DEIZZEN therefore owns one small, marked block in ``/etc/security/limits.d``:
 
     # BEGIN DEIZZEN MANAGED LOGIN LIMITS
     alice hard maxlogins 2
@@ -19,6 +21,11 @@ The limit is enforced when a new login session starts. It does not disconnect a
 session that is already open when the limit is lowered, and it counts login
 sessions, not devices. Both facts are documented in the receipts and in
 ``docs/ARCHITECTURE.md``.
+
+``pam_limits`` counts sessions through ``utmp``, and OpenSSH only records a
+session there when it allocates a terminal. A host without ``/run/utmp``
+therefore enforces nothing, so the check below treats a missing utmp file as
+"cannot enforce" rather than claiming protection that does not exist.
 """
 
 from __future__ import annotations
@@ -33,6 +40,7 @@ from pathlib import Path
 
 from .errors import LimitError, ValidationError
 from .logsetup import get_logger
+from .paths import DEFAULT_UTMP_FILE
 from .validation import MAX_CONNECTIONS, validate_username
 
 log = get_logger("login_limits")
@@ -41,6 +49,12 @@ BLOCK_BEGIN = "# BEGIN DEIZZEN MANAGED LOGIN LIMITS"
 BLOCK_END = "# END DEIZZEN MANAGED LOGIN LIMITS"
 LIMIT_ITEM = "maxlogins"
 
+#: Directives that pull another file into a PAM stack. ``@include`` is the
+#: Debian spelling, ``include``/``substack`` the Red Hat one.
+INCLUDE_DIRECTIVES = frozenset({"include", "@include", "substack", "@substack"})
+#: Line types that open a login session; a leading ``-`` means "ignore failure".
+SESSION_TYPES = frozenset({"session", "-session"})
+
 
 @dataclass(frozen=True)
 class LimitSupport:
@@ -48,14 +62,22 @@ class LimitSupport:
 
     enforced: bool
     detail: str
+    #: What the administrator can do about it; empty when nothing is wrong.
+    remedy: str = ""
 
 
-def inspect_pam_limits(pam_dir: Path) -> LimitSupport:
-    """Check whether ``pam_limits.so`` is part of the sshd PAM chain.
+def inspect_pam_limits(pam_dir: Path, utmp_file: Path = DEFAULT_UTMP_FILE) -> LimitSupport:
+    """Check whether ``pam_limits.so`` is part of the sshd PAM session stack.
 
-    Only a session rule counts: an ``auth`` rule would not limit anything. The
-    check follows ``@include`` and ``include`` directives, which is how Ubuntu
-    and Red Hat assemble their stacks.
+    Only a session rule counts: an ``auth`` rule would not limit anything. Two
+    include styles have to be followed, because the distributions DEIZZEN
+    supports use different ones:
+
+    * ``@include common-session`` (Ubuntu/Debian) pulls a whole file in; the
+      included lines keep their own types.
+    * ``session include password-auth`` (Red Hat family) pulls a file into one
+      stack only, so it can add a session rule only when the line itself is a
+      session line.
     """
     sshd = pam_dir / "sshd"
     if not sshd.is_file():
@@ -64,6 +86,7 @@ def inspect_pam_limits(pam_dir: Path) -> LimitSupport:
             detail=(
                 f"{sshd} was not found, so DEIZZEN cannot confirm that SSH logins apply pam_limits"
             ),
+            remedy="Install the OpenSSH server so the sshd PAM configuration exists",
         )
 
     seen: set[Path] = set()
@@ -78,29 +101,53 @@ def inspect_pam_limits(pam_dir: Path) -> LimitSupport:
         except (OSError, UnicodeDecodeError) as exc:
             return LimitSupport(enforced=False, detail=f"cannot read {current}: {exc}")
         for raw in text.splitlines():
-            line = raw.split("#", 1)[0].strip()
-            if not line:
+            tokens = raw.split("#", 1)[0].split()
+            if not tokens:
                 continue
-            tokens = line.split()
-            if tokens[0] in {"@include", "include"} and len(tokens) >= 2:
-                included = pam_dir / tokens[1]
-                if included.is_file() and included not in seen:
-                    pending.append(included)
+            if tokens[0] in INCLUDE_DIRECTIVES and len(tokens) >= 2:
+                # Type-less include: the file's lines apply with their own types.
+                pending.extend(_included(pam_dir, tokens[1], seen))
+                continue
+            is_session = tokens[0] in SESSION_TYPES
+            if len(tokens) >= 3 and tokens[1] in INCLUDE_DIRECTIVES:
+                if is_session:
+                    pending.extend(_included(pam_dir, tokens[2], seen))
                 continue
             # Only a session rule limits a login. ``auth`` or ``account`` rules
-            # for the same module would not. The optional leading "-" is part of
-            # the PAM type syntax some distributions use.
-            if not any(token in {"session", "-session"} for token in tokens[:2]):
+            # for the same module would not.
+            if not is_session:
                 continue
             if any(Path(token).name == "pam_limits.so" for token in tokens):
+                detail = f"pam_limits.so is in the sshd PAM chain ({current})"
+                if utmp_file.is_file():
+                    return LimitSupport(enforced=True, detail=detail)
                 return LimitSupport(
-                    enforced=True,
-                    detail=f"pam_limits.so is in the sshd PAM chain ({current})",
+                    enforced=False,
+                    detail=(
+                        f"{detail} but {utmp_file} does not exist, so pam_limits has no "
+                        "session to count and the limit would not be enforced"
+                    ),
+                    remedy=(
+                        f"Create {utmp_file} (systemd does this at boot from the "
+                        "F! /run/utmp rule in tmpfiles.d/systemd.conf)"
+                    ),
                 )
     return LimitSupport(
         enforced=False,
-        detail=f"pam_limits.so is not in the sshd PAM chain under {pam_dir}",
+        detail=f"pam_limits.so is not in the sshd PAM session stack under {pam_dir}",
+        remedy=(
+            "Add 'session required pam_limits.so' to /etc/pam.d/sshd after backing it up, "
+            "then re-check with 'deizzen limits'"
+        ),
     )
+
+
+def _included(pam_dir: Path, name: str, seen: set[Path]) -> list[Path]:
+    """Resolve one include target, refusing to escape the PAM directory."""
+    included = pam_dir / name
+    if included.is_file() and included not in seen:
+        return [included]
+    return []
 
 
 class LoginLimitStore:
@@ -111,12 +158,14 @@ class LoginLimitStore:
         path: Path,
         pam_dir: Path,
         dry_run: bool = False,
+        utmp_file: Path = DEFAULT_UTMP_FILE,
     ) -> None:
         if path.suffix != ".conf":
             raise LimitError(f"{path} is not a .conf file; refusing to manage it")
         self.path = path
         self.pam_dir = pam_dir
         self.dry_run = dry_run
+        self.utmp_file = utmp_file
         self._planned: list[str] = []
 
     # -- reads ------------------------------------------------------------- #
@@ -130,7 +179,7 @@ class LoginLimitStore:
         self._planned.clear()
 
     def support(self) -> LimitSupport:
-        return inspect_pam_limits(self.pam_dir)
+        return inspect_pam_limits(self.pam_dir, self.utmp_file)
 
     def managed(self) -> dict[str, int]:
         """Return the limits DEIZZEN owns, keyed by username."""

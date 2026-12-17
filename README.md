@@ -62,29 +62,32 @@ every requirement of the master specification.
 ## Requirements
 
 * A Linux server. Ubuntu Server 22.04 LTS and 24.04 LTS are the supported
-  targets, but see the verification status below.
+  targets; see the verification status below for exactly what was run there.
 * Python 3.10 or newer, in a virtual environment (Ubuntu 24.04 blocks installing
   into the system interpreter).
+* Timezone data (`tzdata`). `zoneinfo` reads it; a minimal image without it
+  cannot resolve the `timezone` setting.
 * Root privileges for account and login-limit changes.
 
 ## Verification status
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | pass on Python 3.10.22 and 3.12.16 |
-| Real Linux account lifecycle | create, renew, suspend, activate, password change, connection limit, expiry revocation (twice, second run a no-op), delete with home directory - verified with `getent`, `chage --list`, `getent shadow` and the limits file on the development machine |
-| PAM `maxlogins` file | written, parsed, verified and removed on the real host; the PAM chain was checked structurally |
-| Real SSH login stopped by `maxlogins` | **not tested**: the sandbox has no sshd/systemd PAM session to log in through |
-| Real HTTP Custom client | **not tested**: the format is corroborated by published guides, not driven through the Android app |
-| Development machine | Amazon Linux 2023, not Ubuntu |
-| Ubuntu 22.04 LTS | **not tested** |
-| Ubuntu 24.04 LTS | **not tested** |
+| Tests, lint, format, strict typing | `pytest` (437 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.12, 3.12.3 and 3.12.16 |
+| Real Linux account lifecycle | create, renew, suspend, activate, password change, connection limit, expiry revocation (twice, second run a no-op), delete with home directory, verified with `getent`, `chage --list` and `getent shadow` on Amazon Linux 2023, and again inside a real Ubuntu 22.04.5 root filesystem |
+| Ubuntu 22.04 LTS | 22.04.5 userspace from the official Ubuntu base image: full test suite green on its Python 3.10.12, `diagnose` reports OS/Python/database/PAM/commands `ok`, account lifecycle run, real SSH login stopped by a limit |
+| Ubuntu 24.04 LTS | 24.04.5 userspace from the official Ubuntu base image: full test suite green on its Python 3.12.3, same `diagnose` result, real SSH login stopped by a limit, limit removal lets the login through |
+| What the Ubuntu runs were not | a booted server: no systemd, so service start/stop, timers and reboot behaviour are unverified |
+| PAM `maxlogins` enforcement | proven with real `sshd` logins: limit 1 refused the second session (`There were too many logins for '<user>'`, exit 254), limit 2 refused the third, removal let it through - on Amazon Linux 2023, Ubuntu 22.04.5 and Ubuntu 24.04.5 |
+| What a limit counts | interactive login sessions only. `pam_limits` counts `utmp` records and OpenSSH writes one only for sessions with a terminal, so `ssh host command` and port-forward-only sessions are not counted; a host without `/run/utmp` enforces nothing, and DEIZZEN then refuses to store a limit |
+| Real HTTP Custom client | **not tested**: the field shape is documented by independent guides, but no Android client was driven and no SSH-WebSocket relay exists yet |
 
-DEIZZEN has therefore proven Linux account automation and the login-limit file
-handling, but not Ubuntu compatibility, not a live PAM-enforced login and not a
-client connection. Run `deizzen diagnose` and one full lifecycle on a disposable
-Ubuntu machine, and test one real client, before trusting it with real accounts;
-`diagnose` reports any non-Ubuntu host as `WARN` for that reason.
+DEIZZEN has therefore proven Linux account automation, the login-limit file and
+live PAM enforcement on the two supported Ubuntu releases. It has not proven a
+booted Ubuntu host, a timed maintenance run or a client connection. Test one real
+client before handing accounts to customers; `docs/CLIENT_COMPATIBILITY.md`
+states exactly which format is verified and which is not, and
+`docs/VERIFICATION.md` records the commands used and how to repeat them.
 
 ## Install (development)
 
@@ -114,10 +117,10 @@ from `sshd_config` rather than assumed to be 22. `ssh_ws_port` only affects
 receipts and the dashboard: the relay that would use it is not implemented, so
 the generated payloads are marked reference-only and cannot connect yet.
 
-`limits_file` (default `/etc/security/limits.d/deizzen.conf`) and `pam_dir`
-(default `/etc/pam.d`) can be redirected for a lab machine; both are validated
-config keys, and the limits file must end in `.conf` so a typo cannot point the
-rewrite at an unrelated system file.
+`limits_file` (default `/etc/security/limits.d/deizzen.conf`), `pam_dir`
+(default `/etc/pam.d`) and `utmp_file` (default `/run/utmp`) can be redirected
+for a lab machine; all three are validated config keys, and the limits file must
+end in `.conf` so a typo cannot point the rewrite at an unrelated system file.
 
 ## Use
 
@@ -176,17 +179,20 @@ A limit is enforced at login time by PAM `maxlogins`. Consequences stated in the
 console and receipt:
 
 * it counts authenticated login sessions, not physical devices;
+* it counts sessions that have a terminal. `pam_limits` reads `utmp`, and
+  OpenSSH records a session there only when it allocates a terminal, so
+  `ssh host command` and `-N` port-forwarding sessions are not counted;
 * lowering a limit does not disconnect sessions that are already open;
-* DEIZZEN refuses to set a limit if `pam_limits.so` is not in the sshd PAM
-  session chain, so it never reports a limit it cannot enforce.
+* DEIZZEN refuses to set a limit when the host cannot enforce one: no
+  `pam_limits.so` in the sshd PAM session stack, or no `/run/utmp` for
+  `pam_limits` to count in. It never reports a limit it cannot apply.
 
-On stock Ubuntu, `pam_limits.so` is not always in the default PAM session stack.
-If the limits screen says `not confirmed`, add this line to `/etc/pam.d/sshd`
-after taking a backup, then re-check:
-
-```
-session required pam_limits.so
-```
+Ubuntu's `openssh-server` package ships the needed line
+(`session required pam_limits.so`) in `/etc/pam.d/sshd`, so both supported
+releases enforce limits without any change. The Red Hat family reaches the same
+module through `session include password-auth`; DEIZZEN follows both styles. If
+the limits screen says `not confirmed`, it prints the exact line to add to
+`/etc/pam.d/sshd` after taking a backup, then re-checks.
 
 DEIZZEN deliberately does not edit PAM configuration itself: a mistake there can
 lock every administrator out of the server.

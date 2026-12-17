@@ -175,8 +175,14 @@ alice hard maxlogins 2
 Design decisions:
 
 1. **Enforcement is checked first.** `login_limits.inspect_pam_limits` follows
-   `@include`/`include` from `/etc/pam.d/sshd` and looks for a `session` rule for
-   `pam_limits.so`. If it is absent, a limit is refused rather than stored.
+   the sshd PAM stack and looks for a `session` rule for `pam_limits.so`. Both
+   include styles are followed, because the supported distributions differ:
+   Ubuntu writes `@include common-session`, the Red Hat family writes
+   `session include password-auth`. A non-session include (for example
+   `account include password-auth`) is not followed, since it cannot add a
+   session rule. The check also requires the session records `pam_limits` counts
+   in (`/run/utmp`) to exist. If either is missing, a limit is refused rather
+   than stored.
 2. **The file is shared, so the block is strict.** Lines outside the block are
    preserved; a malformed or duplicated block is refused; a `maxlogins` rule for
    the same user outside the block is a conflict, not something to override.
@@ -188,16 +194,23 @@ Design decisions:
    `host only` and `mismatch`.
 5. **The semantics are stated, not implied.** PAM counts authenticated login
    sessions, not devices, and a changed limit applies to the next login. Existing
-   sessions are not disconnected.
-6. **PAM is a host prerequisite, not something DEIZZEN edits.** Stock Ubuntu
-   does not always include `pam_limits.so` in the session stack. If the chain is
-   missing the module, DEIZZEN refuses the limit and shows the exact line to add
-   (`session required pam_limits.so`) after a backup. Editing `/etc/pam.d`
-   automatically could lock every administrator out.
+   sessions are not disconnected. Measured on a real host: `pam_limits` counts
+   `utmp` records, and OpenSSH writes one only for a session that gets a
+   terminal, so a command-only login or a `-N` forward is not counted, and a
+   host without `/run/utmp` enforces nothing at all.
+6. **PAM is a host prerequisite, not something DEIZZEN edits.** Ubuntu's
+   `openssh-server` package ships `session required pam_limits.so` in
+   `/etc/pam.d/sshd`, so both supported releases enforce limits unchanged. When
+   the module is absent from the chain, DEIZZEN refuses the limit and shows the
+   exact line to add after a backup. Editing `/etc/pam.d` automatically could
+   lock every administrator out.
 
-The live PAM path was not exercised with a real login in development; the file
-and the PAM chain are verified structurally. This is recorded as an open
-verification item.
+The PAM path is verified end to end with real SSH logins on Ubuntu 22.04.5,
+Ubuntu 24.04.5 and Amazon Linux 2023: `maxlogins 1` refused the second session
+(`There were too many logins for '<user>'`, ssh exit status 254), `maxlogins 2`
+refused the third, and removing the limit let the next session through. On the
+Ubuntu hosts the line came from the distribution's own `openssh-server` package,
+so no hand-edited PAM file was involved.
 
 ## Installation layout
 
@@ -252,10 +265,10 @@ the build.
 
 | Check | Where |
 | --- | --- |
-| Real Linux account lifecycle | development machine (Amazon Linux 2023), verified with `getent`, `chage --list`, `getent shadow` |
-| Login-limit file and PAM-chain check | development machine plus synthetic PAM chains in tests; no real blocked login |
+| Real Linux account lifecycle | Amazon Linux 2023 and a real Ubuntu 22.04.5 root filesystem, verified with `getent`, `chage --list`, `getent shadow` and a real SSH login |
+| Login-limit file and PAM-chain check | both Ubuntu releases plus the development machine, with real `sshd` logins; see "Login limits" above |
+| Ubuntu 22.04 / 24.04 | official Ubuntu base images (22.04.5, 24.04.5): full suite on their own Python, `deizzen diagnose`, account lifecycle and PAM enforcement. No systemd, so services, timers and reboot behaviour are unverified |
 | Client connection formats | not tested; see `docs/CLIENT_COMPATIBILITY.md` |
-| Ubuntu 22.04 / 24.04 | **not tested**; `deizzen diagnose` reports any other host as `WARN` |
 | Unit, integration and rendering tests | `pytest`, on Python 3.10 and 3.12 |
 | Lint, format, strict typing | `ruff check`, `ruff format --check`, `mypy` |
 
