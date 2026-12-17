@@ -41,16 +41,35 @@ bandwidth measurement and a live quota lock inside real Ubuntu 22.04.5 and
 Ubuntu host - services, timers, reboot recovery - is still unverified, and
 `deizzen diagnose` keeps reporting a non-Ubuntu host as `WARN` for that reason.
 
+## Outstanding requirements register
+
+The open work that must not disappear between phases has a stable ID in
+[`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md). The five items
+carried forward after the bandwidth phase are:
+
+| ID | Requirement | Status | Phase |
+| --- | --- | --- | --- |
+| ORB-001 | Trojan, VLESS and VMess per-account bandwidth accounting | `NOT IMPLEMENTED` | 4 |
+| ORB-002 | SSH-WS accounting separated from direct SSH | `NOT IMPLEMENTED` | 5 |
+| ORB-003 | Exact quota cutoff instead of sample-time enforcement | `PARTIALLY IMPLEMENTED` | 5 |
+| ORB-004 | Automatic bandwidth sampling | `NOT IMPLEMENTED` | 6 |
+| ORB-005 | Reboot recovery of accounting, quotas and timers | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 6, rechecked in 7 |
+
+Phase numbering follows the owner's running order: Phase 3 is the measured
+bandwidth and quota phase covered below. The original specification placed
+domain and welcome messages in Phase 3; that work was not dropped. It is tracked
+as ORB-008 and ORB-009.
+
 ## §2 Supported protocols and default ports
 
 | Requirement | Status | Evidence / next step |
 | --- | --- | --- |
 | SSH management | `IMPLEMENTED AND VERIFIED` | Real Linux lifecycle on the sandbox host (table above) |
-| SSH-WS management | `NOT IMPLEMENTED` | No relay exists. The dashboard shows the row, the relay unit state and the configured port, and the screen states that lifecycle management is unavailable |
-| Trojan / VLESS / VMess management | `NOT IMPLEMENTED` | No Xray integration. The rows are probed for a real service and reported `INACTIVE`/`UNKNOWN`, never faked |
-| Independent records per protocol | `PARTIALLY IMPLEMENTED` | `Protocol` has the four account families and rows are unique per family; only SSH can be written today |
+| SSH-WS management | `NOT IMPLEMENTED` | No relay exists (ORB-007). The dashboard shows the row, the relay unit state and the configured port, and the screen states that lifecycle management is unavailable. Separate SSH-WS bandwidth is ORB-002 |
+| Trojan / VLESS / VMess management | `NOT IMPLEMENTED` | No Xray integration (ORB-006). The rows are probed for a real service and reported `INACTIVE`/`UNKNOWN`, never faked. Bandwidth accounting is ORB-001 |
+| Independent records per protocol | `PARTIALLY IMPLEMENTED` | `Protocol` has the four account families and rows are unique per family; only SSH can be written today, so the proxy families wait on ORB-006 |
 | Preferred default ports (22/80/443) | `IMPLEMENTED AND VERIFIED` | `protocols.port_for` + unit tests; SSH port is read from `sshd_config`, never assumed |
-| Detect listeners and avoid conflicts | `NOT IMPLEMENTED` | No port-conflict check exists; it belongs with the installer |
+| Detect listeners and avoid conflicts | `NOT IMPLEMENTED` | No port-conflict check exists; ORB-016 covers conflict detection and safe port changes |
 | Show a protocol as INACTIVE when not installed | `IMPLEMENTED AND VERIFIED` | `ProtocolStatus.state_label` distinguishes ACTIVE / INACTIVE / UNKNOWN; `tests/test_protocols.py` |
 | No automatic protocol installation | `IMPLEMENTED AND VERIFIED` | DEIZZEN runs no package manager at all |
 
@@ -64,9 +83,9 @@ Ubuntu host - services, timers, reboot recovery - is still unverified, and
 | Panel 1 — Server information | `IMPLEMENTED AND VERIFIED` | OS, kernel, CPU model, cores, domain, IPv4, IPv6, uptime, plus load and virtualisation |
 | Panel 1 — "public" address | `PARTIALLY IMPLEMENTED` | The address is read from the host's own routing table, not from an external service, so a NATed host shows its private address. The label says "IPv4 Address" for that reason |
 | Panel 2 — CPU / RAM / STORAGE bars | `IMPLEMENTED AND VERIFIED` | `/proc/stat` sampling, `/proc/meminfo`, `shutil.disk_usage`; bars turn yellow at 75% and red at 90% |
-| Panel 2 — Active devices | `PARTIALLY IMPLEMENTED` | Real authenticated logins from `who`. This is a **session** count, not a physical device count, and is labelled as such. SSH-WS sessions cannot be separated from direct SSH ones; proxy sessions have no source yet and are shown as `-` |
+| Panel 2 — Active devices | `PARTIALLY IMPLEMENTED` | Real authenticated logins from `who`. This is a **session** count, not a physical device count, and is labelled as such. SSH-WS sessions cannot be separated from direct SSH ones (ORB-002); proxy sessions have no source yet (ORB-013) and are shown as `-` |
 | Panel 3 — Daily / monthly / lifetime traffic | `IMPLEMENTED AND VERIFIED` | Persistent ledger (`traffic.py`, migration 2) fed by interface counter samples; first sample is a baseline and counter resets contribute nothing (`tests/test_traffic.py`) |
-| Panel 3 — Per-account bandwidth | `NOT IMPLEMENTED` | No per-protocol accounting source; the dashboard and the bandwidth screen print `not measured`, never an estimate |
+| Panel 3 — Per-account bandwidth | `PARTIALLY IMPLEMENTED` | SSH usage is measured from kernel per-connection counters. SSH-WS is counted inside SSH but cannot be separated (ORB-002); Trojan, VLESS and VMess have no source yet (ORB-001), so the dashboard and bandwidth screen print `not measured`, never an estimate |
 | Panel 4 — Protocol & service status | `IMPLEMENTED AND VERIFIED` | systemd probe per protocol row; ACTIVE only when the unit runs, UNKNOWN when systemd cannot be asked |
 | Never mark ACTIVE from a config file | `IMPLEMENTED AND VERIFIED` | `protocols.probe_protocols` only reads service state |
 
@@ -117,23 +136,23 @@ Ubuntu host - services, timers, reboot recovery - is still unverified, and
 | Nginx `CONNECT` payload | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `receipt.build_nginx_payload`, printed with a reference-only warning while the relay is absent |
 | HTTP Custom payload with the configured domain | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `build_http_custom_payload`, built from `payload_host`/`primary_domain`; relay absent |
 | Separate SSH and SSH-WS ports | `IMPLEMENTED AND VERIFIED` | SSH port from `sshd_config`/config, relay port from `ssh_ws_port`; the receipt names the transport it used |
-| Compatibility matrix | `IMPLEMENTED AND VERIFIED` | `docs/CLIENT_COMPATIBILITY.md`; it marks every unverified row as such |
+| Compatibility matrix | `IMPLEMENTED AND VERIFIED` | `docs/CLIENT_COMPATIBILITY.md`; it marks every unverified row as such. The relay and real-client test are ORB-007 |
 | Copy-ready output | `IMPLEMENTED AND VERIFIED` | Each field/payload is printed on its own line; the password appears once and is never stored |
 
 ## §8 Welcome message
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Create / edit / enable / preview / apply | `NOT IMPLEMENTED` | Phase 3. The screen reports the real facts it can read (`/etc/motd`, `/etc/issue`, `/etc/issue.net`) and states that DEIZZEN has not modified them |
-| Document clients that cannot show a banner | `NOT IMPLEMENTED` | Part of Phase 3 |
+| Create / edit / enable / preview / apply | `NOT IMPLEMENTED` | ORB-008, Phase 5. The screen reports the real facts it can read (`/etc/motd`, `/etc/issue`, `/etc/issue.net`) and states that DEIZZEN has not modified them |
+| Document clients that cannot show a banner | `NOT IMPLEMENTED` | ORB-008, Phase 5 |
 
 ## §9 Trojan, VLESS, VMess accounts
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Lifecycle management | `NOT IMPLEMENTED` | No Xray integration. Each protocol screen prints service state, port, account count and an explicit "NOT implemented in this release" |
-| Administrator-chosen identifiers, UUIDs generated where required | `NOT IMPLEMENTED` | Phase 4 |
-| Configuration validation and safe reload | `NOT IMPLEMENTED` | Phase 4 |
+| Lifecycle management | `NOT IMPLEMENTED` | No Xray integration (ORB-006, Phase 4). Each protocol screen prints service state, port, account count and an explicit "NOT implemented in this release" |
+| Administrator-chosen identifiers, UUIDs generated where required | `NOT IMPLEMENTED` | ORB-006, Phase 4 |
+| Configuration validation and safe reload | `NOT IMPLEMENTED` | ORB-006, Phase 4 |
 
 ## §10 Bandwidth management
 
@@ -142,13 +161,13 @@ Ubuntu host - services, timers, reboot recovery - is still unverified, and
 | Server-wide daily / monthly / lifetime, download and upload | `IMPLEMENTED AND VERIFIED` | `traffic.py` + `tests/test_traffic.py` (day and month boundaries, counter reset, persistence) |
 | Per-account quota stored and shown | `IMPLEMENTED AND VERIFIED` | `accounts.quota_bytes`, bandwidth screen |
 | Per-account usage attribution (SSH) | `IMPLEMENTED AND VERIFIED` | `usage.py`: `ss` `tcp_info` counters attributed via the sshd session uid; byte-exact on a real host, two accounts never mixed, replay and 4-tuple reuse handled (`tests/test_usage.py`) |
-| Per-account usage attribution (Trojan/VLESS/VMess) | `NOT IMPLEMENTED` | Needs the Xray statistics API, which arrives with the protocol integration. Reported as `not measured`, never as zero |
-| Per-account usage attribution (SSH-WS) | `PARTIALLY IMPLEMENTED` | An SSH-WS login is the same sshd connection, so it is counted; it cannot be separated from a direct SSH login and the docs say so |
+| Per-account usage attribution (Trojan/VLESS/VMess) | `NOT IMPLEMENTED` | ORB-001, Phase 4. Needs the Xray statistics API, which arrives with the protocol integration; the mapping from an ORBIT account to an engine identity and the quota enforcement are part of the same item. Reported as `not measured`, never as zero |
+| Per-account usage attribution (SSH-WS) | `NOT IMPLEMENTED` | ORB-002, Phase 5. An SSH-WS login is the same sshd connection, so its bytes are counted inside SSH, but separate attribution does not exist and the docs say so |
 | Daily / monthly / lifetime per account | `IMPLEMENTED AND VERIFIED` | `usage_daily` ledger with the configured timezone; `tests/test_usage.py` covers the day and month boundaries |
 | Quota state and thresholds | `IMPLEMENTED AND VERIFIED` | `quotas.QuotaReading`: NORMAL/WARNING/EXHAUSTED/UNKNOWN with configurable 80%/90% defaults; an unmeasured protocol is `UNKNOWN`, never exhausted |
 | Quota enforcement | `IMPLEMENTED AND VERIFIED` for SSH | `quotas.enforce` locks the account **and** ends its sessions, audited as `ssh.quota_suspend`; proven on a real host. `UNKNOWN` usage is never locked; unlimited accounts are never restricted |
-| Quota measurement vs. hard limit | `PARTIALLY IMPLEMENTED` | Enforcement happens at sampling time, so a protocol without a source has no hard limit and the docs say so. An SSH session can overshoot between two samples by at most the traffic of that interval |
-| Usage survives restart / reboot | `IMPLEMENTED AND VERIFIED` for restart | SQLite ledger, proven across separate processes. A booted-host reboot test is still `BLOCKED` (no booted Ubuntu host) |
+| Quota measurement vs. hard limit | `PARTIALLY IMPLEMENTED` | ORB-003, Phase 5. Enforcement happens at sampling time, so a protocol without a source has no hard limit and the docs say so. An open SSH session can overshoot by up to the traffic of one sampling interval, and a session closing between samples loses its tail; while sampling is manual the interval is unbounded, so this is not an exact cutoff |
+| Usage survives restart / reboot | `IMPLEMENTED BUT NOT FULLY VERIFIED` | The SQLite ledger was proven across separate application processes. A booted-host reboot test is still unverified (ORB-005, Phase 6 and Phase 7) |
 
 ## §11 More Actions
 
@@ -156,38 +175,38 @@ Ubuntu host - services, timers, reboot recovery - is still unverified, and
 | --- | --- | --- |
 | Grouped submenu instead of a long list | `IMPLEMENTED AND VERIFIED` | `navigation.MORE_ACTIONS_MENU`, `InteractiveMenu.show_more_actions` |
 | Change Server Domain (validate, confirm, apply, audit) | `IMPLEMENTED AND VERIFIED` | `commands.domain_set` + audit event; the confirmation step is in the menu |
-| DNS checked after a domain change | `PARTIALLY IMPLEMENTED` | DEIZZEN reports the local address and asks the operator to confirm the A record; it does **not** resolve the domain (that needs a resolver check in a later phase) |
-| Welcome message, server/protocol/port configuration | `PARTIALLY IMPLEMENTED` | Status screens with real data; editing is Phase 3 |
-| Scheduled maintenance and expiry scheduler | `PARTIALLY IMPLEMENTED` | The sweep runs manually and is idempotent; no systemd timer is installed |
+| DNS checked after a domain change | `PARTIALLY IMPLEMENTED` | ORB-009, Phase 6. DEIZZEN reports the local address and asks the operator to confirm the A record; it does **not** resolve the domain yet |
+| Welcome message, server/protocol/port configuration | `PARTIALLY IMPLEMENTED` | ORB-008, Phase 5. Status screens with real data; editing is not implemented |
+| Scheduled maintenance and expiry scheduler | `PARTIALLY IMPLEMENTED` | ORB-019, Phase 6. The sweep runs manually and is idempotent; no systemd timer is installed |
 | System / audit logs | `IMPLEMENTED AND VERIFIED` | Recent audit events and operations, plus the log file paths |
 | Database management | `IMPLEMENTED AND VERIFIED` | Path, size, schema version, integrity, migration state |
-| Backup and restore | `NOT IMPLEMENTED` | Phase 6; the screen gives the documented `sqlite3 .backup` procedure instead of a fake button |
+| Backup and restore | `NOT IMPLEMENTED` | ORB-011, Phase 6; the screen gives the documented `sqlite3 .backup` procedure instead of a fake button |
 | Application diagnostics | `IMPLEMENTED AND VERIFIED` | `deizzen diagnose` checks |
-| Version information / update management | `PARTIALLY IMPLEMENTED` | Version and runtime shown; updates are a documented manual procedure |
+| Version information / update management | `PARTIALLY IMPLEMENTED` | Version and runtime shown; updates are a documented manual procedure (ORB-018) |
 
 ## §12 Installation and initial configuration
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Installer for Ubuntu 22.04 / 24.04 | `NOT IMPLEMENTED` | A later phase. `scripts/deizzen-launcher.sh` is a template, not an installer |
-| Domain prompt during installation | `NOT IMPLEMENTED` | The domain is set with `deizzen domain set` after installation |
-| Protocol installation, port-conflict checks | `NOT IMPLEMENTED` | Phase 3/4 |
+| Installer for Ubuntu 22.04 / 24.04 | `NOT IMPLEMENTED` | ORB-010, Phase 6. `scripts/deizzen-launcher.sh` is a template, not an installer |
+| Domain prompt during installation | `NOT IMPLEMENTED` | ORB-010, Phase 6. The domain is set with `deizzen domain set` after installation |
+| Protocol installation, port-conflict checks | `NOT IMPLEMENTED` | ORB-006 (Phase 4) for the protocol setup and ORB-016 (Phase 6) for conflict detection and safe port changes |
 
 ## §13 Automated daily management
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
 | Expiry enforcement, idempotent, verified per account | `IMPLEMENTED AND VERIFIED` | Real revocation on the sandbox; a second run reported `0 suspended` |
-| Reliable scheduler (systemd timer) | `NOT IMPLEMENTED` | Phase 6. `deizzen expire` is safe for cron/timer use today |
-| Bandwidth quota checks in the daily run | `IMPLEMENTED AND VERIFIED` as a command | `deizzen usage sample` measures and enforces in one idempotent run and is safe from cron; the systemd timer itself is still `NOT IMPLEMENTED` (Phase 6) |
-| Health monitoring and maintenance logs | `PARTIALLY IMPLEMENTED` | Every attempt is recorded; no scheduled health run exists |
+| Reliable scheduler (systemd timer) | `NOT IMPLEMENTED` | ORB-019, Phase 6. `deizzen expire` is safe for cron/timer use today |
+| Bandwidth quota checks in the daily run | `IMPLEMENTED AND VERIFIED` as a command | `deizzen usage sample` measures and enforces in one idempotent run and is safe from cron; automatic scheduling is still `NOT IMPLEMENTED` (ORB-004, Phase 6) |
+| Health monitoring and maintenance logs | `PARTIALLY IMPLEMENTED` | Every attempt is recorded; no scheduled health run exists (ORB-019) |
 
 ## §14 Administrative security
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Authorization model | `NOT IMPLEMENTED` | `sudo deizzen` is the access control. Documented as a gap in `SECURITY.md` |
-| Least privilege for host operations | `PARTIALLY IMPLEMENTED` | Only five account commands plus read-only probes; no `sudoers` rule is installed yet |
+| Authorization model | `NOT IMPLEMENTED` | ORB-012, Phase 6. `sudo deizzen` is the access control. Documented as a gap in `SECURITY.md` |
+| Least privilege for host operations | `PARTIALLY IMPLEMENTED` | Only five account commands plus read-only probes; no `sudoers` rule is installed yet (ORB-012) |
 | argv-only execution, no shell | `IMPLEMENTED AND VERIFIED` | `run.py` is the only process launcher |
 | Password handling | `IMPLEMENTED AND VERIFIED` | Never in argv, logs, database or dry-run output; administrator-chosen with warnings, no hidden policy |
 | Audit logging | `IMPLEMENTED AND VERIFIED` | Database row + JSON line for every action |
@@ -199,15 +218,15 @@ Ubuntu host - services, timers, reboot recovery - is still unverified, and
 | --- | --- | --- |
 | Migrations without destroying records | `IMPLEMENTED AND VERIFIED` | Migration 2 added the traffic tables; migration is idempotent (`tests/test_migrations.py`) |
 | Account, protocol, expiry, quota, connection limit, audit, maintenance records | `IMPLEMENTED AND VERIFIED` | `accounts` (migration 3 adds `max_connections`), `ssh_account_map`, `operations`, `audit_events` |
-| Domain, welcome-message and service settings stored | `PARTIALLY IMPLEMENTED` | Domain and ports live in `deizzen.yaml`, not the database; a welcome message is not stored at all |
+| Domain, welcome-message and service settings stored | `PARTIALLY IMPLEMENTED` | Domain and ports live in `deizzen.yaml`, not the database; a welcome message is not stored at all (ORB-008) |
 | Bandwidth records | `IMPLEMENTED AND VERIFIED` | `traffic_daily`, `traffic_counters` (server) and `usage_daily`, `usage_sockets`, `usage_samples` (per account); migration 4 upgrades an existing database without losing a record (`tests/test_migrations.py`) |
 | Usage history survives account deletion | `IMPLEMENTED AND VERIFIED` | `usage_daily` is keyed by account id with no foreign key, so removing a tombstone keeps the traffic history |
 | Rollback of partially completed operations | `IMPLEMENTED AND VERIFIED` | A failed database write deletes the fresh Linux account |
 
 ## §16 Backup and restore
 
-`NOT IMPLEMENTED` — Phase 6. No backup is created, verified or restored by
-DEIZZEN, and the screen says exactly that.
+`NOT IMPLEMENTED` — ORB-011, Phase 6. No backup is created, verified or restored
+by DEIZZEN, and the screen says exactly that.
 
 ## §17 Compatibility and testing
 
@@ -217,7 +236,7 @@ DEIZZEN, and the screen says exactly that.
 | Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | Full suite run on 3.10.12 (Ubuntu 22.04.5) and 3.12.3 (Ubuntu 24.04.5) |
 | Lint, format, strict typing | `IMPLEMENTED AND VERIFIED` | `ruff check`, `ruff format --check`, `mypy --strict` |
 | SSH lifecycle on a real host | `IMPLEMENTED AND VERIFIED` | See the verification record |
-| Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` for userspace work; booted-host behaviour (services, timers, reboot) remains `BLOCKED` |
+| Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` for userspace work; booted-host behaviour (services, timers, reboot) remains unverified and is tracked as ORB-005 |
 | Dashboard rendering tests | `IMPLEMENTED AND VERIFIED` | `tests/test_dashboard.py`, `tests/test_console.py` |
 | Login-limit file tests | `IMPLEMENTED AND VERIFIED` | `tests/test_login_limits.py`: PAM chain, atomic write, malformed block, external conflict, dry run, permissions |
 | Receipt/connection-format tests | `IMPLEMENTED AND VERIFIED` | `tests/test_dashboard.py`: quick field, both payloads, inactive relay warning, IPv6 bracket |
@@ -240,20 +259,21 @@ DEIZZEN, and the screen says exactly that.
 | --- | --- |
 | README describing implemented functionality only | `IMPLEMENTED AND VERIFIED` |
 | SECURITY, ARCHITECTURE, PHASED_PLAN updated | `IMPLEMENTED AND VERIFIED` |
-| Ubuntu claims matching verified results | `IMPLEMENTED AND VERIFIED` — the documents now say Ubuntu is unverified |
+| Ubuntu claims matching verified results | `IMPLEMENTED AND VERIFIED` — the documents distinguish userspace Ubuntu from a booted host |
+| Outstanding requirements register | `IMPLEMENTED AND VERIFIED` — [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md) tracks the carried items by ID |
 | This requirement map | `IMPLEMENTED AND VERIFIED` |
 
 ## §19 Phases
 
 | Phase | Status |
 | --- | --- |
-| 1 — Foundation and corrections | `IMPLEMENTED AND VERIFIED` for everything that does not need Ubuntu |
-| 2 — SSH account experience | `IMPLEMENTED BUT NOT FULLY VERIFIED` — credentials, expiry, receipts, formats, paging and PAM limits are in place and a live blocked login is proven; a real client connection is still open |
-| 3 — Domain and welcome messages | `PARTIALLY IMPLEMENTED` — domain change works; welcome message open |
-| 4 — Protocol integrations | `NOT IMPLEMENTED` (blocked on Xray) |
-| 5 — Bandwidth and connection monitoring | `PARTIALLY IMPLEMENTED` — server-wide and per-account SSH accounting, quotas and sessions done; proxy-protocol accounting is open |
-| 6 — Automation and administration | `NOT IMPLEMENTED` |
-| 7 — Final verification | `BLOCKED` on Ubuntu access |
+| 1 — Foundation and corrections | `IMPLEMENTED AND VERIFIED` for everything that does not need a booted Ubuntu host |
+| 2 — SSH account experience | `IMPLEMENTED BUT NOT FULLY VERIFIED` — credentials, expiry, receipts, formats, paging and PAM limits are in place and a live blocked login is proven; a real client connection is still open (ORB-007) |
+| 3 — Measured bandwidth and quotas (owner numbering) | `IMPLEMENTED AND VERIFIED` for SSH; proxy accounting is ORB-001 and SSH-WS separation is ORB-002 |
+| 4 — Protocol integrations and proxy accounting | `NOT IMPLEMENTED` — ORB-001, ORB-006, ORB-007, ORB-014, ORB-015 |
+| 5 — Connection experience and monitoring remainder | `NOT IMPLEMENTED` — ORB-002, ORB-003, ORB-008, ORB-013 |
+| 6 — Automation and administration | `NOT IMPLEMENTED` — ORB-004, ORB-005, ORB-009, ORB-010, ORB-011, ORB-012, ORB-016, ORB-017, ORB-018, ORB-019 |
+| 7 — Final verification | `BLOCKED` on booted Ubuntu access; the reboot matrix is ORB-005 |
 
 ## What Phase 3 delivered in this change
 

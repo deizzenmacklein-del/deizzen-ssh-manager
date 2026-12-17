@@ -83,8 +83,8 @@ Not counted, with the reason:
 | --- | --- |
 | A connection that ends between two samples, beyond the last sample | the counters die with the connection; the loss is at most one sampling interval |
 | Traffic the account generates outside its SSH sessions (a daemon it runs, an outbound `ssh`) | not usage of the hosted SSH account; those sockets are not on the SSH service port |
-| SSH-WebSocket separately | the relay (when it exists) terminates a WebSocket and opens a plain SSH connection, so the login is the same sshd connection and is counted as SSH. It cannot be separated from a direct login |
-| Trojan, VLESS, VMess | those need the Xray statistics API (StatsService with per-user counters), which arrives with the protocol integration. Their usage is reported as **not measured**, never as zero |
+| SSH-WebSocket separately | the relay does not exist yet. When it does, it terminates a WebSocket and opens a plain SSH connection, so the login is the same sshd connection and is counted as SSH. It cannot be separated from a direct login today; the investigation is ORB-002 |
+| Trojan, VLESS, VMess | those need the Xray statistics API (StatsService with per-user counters), which arrives with the protocol integration. Their usage is reported as **not measured**, never as zero. This is ORB-001 |
 | Server-wide traffic as account traffic | server totals come from interface counters and are never divided between accounts |
 
 ## 4. The ledger and why repeated sampling is safe
@@ -183,9 +183,9 @@ sudo deizzen usage reset alice --yes     # clear the quota counters, keep the hi
 
 Run `deizzen usage sample` from cron or a systemd timer while no administrator is
 looking: the more often it runs, the smaller the part of a closing session that
-goes unseen. The dashboard samples opportunistically whenever it is drawn (a
-database write, never a host change), and the bandwidth screen offers the full
-sweep as an explicit action.
+goes unseen. The dashboard records a server-wide interface sample whenever it is
+drawn (a database write, never a host change); it does not sample per-account
+usage. The bandwidth screen offers the full sweep as an explicit action.
 
 One sweep also checks quotas, so a single timer entry covers measurement and
 enforcement:
@@ -196,3 +196,58 @@ enforcement:
 
 The installer and the systemd timer itself belong to a later phase; until then
 that line is the documented way to schedule it.
+
+## 8. Open items and the accuracy of the cutoff
+
+Phase 3 is complete for SSH. The remaining work is tracked by ID in
+[`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md):
+
+| ID | Item | Current state |
+| --- | --- | --- |
+| ORB-001 | Trojan, VLESS and VMess accounting | No counter source. They stay `not measured`; quotas are `UNKNOWN` and are never locked |
+| ORB-002 | SSH-WS separated from direct SSH | Not available. The relay does not exist; an SSH-WS login is counted inside SSH and cannot be separated today |
+| ORB-003 | Exact quota cutoff | Enforcement is at sample time, not at the byte limit |
+| ORB-004 | Automatic sampling | Manual `deizzen usage sample` or an operator cron entry; no DEIZZEN timer |
+| ORB-005 | Reboot recovery | A process restart is proven; a machine reboot is unverified |
+
+### What the current enforcement guarantees
+
+Let `T` be the interval between samples in seconds and `R` the throughput of a
+connection in bytes per second. The sweep can only act on a measurement it has
+taken, so:
+
+* an open session can add up to `R x T` after the sample that last saw it below
+  the quota before the sample that locks it;
+* a session that closes between samples loses its final interval, also up to
+  `R x T` if it was sampled at least once in that interval;
+* a session that opens and closes entirely between two samples is never seen at
+  all, so all of its traffic is lost from the ledger.
+
+While sampling is manual, `T` is whatever the operator chooses, so **no maximum
+overshoot in bytes can be claimed today**. The only truthful guarantee is: the
+account is locked on the first sample that observes it at or above its quota.
+The lock is real - the host shell, password and open sessions are changed - but
+it is not a byte-exact cutoff, and the documentation must not describe it as one.
+
+ORB-003 will measure the real overshoot at a fixed interval and link rate and
+record the maximum and median observed values. If a mechanism cannot do better
+than sampling, that measured bound is the guarantee; a theoretical claim without
+a measurement is not enough.
+
+### What the proxy protocols will need
+
+ORB-001 needs three things before a proxy number can appear: an engine identity
+that maps one account to one set of counters, a loopback-only StatsService that
+reports per-user uplink and downlink, and a ledger that applies the same
+baseline, replay and reset rules as the SSH collector. The counter source is
+cumulative and resets when the engine restarts, so the collector must treat a
+restart as a new baseline rather than a negative delta. Quota enforcement must
+revoke the real engine credential; changing the database status alone would be a
+fake enforcement.
+
+### What automatic sampling will change
+
+ORB-004 will replace the operator cron line with a persistent systemd timer. A
+fixed interval narrows the lost tail and makes the `R x T` bound meaningful, but
+it does not turn sampling into an exact cutoff. ORB-003 must still be measured
+and documented after the timer exists.

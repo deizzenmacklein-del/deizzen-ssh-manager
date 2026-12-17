@@ -577,7 +577,7 @@ def welcome_screen(
                 "",
                 stream.yellow(
                     "Editing and applying a welcome message is not implemented in this "
-                    "release (Phase 3)."
+                    "release (tracked as ORB-008)."
                 ),
                 "",
                 stream.dim(

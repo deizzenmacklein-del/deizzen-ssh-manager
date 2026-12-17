@@ -1,0 +1,292 @@
+# DEIZZEN ORBIT outstanding requirements register
+
+This register is the authoritative list of work that is **not finished**. It
+exists so that an open requirement cannot disappear when development moves to the
+next phase. It complements [`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md), which
+holds the row-by-row status of the master specification, and
+[`VERIFICATION.md`](VERIFICATION.md), which records how each claim is checked.
+
+## How to use this register
+
+* Every item has a stable ID (`ORB-nnn`). Use it in commits, tests and reports.
+* Status uses the vocabulary defined by the specification: `IMPLEMENTED AND
+  VERIFIED`, `IMPLEMENTED BUT NOT FULLY VERIFIED`, `PARTIALLY IMPLEMENTED`,
+  `NOT IMPLEMENTED`, `BLOCKED`.
+* An item is only closed when the code exists **and** the named verification ran.
+  Closing it means updating this register, the matching row in
+  `REQUIREMENTS_MAP.md`, and the evidence in `VERIFICATION.md` in the same
+  change.
+* A phase number below follows the order the owner is using for development.
+  Phase 3 is the measured-bandwidth phase that is complete for SSH. The original
+  plan put domain and welcome messages in Phase 3 and measurement in Phase 5;
+  because Phase 3 was used for bandwidth, that deferred work is tracked here as
+  ORB-008 and ORB-009 rather than being lost.
+* Nothing in this register authorises installing Xray, changing a production
+  VPS, or merging the pull request.
+
+## Summary
+
+| ID | Requirement | Status today | Planned phase | Verification | Dependency / blocker |
+| --- | --- | --- | --- | --- | --- |
+| ORB-001 | Trojan, VLESS and VMess per-account bandwidth accounting | `NOT IMPLEMENTED` | 4 | Two real clients, known transfers, StatsService counters compared; restart and replay checks | Xray integration and account lifecycle must exist first |
+| ORB-002 | SSH-WS accounting separated from direct SSH | `NOT IMPLEMENTED` | 5 | Direct and WebSocket logins with known transfers; separate or documented as inseparable | SSH-WS relay; must avoid double counting |
+| ORB-003 | Exact quota cutoff instead of sample-time enforcement | `PARTIALLY IMPLEMENTED` | 5 | Controlled saturation, measured overshoot at a fixed interval, no collateral lock | Shaping/accounting mechanism not selected; stable sampler needed for a bounded interval |
+| ORB-004 | Automatic bandwidth sampling | `NOT IMPLEMENTED` | 6 | Booted Ubuntu: timer, missed run, duplicate run, failure logging, restart | systemd units, installer, booted host |
+| ORB-005 | Reboot recovery of accounting, quotas and timers | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 6, rechecked in 7 | Real reboot on Ubuntu 22.04 and 24.04; ledger, baselines, timer and account states checked | Booted disposable Ubuntu hosts; ORB-004 for the timer |
+| ORB-006 | Trojan, VLESS and VMess account lifecycle | `NOT IMPLEMENTED` | 4 | Real client authenticates, is suspended, renewed and deleted via Xray config | Xray install and staged configuration management |
+| ORB-007 | SSH-WS relay and real client connection formats | `NOT IMPLEMENTED` | 4 | Real HTTP Custom client through the relay; payloads marked tested or not | Relay, relay host, Android client |
+| ORB-008 | Welcome message management | `NOT IMPLEMENTED` | 5 | Applied message visible on a real SSH login; client support documented | None beyond the SSH host |
+| ORB-009 | DNS verification after a domain change | `PARTIALLY IMPLEMENTED` | 6 | Change a domain, resolve it independently, confirm a mismatch is reported | Resolver diagnostics; no production DNS change |
+| ORB-010 | Installer, OS preflight, dependency checks and the domain prompt | `NOT IMPLEMENTED` | 6 | Install on clean Ubuntu 22.04 and 24.04; preflight reports the OS, dependencies and domain | Disposable Ubuntu hosts |
+| ORB-011 | Backup and restore with integrity checks | `NOT IMPLEMENTED` | 6 | Restore a backup on a clean host and verify accounts and settings | Installer and service definitions |
+| ORB-012 | Administrator authentication, roles and permissions | `NOT IMPLEMENTED` | 6 | Backend authorization tests plus a real login journey | A decision on the admin identity source |
+| ORB-013 | Proxy session monitoring, forced disconnect and proxy connection limits | `NOT IMPLEMENTED` | 5 | Real proxy sessions observed, disconnected and limited; unrelated sessions untouched | ORB-001 and ORB-006 |
+| ORB-014 | Nginx integration: managed sites, reverse proxy and safe reload | `NOT IMPLEMENTED` | 4 | A managed route is validated and reloaded; unrelated sites untouched | No Nginx management exists yet |
+| ORB-015 | TLS certificate lifecycle: issue, renew, validate, deploy, verify, roll back | `NOT IMPLEMENTED` | 4 | Public endpoint validates with a real certificate; failed deployment rolls back | No ACME or versioned certificate store exists |
+| ORB-016 | Port conflict detection and safe port changes | `NOT IMPLEMENTED` | 6 | Change a port on a disposable host, keep a recovery session, verify the new listener | The current SSH port is read, but there is no conflict check or safe change workflow |
+| ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | `BLOCKED` | 6 | Definition agreed before any code; then a real protocol test | Scope and protocol definitions are unconfirmed |
+| ORB-018 | Update management | `NOT IMPLEMENTED` | 6 | Stage, apply and roll back an update on a disposable host | No update workflow exists |
+| ORB-019 | Scheduled expiry and health runs | `PARTIALLY IMPLEMENTED` | 6 | Timer fires after reboot; expiry and health results are logged | `deizzen expire` is manual; no timer exists |
+
+The detailed sections below cover the five items that were explicitly carried
+into this register. The remaining rows are the other unfinished requirements from
+the master specification; their row-level status stays in
+[`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md).
+
+## ORB-001 - Trojan, VLESS and VMess bandwidth accounting
+
+**Status:** `NOT IMPLEMENTED`.
+
+**What exists today.** Only SSH has a measurement source. `usage.USAGE_SOURCES`
+marks Trojan, VLESS and VMess as `measured=False`; their usage is printed as
+`not measured`; their quota state is `UNKNOWN` and is never turned into
+`EXHAUSTED`. No Xray service, inbound or account exists yet.
+
+**Required implementation.**
+
+1. Add the Xray integration that owns the engine configuration, a loopback-only
+   management/API inbound, and staged validation before activation (ORB-006).
+2. Give every proxy account one stable identity in the engine (the Xray `email`
+   or equivalent field), stored in a mapping table so a counter name resolves to
+   exactly one ORBIT account. The identity must survive renewal and must not be
+   reused by a different account.
+3. Enable per-user uplink and downlink counters in the managed policy and read
+   them through the version-matched StatsService API over loopback. Do not parse
+   the engine's human log output for accounting.
+4. Convert cumulative counters into deltas in the same way the SSH ledger does:
+   persist a baseline, count the first sighting in full, add only increases,
+   handle a counter reset or engine restart, and make a replayed snapshot add
+   nothing. Store the result with the protocol dimension so VLESS bytes can never
+   become Trojan bytes.
+5. Feed the existing quota code. A proxy account with a quota is `NORMAL`,
+   `WARNING`, `EXHAUSTED` or `UNKNOWN` from measured counters only. Enforcement
+   must revoke the real engine credential or disable the account in the engine,
+   not just change the database row, and must record the same audit event as the
+   SSH path.
+6. Show the figures in `deizzen usage`, the account list and the dashboard only
+   after the source is real. Until then the current `not measured` output stays.
+
+**Phase and dependencies.** Phase 4, together with the proxy account lifecycle.
+It depends on a working Xray installation and on the staged configuration
+management; it cannot be completed by adding a database column alone.
+
+**Verification.** On a disposable Ubuntu host with Xray and two real clients,
+transfer a known volume on two different accounts and protocols at the same time;
+compare the stored deltas with an independent measurement; restart Xray and the
+application; run the same sample twice; confirm no cross-attribution and no
+double count. Then set a small quota, confirm the account is locked/revoked in
+the engine, confirm the next connection is refused, and confirm another account
+is unaffected. The exact commands belong in `VERIFICATION.md` when the
+integration exists.
+
+**What closes it.** Both counters are measured for all three protocols, the
+ledger and quota paths are tested, and real-client evidence is recorded.
+
+## ORB-002 - SSH-WS accounting separated from direct SSH
+
+**Status:** `NOT IMPLEMENTED` (the bytes are currently counted as SSH; separate
+accounting is not available).
+
+**What exists today.** There is no SSH-WebSocket relay. The collector sees the
+sshd side of a login, so an SSH-WS login - when a relay eventually forwards it -
+is the same sshd connection as a direct login. `docs/BANDWIDTH_ACCOUNTING.md`
+documents that the two cannot be separated today. No separate SSH-WS usage is
+shown anywhere.
+
+**Required investigation and implementation.**
+
+1. When the relay is built (ORB-007), record whether the forwarded connection
+   reaches sshd on a distinct loopback listener/port. A dedicated listener used
+   only by the relay would let attribution distinguish WebSocket traffic by
+   local port.
+2. If the relay must reuse the direct SSH listener, investigate whether the relay
+   can expose a per-connection mapping (public socket to authenticated account)
+   that the collector can join to the sshd socket. Do not guess from timing.
+3. Decide on one authoritative byte source. The public WebSocket socket and the
+   relay-to-sshd socket carry nearly the same bytes; counting both would double
+   count. The SSH-side counters exclude WebSocket framing, so document that
+   difference if the SSH side is chosen.
+4. If no reliable separation exists, keep the current behaviour - count the
+   login as SSH - and state the limitation in the dashboard, the bandwidth
+   documentation and this register. Never invent a separate SSH-WS figure.
+
+**Phase and dependencies.** Phase 5 for the accounting investigation; the relay
+is ORB-007 in Phase 4. It cannot be tested before the relay exists.
+
+**Verification.** With a relay running, hold one direct SSH login and one
+SSH-WebSocket login for the same or different accounts; transfer a known volume
+on each; compare the counters. Repeat after a relay restart. If the test shows
+the two cannot be separated, record that result as the closure evidence for a
+documented limitation rather than marking the feature implemented.
+
+## ORB-003 - Exact quota cutoff
+
+**Status:** `PARTIALLY IMPLEMENTED`. Enforcement happens when a sample runs, so
+traffic can overshoot between samples.
+
+**What exists today.** `deizzen usage sample` reads the kernel counters, stores
+the delta, and then `quotas.enforce` locks an account whose measured usage has
+reached its quota. Open sessions of that account are terminated. This is real
+enforcement, but it is **not** a byte-exact cutoff:
+
+* an open session can transfer more after the sample that saw it below the
+  quota and before the sample that locks it;
+* a session that closes between two samples loses its final interval;
+* while sampling is manual there is no fixed interval, so no maximum overshoot
+  in bytes can be claimed at all.
+
+**Required investigation and implementation.**
+
+1. Establish a measurable guarantee for the supported sampling interval. For a
+   connection running at `R` bytes per second and an interval of `T` seconds,
+   the overshoot of an open session is at most `R x T`; a session closing
+   between samples can also lose up to `R x T` after its last sample. With
+   manual sampling `T` is unbounded, so the current guarantee is "at sample
+   time", not a byte limit.
+2. Evaluate mechanisms that could enforce closer to the byte limit on Linux:
+   per-session cgroup accounting with an eBPF drop/count hook, `nftables` quota
+   objects, and traffic-control policing by uid or connection. None of these is
+   implemented or tested, and each has limitations (per-uid rules affect traffic
+   outside the hosted account; SSH is one multiplexed connection per login;
+   kernel and cgroup support differ between Ubuntu 22.04 and 24.04).
+3. Choose a mechanism only if it can target one account, preserve the audit
+   trail, avoid unrelated users, and be recovered after a restart. Otherwise keep
+   sampling enforcement and state the best achievable guarantee.
+4. Measure the real overshoot on a disposable host at a documented interval and
+   link rate; report the maximum and median observed overshoot, not a
+   theoretical promise.
+
+**Phase and dependencies.** Phase 5. The proxy enforcement design in Phase 4
+must use the same conclusion. A stable sampler (ORB-004) is needed before a
+bounded interval can be claimed; the current manual sampler has no fixed period.
+
+**Verification.** Saturate a test account past a small quota at a known rate,
+sample at the documented interval, and compare the bytes stored at lock time with
+the quota. Repeat several times and record the spread. Confirm that only the
+target account is locked and that its open sessions end. If exact enforcement is
+not achievable, the verification closes the investigation with a documented
+limitation, not with a claim of exactness.
+
+## ORB-004 - Automatic bandwidth sampling
+
+**Status:** `NOT IMPLEMENTED`. Sampling is manual (or an operator-installed cron
+entry); there is no DEIZZEN timer.
+
+**What exists today.** `deizzen usage sample` is idempotent, records a run key,
+and is safe to call from cron. The dashboard records a server-wide interface
+sample when it is drawn; it does **not** take a per-account usage sample, and a
+drawn screen is not a schedule. No systemd service or timer is installed, no
+missed-run recovery exists, and no failure alert is scheduled.
+
+**Required implementation (Phase 6, explicitly preserved).**
+
+1. Add a systemd service and timer (or a justified equivalent) that run the
+   sampler on a documented interval.
+2. Use the configured timezone for day and month buckets; schedule in a way that
+   does not shift the accounting period.
+3. Make the unit oneshot and non-overlapping, with a bounded runtime, so a slow
+   run cannot stack up.
+4. Enable persistent scheduling so a missed run is caught up after downtime, and
+   rely on the existing sample key to make a replay harmless.
+5. Log each run and each failure to the application/journal log; expose the last
+   run, last success and last error in diagnostics.
+6. Keep resource use small: one read-only `ss`, one database transaction, no
+   packet capture and no long-running daemon.
+7. Document the interval and its effect on ORB-003's overshoot bound.
+
+**Phase and dependencies.** Phase 6. It needs the systemd unit files, the
+installer (ORB-010) and a booted Ubuntu host for verification.
+
+**Verification.** On booted Ubuntu 22.04 and 24.04: install the timer, confirm it
+fires, stop it across a scheduled time and confirm `Persistent=true` catches up,
+run the sampler twice with the same key and confirm the second run adds nothing,
+force a sampler failure and confirm it is logged, restart the application and
+confirm the schedule and ledger are intact. Until then the documented manual
+command remains `deizzen usage sample` from cron.
+
+## ORB-005 - Reboot recovery
+
+**Status:** `IMPLEMENTED BUT NOT FULLY VERIFIED`. Persistence across an
+application restart is proven; recovery after a real reboot is not.
+
+**What exists today.** Usage is stored in SQLite (`usage_daily`,
+`usage_samples`, `usage_sockets`), the baseline key includes the kernel boot id,
+and separate processes were proven to read the same ledger. The Ubuntu runs were
+userspace chroots without systemd, so no booted host, service start or timer
+resume was observed.
+
+**Required implementation and verification.**
+
+1. On disposable, booted Ubuntu 22.04 LTS and 24.04 LTS hosts, record the ledger
+   and account state, reboot, and verify that the database opens, the schema
+   version is unchanged, and every usage row, quota counter and audit event is
+   still present.
+2. Confirm that baselines from the previous boot are not matched to new
+   connections. The boot id is already part of the key; verify it in practice and
+   confirm a reused 4-tuple is counted from zero rather than from the old total.
+3. Once ORB-004 exists, confirm the timer starts after reboot, a missed run is
+   caught up, and the next sample does not duplicate the last pre-reboot sample.
+4. Confirm quota and expiry state after reboot: an account locked before the
+   reboot stays locked, an exhausted quota is still enforced, and an expired
+   account is not reactivated by a restart.
+5. Confirm the managed services and timers start, and that a session open before
+   the reboot is gone without inventing its tail traffic.
+6. Record the real reboot evidence in `VERIFICATION.md`; keep "process restart"
+   and "machine reboot" as separate claims.
+
+**Phase and dependencies.** Phase 6 for the timer and service work, rechecked in
+Phase 7. It requires booted disposable Ubuntu 22.04/24.04 hosts; it must not be
+run on the production VPS.
+
+**What closes it.** The reboot matrix has been run on both Ubuntu targets and
+every check above has an observed result. A userspace chroot run or a process
+restart does not close it.
+
+## Carried open work
+
+The following rows are also unfinished. They stay in this register so the five
+items above do not become the only visible backlog.
+
+| ID | Requirement | Status | Phase | Required next step |
+| --- | --- | --- | --- | --- |
+| ORB-006 | Trojan, VLESS and VMess account lifecycle (create, renew, suspend, activate, delete, client configuration) | `NOT IMPLEMENTED` | 4 | Add the Xray service and staged configuration; create, renew, suspend and delete real engine credentials; validate before reload |
+| ORB-007 | SSH-WebSocket relay and the Nginx/HTTP Custom payload verification | `NOT IMPLEMENTED` | 4 | Build the restricted relay; test a real HTTP Custom client; keep both payloads reference-only until that test passes |
+| ORB-008 | Welcome message management with preview, apply and per-client support notes | `NOT IMPLEMENTED` | 5 | Store the message, preview and apply it, verify it on a real login, and document which clients cannot show it |
+| ORB-009 | DNS check after a domain change (does the domain resolve to this host?) | `PARTIALLY IMPLEMENTED` | 6 | Resolve the name after a change, compare it with the host address, and report a mismatch without changing DNS |
+| ORB-010 | Installer with OS preflight, dependency checks and the domain prompt | `NOT IMPLEMENTED` | 6 | Write the installer: OS/dependency/storage checks, directory creation, migration, domain prompt, no destructive overwrite |
+| ORB-011 | Backup and restore with manifest, checksum, safe restore and rollback | `NOT IMPLEMENTED` | 6 | Add a manifest, checksum, protected sensitive content, a restore rehearsal and a rollback copy |
+| ORB-012 | Administrator authentication, roles and backend permissions | `NOT IMPLEMENTED` | 6 | Add an admin identity, roles, backend authorization checks and an audit row for every privileged action |
+| ORB-013 | Proxy session monitoring, forced disconnect and per-account proxy connection limits | `NOT IMPLEMENTED` | 5 | Read real proxy sessions, disconnect through the engine, and enforce a per-account limit only where the protocol supports it |
+| ORB-014 | Nginx integration and safe reload | `NOT IMPLEMENTED` | 4 | Manage a site, validate it before reload, reload only on success, and leave unrelated sites untouched |
+| ORB-015 | TLS certificate lifecycle | `NOT IMPLEMENTED` | 4 | Issue and renew through ACME, version the certificate, verify chain/key, deploy, verify the endpoint and roll back on failure |
+| ORB-016 | Port conflict detection and safe port changes | `NOT IMPLEMENTED` | 6 | Detect the occupied listener, refuse an unsafe change, keep a recovery session, and verify the new listener |
+| ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | `BLOCKED` | 6 | Agree the protocol, authentication and scope first; do not add a menu entry without a real service behind it |
+| ORB-018 | Update management | `NOT IMPLEMENTED` | 6 | Stage, apply and roll back an update with version and health checks |
+| ORB-019 | Scheduled expiry and health runs | `PARTIALLY IMPLEMENTED` | 6 | Install the expiry and health timers, log their results, and catch up after downtime |
+
+## What this register does not do
+
+It does not change any runtime behaviour, install a protocol engine, create a
+systemd unit, or mark a phase complete. It records the work and the evidence that
+will be required. The current implementation remains the Phase 3 state described
+in [`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md).

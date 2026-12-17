@@ -12,7 +12,9 @@ protocols (Trojan, VLESS, VMess), the SSH-WebSocket relay, welcome messages, the
 installer and backups are **not implemented**; and per-account bandwidth is only
 measured for SSH, because the proxy protocols have no counter source yet.
 [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) classifies every
-requirement of the master specification.
+requirement of the master specification, and
+[`docs/OUTSTANDING_REQUIREMENTS.md`](docs/OUTSTANDING_REQUIREMENTS.md) tracks the
+open work by ID so it cannot disappear between phases.
 
 ## What works today
 
@@ -100,7 +102,10 @@ requirement of the master specification.
 | What the Ubuntu runs were not | a booted server: no systemd, so service start/stop, timers and reboot behaviour are unverified |
 | PAM `maxlogins` enforcement | proven with real `sshd` logins: limit 1 refused the second session (`There were too many logins for '<user>'`, exit 254), limit 2 refused the third, removal let it through - on Amazon Linux 2023, Ubuntu 22.04.5 and Ubuntu 24.04.5 |
 | What a limit counts | interactive login sessions only. `pam_limits` counts `utmp` records and OpenSSH writes one only for sessions with a terminal, so `ssh host command` and port-forward-only sessions are not counted; a host without `/run/utmp` enforces nothing, and DEIZZEN then refuses to store a limit |
-| Real HTTP Custom client | **not tested**: the field shape is documented by independent guides, but no Android client was driven and no SSH-WebSocket relay exists yet |
+| Real HTTP Custom client | **not tested**: the field shape is documented by independent guides, but no Android client was driven and no SSH-WebSocket relay exists yet (ORB-007) |
+| Proxy-protocol bandwidth | **not measured**: Trojan, VLESS and VMess need the Xray statistics API; their quotas stay `UNKNOWN` (ORB-001) |
+| SSH-WS bandwidth separately | **not available**: an SSH-WS login is the same sshd connection and is counted as SSH (ORB-002) |
+| Automatic sampling and reboot recovery | **not implemented or verified**: sampling is manual and no booted Ubuntu host was available; a process restart is proven, a machine reboot is not (ORB-004, ORB-005) |
 | Per-account bandwidth on a real host | Ubuntu 22.04.5 with a real `sshd` and a real SSH client: a 4 MiB transfer was attributed to the right account to the byte (`bytes_acked:5681942` stored as `5681942`), a second sample added `0 B`, and 6 unrelated connections on the host were excluded |
 | Quota enforcement on a real host | the same host: setting a 1 MiB quota and sampling produced `1 suspended`, the shell became `/usr/sbin/nologin`, the password was locked, both open sessions were terminated, and a fresh login was refused (`Permission denied`, exit 5). Raising the quota and activating restored login |
 
@@ -262,7 +267,8 @@ non-login shell) and its open sessions are ended, then the action is audited.
 Restoring access is explicit: raise the quota or reset the usage, then
 `deizzen activate`. `quota_enforcement: false` measures without locking.
 [`docs/BANDWIDTH_ACCOUNTING.md`](docs/BANDWIDTH_ACCOUNTING.md) has the full
-explanation.
+explanation, including why sampling is not an exact byte cutoff and what remains
+open (ORB-001 to ORB-005).
 
 ## The dashboard
 
@@ -320,6 +326,8 @@ Documentation:
   measured and attributed, how quotas are enforced, and the known limits.
 * [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) - every requirement of
   the master specification with its real status.
+* [`docs/OUTSTANDING_REQUIREMENTS.md`](docs/OUTSTANDING_REQUIREMENTS.md) - the
+  open-work register with IDs, phase, verification method and blockers.
 * [`docs/PHASED_PLAN.md`](docs/PHASED_PLAN.md) - phases and exit criteria.
 * [`docs/CLIENT_COMPATIBILITY.md`](docs/CLIENT_COMPATIBILITY.md) - what was and
   was not verified about client connection formats.

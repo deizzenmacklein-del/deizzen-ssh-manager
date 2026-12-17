@@ -6,7 +6,9 @@ This document answers one question for every connection format DEIZZEN prints:
 The rule is simple: generating a string is not proof that a client can connect
 with it. A format is only marked *tested* here when a real client was driven
 against a real SSH-WebSocket relay. No such test has been performed for this
-phase, so every row below is either *documented format* or *not verified*.
+phase, so every row below is either *documented format* or *not verified*. The
+relay and the real-client test are tracked as ORB-007 in
+[`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md).
 
 ## What DEIZZEN prints
 

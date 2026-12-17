@@ -1,12 +1,14 @@
 # DEIZZEN architecture
 
-Phase 3 implements the application foundation, the ORBIT console, real SSH
-account management, the full account receipt, PAM-enforced simultaneous login
-limits, measured per-account bandwidth and quota enforcement. Everything in this document describes code that exists in
+The current Phase 3 state implements the application foundation, the ORBIT
+console, real SSH account management, the full account receipt, PAM-enforced
+simultaneous login limits, measured per-account bandwidth and quota enforcement.
+Everything in this document describes code that exists in
 `src/deizzen`. Features that are planned but not implemented are listed in
-[`PHASED_PLAN.md`](PHASED_PLAN.md) and classified row by row in
-[`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md); none of them is presented as
-working.
+[`PHASED_PLAN.md`](PHASED_PLAN.md), classified row by row in
+[`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md) and tracked by ID in
+[`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md); none of them is
+presented as working.
 
 ## Principles
 

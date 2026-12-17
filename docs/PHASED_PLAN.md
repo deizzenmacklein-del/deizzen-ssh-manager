@@ -34,11 +34,11 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | Account engagement summary from stored records | implemented and verified |
 | `deizzen diagnose` health checks | implemented and verified |
 | Primary domain stored once and reused on receipts | implemented and verified |
-| HTTP Custom payload generation | implemented and verified |
+| HTTP Custom payload generation | implemented; values verified against a real login, but the relay and client path are not tested (ORB-007) |
 | Tests, lint, type check, CI on Python 3.10 and 3.12 | implemented and verified |
-| Ubuntu 22.04 / 24.04 compatibility | userspace verified on the official 22.04.5 and 24.04.5 base images; a booted host is still unverified |
+| Ubuntu 22.04 / 24.04 compatibility | userspace verified on the official 22.04.5 and 24.04.5 base images; a booted host (services, timers, reboot) is unverified (ORB-005) |
 
-### SSH account experience (Phase 2, implemented)
+### SSH account experience (Phase 2, implemented; client verification open)
 
 | Feature | Status |
 | --- | --- |
@@ -48,13 +48,13 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | Paginated account list with limit and online columns | implemented and verified |
 | PAM `maxlogins` connection limits, stored and enforced at login | implemented and verified, including real blocked logins on Ubuntu 22.04.5, Ubuntu 24.04.5 and Amazon Linux 2023 (limit, boundary and removal) |
 | Limit change action with host/record comparison | implemented and verified |
-| Quick connection field (`host:port@user:password`) | implemented; format documented, **no real client test** |
-| Nginx `CONNECT` payload | implemented; **relay absent, not tested** |
-| HTTP Custom WebSocket payload | implemented; **relay absent, not tested** |
+| Quick connection field (`host:port@user:password`) | implemented; format documented, **no real client test** (ORB-007) |
+| Nginx `CONNECT` payload | implemented; **relay absent, not tested** (ORB-007) |
+| HTTP Custom WebSocket payload | implemented; **relay absent, not tested** (ORB-007) |
 | Client compatibility matrix | implemented as `docs/CLIENT_COMPATIBILITY.md`; it states what is unverified |
-| Ubuntu 22.04 / 24.04 for the above | userspace verified on the official 22.04.5 and 24.04.5 base images; booted-host behaviour (systemd services, timers, reboot) still unverified |
+| Ubuntu 22.04 / 24.04 for the above | userspace verified on the official 22.04.5 and 24.04.5 base images; booted-host behaviour (systemd services, timers, reboot) is unverified (ORB-005) |
 
-### Measured bandwidth and quotas (delivered in this phase)
+### Measured bandwidth and quotas (Phase 3, delivered for SSH)
 
 | Feature | Status |
 | --- | --- |
@@ -69,38 +69,54 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | Change quota / reset usage, both audited | implemented and verified |
 | Usage history kept across a reset and an account deletion | implemented and verified |
 | Dashboard figures for measured / near-quota / over-quota accounts | implemented and verified |
-| Trojan, VLESS, VMess per-account usage | not implemented - needs the Xray statistics API (Phase 4) |
-| SSH-WS counted separately from SSH | not possible: it is the same sshd connection; documented |
+| Trojan, VLESS, VMess per-account usage | not implemented - ORB-001, Phase 4: needs the Xray statistics API, an account-to-identity map and quota enforcement |
+| SSH-WS counted separately from SSH | not implemented - ORB-002, Phase 5: today it is the same sshd connection and is counted as SSH; separation is unverified |
+| Exact quota cutoff | not implemented - ORB-003, Phase 5: enforcement is at sample time and can overshoot |
+| Automatic sampling | not implemented - ORB-004, Phase 6: manual command or operator-installed cron only |
+| Reboot recovery | unverified - ORB-005: process restart is proven, a machine reboot is not |
 
-### Not implemented
+### Outstanding work tracked by ID
 
-| Feature | Phase |
-| --- | --- |
-| SSH-over-HTTP relay and SSH-WebSocket endpoint (needed by both payloads) | 3 |
-| Busybox-free installer: OS detection, pre-install report, dependency install | 2 |
-| systemd units and timers, scheduled expiry and health runs | 6 |
-| Welcome message management (SSH banner and per-protocol message) | 3 |
-| SSH-over-HTTP relay and SSH-WebSocket endpoint | 3 |
-| Nginx integration, virtual hosts, reverse proxy | 3 |
-| TLS certificate lifecycle (issue, renew, verify, roll back) | 3 |
-| Port conflict detection and safe port changes | 3 |
-| Xray installation, managed configuration, staged activation | 4 |
-| VLESS, VMess, Trojan account families and client configuration | 4 |
-| Proxy protocol session monitoring and forced disconnect | 5 |
-| Administrator accounts, roles, permissions | 6 |
-| Backup, restore, integrity checks, rollback | 6 |
-| DNS resolution check after a domain change, resolver diagnostics | 6 |
-| DNS plugin, UMS, Shadowsocks, multi-server profiles | 6 |
+The authoritative detail, verification method and blockers are in
+[`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md). This is the roadmap
+view by phase.
+
+| ID | Feature | Phase |
+| --- | --- | --- |
+| ORB-006 | Xray installation, managed configuration, staged activation and Trojan/VLESS/VMess accounts | 4 |
+| ORB-001 | Proxy per-account bandwidth accounting and quota enforcement | 4 |
+| ORB-007 | SSH-over-WebSocket relay and real-client payload verification | 4 |
+| ORB-014 | Nginx integration and safe reload | 4 |
+| ORB-015 | TLS certificate lifecycle | 4 |
+| ORB-002 | SSH-WS separate accounting | 5 |
+| ORB-003 | Exact quota cutoff investigation and measurement | 5 |
+| ORB-008 | Welcome message management | 5 |
+| ORB-013 | Proxy session monitoring, forced disconnect and connection limits | 5 |
+| ORB-004 | Automatic sampling timer | 6 |
+| ORB-005 | Reboot recovery verification | 6, rechecked in 7 |
+| ORB-009 | DNS check after a domain change | 6 |
+| ORB-010 | Installer, OS preflight, dependency checks and the domain prompt | 6 |
+| ORB-011 | Backup and restore | 6 |
+| ORB-012 | Administrator authentication and permissions | 6 |
+| ORB-016 | Port conflict detection and safe port changes | 6 |
+| ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | 6, blocked on definition |
+| ORB-018 | Update management | 6 |
+| ORB-019 | Scheduled expiry and health runs | 6 |
+
+The duplicate relay row and stale phase numbers from the previous version are
+gone; every open row above has an ID.
 
 ### Needs a decision before implementation
 
 | Topic | Why it blocks design |
 | --- | --- |
-| Traffic accounting source for the proxy protocols | Decided for SSH: the kernel's per-connection counters (`tcp_info` via `ss`), attributed through the sshd session uid. Trojan, VLESS and VMess still need the Xray Statistics API (per-user counters over the loopback API) before they can have quotas |
-| Quota enforcement | Decided: lock the account and end its sessions when a sample sees the quota exhausted, with the sampling accuracy documented in [`BANDWIDTH_ACCOUNTING.md`](BANDWIDTH_ACCOUNTING.md) |
+| Traffic accounting source for the proxy protocols | Decided for SSH: the kernel's per-connection counters (`tcp_info` via `ss`), attributed through the sshd session uid. Trojan, VLESS and VMess need the Xray Statistics API and one stable engine identity per account (ORB-001); the exact engine version and counter surface must be pinned first |
+| Quota enforcement | Decided for SSH: lock the account and end its sessions when a sample sees the quota exhausted. This is sampling enforcement, not an exact cutoff (ORB-003). Proxy enforcement must revoke the real engine credential (ORB-001) |
+| Xray version and StatsService surface | The managed version determines the configuration schema, per-user counter names and the client configuration fields. It must be pinned before ORB-001/ORB-006; older VMess options cannot be assumed to remain valid |
+| SSH-WebSocket relay | The relay must be restricted, preserve an account mapping for attribution (ORB-002) and not become an open proxy. No implementation has been chosen |
 | "DNS plugin" and "UMS" | Both are names without a defined protocol, authentication method or server component |
 | Shadowsocks and multi-server profiles | Not in the primary specification; scope and credential storage need confirmation |
-| Client connection formats | The format is now documented, not guessed, but a real HTTP Custom test is still required before claiming compatibility; see `docs/CLIENT_COMPATIBILITY.md` |
+| Client connection formats | The format is documented, not guessed, but a real HTTP Custom test is still required before claiming compatibility (ORB-007); see `docs/CLIENT_COMPATIBILITY.md` |
 | Licence | Not yet chosen; the repository carries no licence file |
 
 ## Phases
@@ -108,16 +124,19 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 Each phase is frozen once its exit criteria are met: no rewrite of working code,
 no removal of working features, regression tests before every change.
 
-**Numbering note.** The owner's latest instruction calls the bandwidth work
-"Phase 3". The ordered plan below was written earlier and puts bandwidth in
-Phase 5, so the two numbers refer to the same work; the phase list keeps its own
-order and the feature tables above say what is actually delivered.
+**Numbering note.** Development follows the owner's running order. Phase 3 is
+the measured-bandwidth and quota phase; the original specification called that
+work Phase 5. The original Phase 3 (domain and welcome messages) was not
+delivered under that number: the domain change is implemented, while DNS
+verification (ORB-009) and welcome messages (ORB-008) stay in the register. The
+list below is the single sequence from now on; phase numbers in earlier reports
+refer to this table.
 
 ### Phase 1 - Foundation, console and SSH accounts (complete)
 
 Scope: the implemented rows above.
 
-Exit criteria, all met except the Ubuntu item:
+Exit criteria, all met for userspace; the booted-host item is tracked as ORB-005:
 
 * `create ssh`, `list`, `show`, `renew`, `suspend`, `activate`, `passwd`,
   `delete` and `expire` work against the Linux user database, verified with
@@ -157,50 +176,73 @@ both Ubuntu userspaces. What remains is a real HTTP Custom connection (needs the
 relay and the app) and a booted Ubuntu host. Phase 2 therefore stays open on that
 client verification, not on implementation.
 
-### Phase 3 - Domain and welcome messages
+### Phase 3 - Measured bandwidth and quotas (complete for SSH)
 
-Scope: welcome-message management with preview and apply, per-protocol delivery
-research, DNS resolution check after a domain change.
+Scope: per-account measurement, persistent ledger, quota states, enforcement,
+dashboard and account-list integration, and the account-level usage actions.
 
-Exit criteria: the applied message is verifiable on a real SSH login; the
-documentation lists which clients cannot display a server message; a domain
-change reports whether the domain actually resolves to this server.
+Delivered: kernel per-connection counters attributed through the sshd session
+uid, the `usage_daily` / `usage_sockets` / `usage_samples` ledger (migration 4),
+80%/90% thresholds, lock plus session termination on exhaustion, explicit
+`usage set` / `usage reset`, dashboard counts, and real-host evidence. See
+[`BANDWIDTH_ACCOUNTING.md`](BANDWIDTH_ACCOUNTING.md).
 
-### Phase 4 - Protocol integrations
+Exit criteria met for SSH: byte-exact attribution on a real host, a replay adds
+zero, two accounts never mix, an exhausted quota really stops the account and
+refuses the next login, and usage survives a process restart.
 
-Scope: Xray service management, staged configuration with validation and
-rollback, VLESS, VMess and Trojan account families, client configuration output.
+Open and explicitly carried: proxy accounting (ORB-001), SSH-WS separation
+(ORB-002), exact cutoff (ORB-003), automatic sampling (ORB-004), and reboot
+recovery (ORB-005). **Phase 3 is complete for SSH only, not for the proxy
+protocols.**
+
+### Phase 4 - Protocol integrations and proxy accounting (next)
+
+Scope: Xray service and staged configuration with validation and rollback;
+Trojan, VLESS and VMess account families with client configuration; per-user
+StatsService accounting and quota enforcement; the Nginx route and TLS lifecycle;
+the SSH-WebSocket relay and its real-client verification.
 
 Exit criteria: a real client authenticates and transfers traffic for each
 protocol; a bad configuration never reaches the running engine; each account has
-its own records, expiry and audit trail.
+its own records, expiry and audit trail; proxy bytes are attributed to exactly
+one account and repeated samples do not double count; an exhausted proxy quota
+revokes the real engine credential and the next connection is refused; the relay
+passes a real HTTP Custom test; the public TLS endpoint validates. See ORB-001,
+ORB-006, ORB-007, ORB-014 and ORB-015.
 
-### Phase 5 - Measurement
+### Phase 5 - Connection experience and monitoring remainder
 
-Done: SSH per-account collection and aggregation, quota reporting and
-enforcement, server-wide accounting, session reporting. See
-[`BANDWIDTH_ACCOUNTING.md`](BANDWIDTH_ACCOUNTING.md).
+Scope: SSH-WS separation, exact quota cutoff investigation and measurement,
+welcome-message management, and proxy session monitoring with forced disconnect
+and per-account limits.
 
-Remaining: proxy-protocol accounting (needs the Xray statistics API from Phase
-4) and proxy session monitoring with forced disconnect.
-
-Exit criteria for the remainder: counters survive collector downtime without
-double counting; reported numbers match an independent measurement; the accuracy
-of every enforcement mechanism is documented.
+Exit criteria: ORB-002 ends in either a reliable separated figure or a recorded
+"counted as SSH, not separable" limitation; ORB-003 reports a measured overshoot
+bound and an honest guarantee instead of calling sampling exact; ORB-008 produces
+a message that is visible on a real SSH login; ORB-013 observes and disconnects
+real proxy sessions without touching unrelated accounts.
 
 ### Phase 6 - Automation and administration
 
-Scope: installer, systemd timers, administrator authentication and permissions,
-backups with restore rehearsal, DNS diagnostics, the remaining integrations.
+Scope: the automatic sampler and scheduled expiry/health runs, reboot recovery,
+the installer with OS preflight and domain prompt, the DNS check after a domain
+change, backup and restore, administrator authentication and permissions, safe
+port changes, update management, and the optional integrations.
 
-Exit criteria: install, upgrade and restore rehearsed on disposable Ubuntu
-machines; the timer fires after a reboot; permission checks are enforced in the
-backend, not only in the menu.
+Exit criteria: automatic sampling runs on a timer and catches up a missed run
+(ORB-004); the timer fires after reboot and the reboot matrix passes on Ubuntu
+22.04 and 24.04 (ORB-005); install, upgrade and restore are rehearsed on
+disposable Ubuntu machines (ORB-010, ORB-011, ORB-018); permission checks are
+enforced in the backend, not only in the menu (ORB-012); the domain change
+reports whether the name actually resolves (ORB-009).
 
 ### Phase 7 - Final verification
 
-Scope: full regression, Ubuntu compatibility on both targets, security review,
-documentation review.
+Scope: full regression, Ubuntu compatibility on both booted targets, real-client
+tests, reboot and recovery matrix, security review, documentation review.
 
-Exit criteria: every row of `REQUIREMENTS_MAP.md` is either verified or
-explicitly out of scope, with the evidence recorded.
+Exit criteria: every row of `REQUIREMENTS_MAP.md` and
+[`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md) is either verified or
+explicitly out of scope, with the evidence recorded. No open row may be silently
+removed to make the phase look complete.
