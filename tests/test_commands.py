@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from deizzen import commands
+from deizzen import commands, migrations
 from deizzen.config import Config
 from deizzen.models import AccountStatus
 from deizzen.paths import Paths
@@ -449,3 +449,11 @@ def test_a_dry_run_sweep_says_it_would_lock_but_did_not() -> None:
     ).summary()
     assert "would lock alice: quota exhausted" in run
     assert "dry run: no account was changed" in run
+
+
+def test_collect_usage_migrates_a_fresh_database_before_reading_the_ledger(
+    context: commands.AppContext,
+) -> None:
+    run = commands.collect_usage(context, enforce=False)
+    assert run.sample is not None
+    assert context.database.version() == migrations.latest_version()

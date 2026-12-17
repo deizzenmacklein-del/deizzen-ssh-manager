@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 from deizzen import usage
 from deizzen.accounts import AccountRepository, SshAccountMapRepository
 from deizzen.database import Database
-from deizzen.models import Account, AccountStatus, Protocol, SshAccountLink
+from deizzen.models import Account, AccountStatus, Protocol, SshAccountLink, Transport
 from deizzen.run import CommandResult
 from tests.conftest import FakeHost
 
@@ -113,13 +113,24 @@ def sample(
         )
 
 
-def attributed(database: Database, text: str, ssh_port: int = 22) -> list[usage.AttributedSocket]:
+def attributed(
+    database: Database,
+    text: str,
+    ssh_port: int = 22,
+    ssh_ws_listener_port: int | None = None,
+) -> list[usage.AttributedSocket]:
     """Attribute one captured ``ss`` snapshot using a simulated /proc."""
     with database.session() as connection:
         by_uid = usage.accounts_by_uid(connection)
     snapshot = usage.parse_ss(text)
     processes = {5461: FakeProcess(uid=1001), 6200: FakeProcess(uid=1001)}
-    result = usage.attribute(snapshot, by_uid, ssh_port, owner=owner_map(processes))
+    result = usage.attribute(
+        snapshot,
+        by_uid,
+        ssh_port,
+        owner=owner_map(processes),
+        ssh_ws_listener_port=ssh_ws_listener_port,
+    )
     return list(result.sockets)
 
 
@@ -536,3 +547,107 @@ def test_old_run_records_are_pruned_but_the_daily_ledger_is_not(database: Databa
         days = connection.execute("SELECT COUNT(*) AS total FROM usage_daily").fetchone()
     assert keys == ["new"]
     assert int(days["total"]) == 2
+
+
+# --------------------------------------------------------------------------- #
+# SSH-WebSocket transport split
+# --------------------------------------------------------------------------- #
+
+
+def test_dedicated_websocket_listener_is_a_separate_transport(database: Database) -> None:
+    make_account(database)
+    text = socket_line(local="10.0.0.5:22", peer="198.51.100.7:41000", down=100, up=10)
+    text += socket_line(local="10.0.0.5:10022", peer="198.51.100.8:42000", down=300, up=30)
+    sockets = attributed(database, text, ssh_port=22, ssh_ws_listener_port=10022)
+    assert {socket.transport for socket in sockets} == {Transport.SSH, Transport.SSH_WS}
+    outcome = sample(database, sockets)
+    by_transport = {
+        entry.transport: (entry.down_bytes, entry.up_bytes)
+        for entry in outcome.deltas[0].transports
+    }
+    assert by_transport == {
+        Transport.SSH: (100, 10),
+        Transport.SSH_WS: (300, 30),
+    }
+    assert outcome.total_down == 400
+    assert outcome.total_up == 40
+    with database.session() as connection:
+        account = AccountRepository(connection).require("alice")
+        rows = connection.execute(
+            "SELECT transport, down_bytes, up_bytes FROM usage_daily ORDER BY transport"
+        ).fetchall()
+    # Both transports count against one account and one quota.
+    assert account.used_down_bytes == 400
+    assert account.used_up_bytes == 40
+    assert [(row["transport"], row["down_bytes"], row["up_bytes"]) for row in rows] == [
+        ("ssh", 100, 10),
+        ("ssh-ws", 300, 30),
+    ]
+
+
+def test_without_a_websocket_listener_everything_is_ssh(database: Database) -> None:
+    make_account(database)
+    text = socket_line(local="10.0.0.5:22", down=10, up=1)
+    text += socket_line(local="10.0.0.5:22", peer="198.51.100.8:42000", down=20, up=2, pid=6200)
+    sockets = attributed(database, text, ssh_port=22)
+    assert {socket.transport for socket in sockets} == {Transport.SSH}
+    outcome = sample(database, sockets)
+    assert outcome.total_down == 30
+    assert [entry.transport for entry in outcome.deltas[0].transports] == [Transport.SSH]
+
+
+def test_a_foreign_port_is_not_counted_as_either_transport(database: Database) -> None:
+    make_account(database)
+    text = socket_line(local="10.0.0.5:9000", down=10, up=1)
+    sockets = attributed(database, text, ssh_port=22, ssh_ws_listener_port=10022)
+    assert sockets == []
+
+
+def test_websocket_usage_is_readable_by_transport(database: Database) -> None:
+    account = make_account(database)
+    text = socket_line(local="10.0.0.5:22", down=100, up=10)
+    text += socket_line(
+        local="10.0.0.5:10022",
+        peer="198.51.100.8:42000",
+        down=300,
+        up=30,
+        pid=6200,
+    )
+    sample(database, attributed(database, text, ssh_port=22, ssh_ws_listener_port=10022))
+    with database.session() as connection:
+        stored = AccountRepository(connection).require("alice")
+        result = usage.account_usage(connection, stored, NOW, UTC)
+        overview = usage.overview(
+            connection,
+            [stored],
+            NOW,
+            UTC,
+            ssh_ws_available=True,
+            ssh_ws_detail="port 10022",
+        )
+    assert result.today_by_transport[Transport.SSH].total_bytes == 110
+    assert result.today_by_transport[Transport.SSH_WS].total_bytes == 330
+    assert result.today.total_bytes == 440
+    assert result.lifetime_by_transport[Transport.SSH_WS].total_bytes == 330
+    assert overview.ssh_ws_available
+    assert overview.ssh_ws_measured
+    assert overview.ssh_ws_rows == 1
+    assert account.id == stored.id
+
+
+def test_history_merges_transports_into_one_day(database: Database) -> None:
+    make_account(database)
+    text = socket_line(local="10.0.0.5:22", down=100, up=10)
+    text += socket_line(
+        local="10.0.0.5:10022",
+        peer="198.51.100.8:42000",
+        down=300,
+        up=30,
+        pid=6200,
+    )
+    sample(database, attributed(database, text, ssh_port=22, ssh_ws_listener_port=10022))
+    with database.session() as connection:
+        stored = AccountRepository(connection).require("alice")
+        result = usage.account_usage(connection, stored, NOW, UTC, history_days=5)
+    assert len(result.history) == 1
+    assert result.history[0].totals.total_bytes == 440

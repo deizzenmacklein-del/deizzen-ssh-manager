@@ -103,6 +103,29 @@ def read_session_process(pid: int, proc_root: Path = PROC_ROOT) -> SessionProces
     return SessionProcess(pid=pid, name=name, uid=uid)
 
 
+def user_processes(uid: int, proc_root: Path = PROC_ROOT) -> tuple[SessionProcess, ...]:
+    """Every process owned by one uid, whatever its name.
+
+    A suspended account can leave a shell loop or a child process behind after
+    its sshd session is closed. Deleting the account then fails because
+    ``userdel`` refuses a user that is still running something. This list is
+    used only for that deletion cleanup; quota enforcement still targets the
+    session processes alone.
+    """
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return ()
+    found: list[SessionProcess] = []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        process = read_session_process(int(entry.name), proc_root)
+        if process is not None and process.uid == uid:
+            found.append(process)
+    return tuple(found)
+
+
 def session_processes(uid: int, proc_root: Path = PROC_ROOT) -> tuple[SessionProcess, ...]:
     """SSH session processes owned by one uid.
 
@@ -389,6 +412,31 @@ class LinuxAccountBackend:
                 "-TERM",
                 *(str(pid) for pid in pids),
                 description=f"end {len(pids)} open session(s)",
+            )
+        )
+        return pids
+
+    def terminate_user_processes(self, username: str) -> tuple[int, ...]:
+        """Kill every process of an account before its Linux user is deleted.
+
+        ``userdel`` refuses to remove a user that still has a running process.
+        The account is being deleted, so its remaining children are stopped
+        with SIGKILL; this is deliberately a separate operation from the
+        session-only termination used by quota enforcement.
+        """
+        user = self.get(username)
+        if user is None:
+            return ()
+        processes = user_processes(user.uid, self._proc_root)
+        if not processes:
+            return ()
+        pids = tuple(process.pid for process in processes)
+        self._run(
+            Command.of(
+                "kill",
+                "-KILL",
+                *(str(pid) for pid in pids),
+                description=f"stop {len(pids)} remaining account process(es)",
             )
         )
         return pids

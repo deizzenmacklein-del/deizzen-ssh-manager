@@ -15,6 +15,7 @@ from functools import partial
 from pathlib import Path
 
 from . import console, migrations, protocols, quotas, usage
+from .accounts import XrayAccountMapRepository
 from .audit import AuditLog, OperationLog
 from .config import Config
 from .config_writer import write_setting
@@ -32,6 +33,13 @@ from .models import Account, AccountStatus, Protocol
 from .protocols import PortReading, ProtocolKey, ProtocolStatus
 from .provisioning import SshAccountService
 from .proxy_provisioning import ProxyAccountRequest, XrayAccountService
+from .proxy_sessions import (
+    ProxySessionsReading,
+    ProxySessionTerminator,
+    TerminationOutcome,
+    online_counts,
+    read_proxy_sessions,
+)
 from .proxy_usage import XrayUsageOutcome, record_xray_sample
 from .receipt import (
     ReceiptContext,
@@ -163,6 +171,7 @@ class AppContext:
                 actor=self.actor,
                 clock=lambda: self.now,
                 dry_run=self.dry_run,
+                terminator=ProxySessionTerminator(self.engine(), self.runner, dry_run=self.dry_run),
             )
         return self._proxy_service
 
@@ -336,11 +345,44 @@ def protocol_statuses(
         ports=protocol_ports(context),
     )
     online = _online_accounts(context, reading) if reading.available else None
-    return tuple(
-        replace(status, sessions=online)
-        if status.spec.key is ProtocolKey.SSH and online is not None
-        else status
-        for status in statuses
+    proxy_counts, proxy_errors, proxy_detail = _proxy_online_counts(context)
+    key_protocol = {
+        ProtocolKey.TROJAN: Protocol.TROJAN,
+        ProtocolKey.VLESS: Protocol.VLESS,
+        ProtocolKey.VMESS: Protocol.VMESS,
+    }
+    updated: list[ProtocolStatus] = []
+    for status in statuses:
+        if status.spec.key is ProtocolKey.SSH and online is not None:
+            updated.append(replace(status, sessions=online))
+            continue
+        protocol = key_protocol.get(status.spec.key)
+        if protocol is None:
+            updated.append(status)
+            continue
+        if proxy_detail:
+            updated.append(replace(status, sessions=None, sessions_detail=proxy_detail))
+        elif protocol in proxy_errors:
+            updated.append(replace(status, sessions=None, sessions_detail=proxy_errors[protocol]))
+        else:
+            updated.append(
+                replace(status, sessions=proxy_counts.get(protocol, 0), sessions_detail="")
+            )
+    return tuple(updated)
+
+
+def _proxy_online_counts(
+    context: AppContext,
+) -> tuple[dict[Protocol, int], dict[Protocol, str], str]:
+    """Live Xray session counts per proxy protocol, without inventing a zero."""
+    if not context.config.xray_config.exists():
+        return {}, {}, "no Xray configuration"
+    with context.database.session() as connection:
+        mappings = XrayAccountMapRepository(connection).list()
+    if not mappings:
+        return {}, {}, ""
+    return online_counts(
+        context.engine(), {mapping.email: mapping.protocol for mapping in mappings}
     )
 
 
@@ -640,6 +682,35 @@ def proxy_account_detail(context: AppContext, protocol: Protocol, username: str)
     return "\n".join(f"{label:<{width}}  {value}" for label, value in rows)
 
 
+def proxy_session_entries(context: AppContext) -> list[tuple[Account, str]]:
+    """Every managed proxy account with its stable engine identity."""
+    service = context.proxy_service()
+    entries: list[tuple[Account, str]] = []
+    for protocol in PROXY_PROTOCOLS:
+        for account in service.managed_accounts(protocol):
+            try:
+                link = service.link(account)
+            except DeizzenError:
+                continue
+            entries.append((account, link.email))
+    return entries
+
+
+def proxy_sessions(context: AppContext) -> ProxySessionsReading:
+    """Read the engine's online identities and their session counts."""
+    context.migrate()
+    return read_proxy_sessions(context.engine(), proxy_session_entries(context))
+
+
+def disconnect_proxy_account(
+    context: AppContext, protocol: Protocol, username: str
+) -> TerminationOutcome:
+    """Close established sessions of one proxy account, leaving its record alone."""
+    context.require_privileges()
+    context.migrate()
+    return context.proxy_service().disconnect(username, protocol)
+
+
 def account_detail(context: AppContext, username: str, protocol: Protocol = Protocol.SSH) -> str:
     if protocol is not Protocol.SSH:
         return proxy_account_detail(context, protocol, username)
@@ -830,6 +901,7 @@ def sample_usage(context: AppContext) -> UsageRun:
             usage.accounts_by_uid(connection),
             ssh_port=port,
             owner=partial(read_session_process, proc_root=context.proc_root),
+            ssh_ws_listener_port=context.config.ssh_ws_listener_port,
         )
         outcome = usage.record_sample(
             connection,
@@ -895,6 +967,15 @@ def usage_overview(
         detail = run.detail
         if not available and run.xray is not None:
             detail = run.xray.detail or detail
+    ssh_ws_available = context.config.ssh_ws_listener_port is not None
+    ssh_ws_detail = (
+        f"dedicated sshd listener on port {context.config.ssh_ws_listener_port}"
+        if ssh_ws_available
+        else (
+            "not separable: the relay has no dedicated ssh_ws_listener_port, so an "
+            "SSH-WebSocket login is counted as SSH"
+        )
+    )
     with context.database.session() as connection:
         return usage.overview(
             connection,
@@ -903,6 +984,8 @@ def usage_overview(
             context.config.tz,
             collector_available=available,
             collector_detail=detail,
+            ssh_ws_available=ssh_ws_available,
+            ssh_ws_detail=ssh_ws_detail,
         )
 
 
@@ -915,6 +998,9 @@ def collect_usage(context: AppContext, enforce: bool = True) -> UsageRun:
     """
     if enforce:
         context.require_privileges()
+    context.migrate()
+    with context.database.session() as connection:
+        previous_sample = usage.last_sample(connection)
     run = sample_all_usage(context)
     if not (run.available or (run.xray is not None and run.xray.available)) or not enforce:
         return run
@@ -929,6 +1015,8 @@ def collect_usage(context: AppContext, enforce: bool = True) -> UsageRun:
         warn_percent=context.config.quota_warn_percent,
         alert_percent=context.config.quota_alert_percent,
         enabled=context.config.quota_enforcement,
+        sampled_at=run.sampled_at,
+        previous_sample_at=previous_sample,
     )
     return replace(run, quotas=report)
 

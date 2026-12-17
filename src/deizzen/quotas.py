@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 from typing import Protocol
 
@@ -163,22 +164,46 @@ def readings(
 
 @dataclass(frozen=True)
 class QuotaBreach:
-    """An account whose quota is used up."""
+    """An account whose quota is used up.
+
+    The overshoot is measured: it is how far the stored usage had passed the
+    quota when the sample saw it. The latency is the time since the previous
+    sample, which is the best available upper bound on how long the account was
+    over its quota before this run enforced it.
+    """
 
     username: str
     used_bytes: int
     quota_bytes: int
     reading: QuotaReading
+    sampled_at: datetime | None = None
+    previous_sample_at: datetime | None = None
 
     @property
     def percent(self) -> float:
         return self.reading.percent or 0.0
 
+    @property
+    def overshoot_bytes(self) -> int:
+        return max(self.used_bytes - self.quota_bytes, 0)
+
+    @property
+    def enforced_after_seconds(self) -> float | None:
+        if self.sampled_at is None or self.previous_sample_at is None:
+            return None
+        seconds = (self.sampled_at - self.previous_sample_at).total_seconds()
+        return seconds if seconds >= 0 else None
+
     def detail(self) -> str:
-        return (
+        text = (
             f"quota exhausted: {format_bytes(self.used_bytes)} of "
             f"{format_bytes(self.quota_bytes)} used"
         )
+        if self.overshoot_bytes:
+            text += f" ({format_bytes(self.overshoot_bytes)} over quota)"
+        if self.enforced_after_seconds is not None:
+            text += f"; detected {self.enforced_after_seconds:.0f}s after the previous sample"
+        return text
 
 
 @dataclass(frozen=True)
@@ -193,6 +218,11 @@ class QuotaReport:
     warnings: tuple[str, ...] = ()
     failures: tuple[tuple[str, str], ...] = ()
     skipped: str = ""
+    #: Largest measured overshoot in this sweep, and the sample boundaries that
+    #: make the enforcement latency a measured interval rather than a promise.
+    max_overshoot_bytes: int = 0
+    sampled_at: datetime | None = None
+    previous_sample_at: datetime | None = None
 
     def summary(self) -> str:
         if self.skipped:
@@ -210,6 +240,8 @@ class QuotaReport:
             parts.append(f"{len(self.unmeasured)} not measurable")
         if self.failures:
             parts.append(f"{len(self.failures)} failed")
+        if self.max_overshoot_bytes:
+            parts.append(f"max overshoot {format_bytes(self.max_overshoot_bytes)}")
         return "quota enforcement: " + ", ".join(parts)
 
 
@@ -227,6 +259,8 @@ def enforce(
     warn_percent: int = DEFAULT_WARN_PERCENT,
     alert_percent: int = DEFAULT_ALERT_PERCENT,
     enabled: bool = True,
+    sampled_at: datetime | None = None,
+    previous_sample_at: datetime | None = None,
 ) -> QuotaReport:
     """Lock every account whose measured usage reached its quota."""
     if not enabled:
@@ -266,6 +300,8 @@ def enforce(
             used_bytes=reading.used_bytes,
             quota_bytes=account.quota_bytes,
             reading=reading,
+            sampled_at=sampled_at,
+            previous_sample_at=previous_sample_at,
         )
         breaches.append(breach)
         if account.status is AccountStatus.SUSPENDED:
@@ -293,6 +329,9 @@ def enforce(
         unmeasured=tuple(unmeasured),
         warnings=tuple(warnings),
         failures=tuple(failures),
+        max_overshoot_bytes=max((breach.overshoot_bytes for breach in breaches), default=0),
+        sampled_at=sampled_at,
+        previous_sample_at=previous_sample_at,
     )
 
 

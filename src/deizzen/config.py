@@ -29,6 +29,7 @@ ALLOWED_KEYS = frozenset(
         "payload_host",
         "ssh_port",
         "ssh_ws_port",
+        "ssh_ws_listener_port",
         "timezone",
         "environment",
         "dry_run",
@@ -68,7 +69,11 @@ class Config:
     primary_domain: str | None = None
     payload_host: str | None = None
     ssh_port: int | None = None
+    #: Public relay port shown on a receipt.
     ssh_ws_port: int | None = None
+    #: Local sshd port the relay forwards to. Only a connection accepted on this
+    #: dedicated port can be told apart from a direct SSH login.
+    ssh_ws_listener_port: int | None = None
     timezone: str = DEFAULT_TIMEZONE
     environment: str = "lab"
     dry_run: bool = False
@@ -110,6 +115,11 @@ class Config:
             raise ConfigError(
                 "xray_api must be a loopback address such as 127.0.0.1:10085; "
                 "the statistics and handler API is never exposed publicly"
+            )
+        if self.ssh_ws_listener_port is not None and self.ssh_ws_listener_port == self.ssh_port:
+            raise ConfigError(
+                "ssh_ws_listener_port must differ from ssh_port; a shared listener "
+                "cannot separate WebSocket logins from direct SSH"
             )
         if (self.xray_tls_cert is None) != (self.xray_tls_key is None):
             raise ConfigError("xray_tls_cert and xray_tls_key must be set together")
@@ -173,6 +183,9 @@ class Config:
             payload_host=_optional_domain(raw.get("payload_host"), "payload_host"),
             ssh_port=_optional_port(raw.get("ssh_port"), "ssh_port"),
             ssh_ws_port=_optional_port(raw.get("ssh_ws_port"), "ssh_ws_port"),
+            ssh_ws_listener_port=_optional_port(
+                raw.get("ssh_ws_listener_port"), "ssh_ws_listener_port"
+            ),
             timezone=_timezone(raw.get("timezone")),
             environment=_environment(raw.get("environment")),
             dry_run=_boolean(raw.get("dry_run"), "dry_run"),
@@ -199,6 +212,13 @@ class Config:
         )
         if config.quota_warn_percent >= config.quota_alert_percent:
             raise ConfigError("quota_warn_percent must be lower than quota_alert_percent")
+        if config.ssh_ws_port is not None and config.ssh_ws_listener_port is None:
+            warnings.append(
+                "ssh_ws_port is set but ssh_ws_listener_port is not: an SSH-WebSocket "
+                "login will be counted as SSH until the relay forwards to a dedicated "
+                "sshd listener"
+            )
+            config = replace(config, warnings=tuple(warnings))
         override = paths.database_override(env)
         if override is not None:
             config = replace(config, database_path=override)
@@ -230,6 +250,7 @@ class Config:
             "payload_host": self.payload_host,
             "ssh_port": self.ssh_port,
             "ssh_ws_port": self.ssh_ws_port,
+            "ssh_ws_listener_port": self.ssh_ws_listener_port,
             "timezone": self.timezone,
             "environment": self.environment,
             "dry_run": self.dry_run,

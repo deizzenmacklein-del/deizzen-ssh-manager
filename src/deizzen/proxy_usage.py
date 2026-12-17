@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 
 from .accounts import AccountRepository, XrayCounterRepository
 from .logsetup import get_logger
-from .models import AccountStatus, Protocol, XrayCounter
+from .models import AccountStatus, Protocol, Transport, XrayCounter
 from .timeutil import format_timestamp
 from .traffic import local_day
 from .usage import SAMPLE_RETENTION, UsageDelta, new_sample_key
@@ -198,14 +198,23 @@ def record_xray_sample(
             accounts.add_usage(mapped.account_id, down, up, sampled_at)
             connection.execute(
                 """
-                INSERT INTO usage_daily (day, protocol, account_id, username, down_bytes, up_bytes)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT (day, protocol, account_id) DO UPDATE SET
+                INSERT INTO usage_daily
+                    (day, protocol, transport, account_id, username, down_bytes, up_bytes)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (day, protocol, transport, account_id) DO UPDATE SET
                     username = excluded.username,
                     down_bytes = usage_daily.down_bytes + excluded.down_bytes,
                     up_bytes = usage_daily.up_bytes + excluded.up_bytes
                 """,
-                (day, mapped.protocol.value, mapped.account_id, mapped.username, down, up),
+                (
+                    day,
+                    mapped.protocol.value,
+                    Transport.XRAY.value,
+                    mapped.account_id,
+                    mapped.username,
+                    down,
+                    up,
+                ),
             )
         deltas.append(
             UsageDelta(

@@ -39,8 +39,10 @@ Do not include passwords, keys or host details in a public report.
 * Usernames are validated against a strict lowercase pattern, a reserved-name
   list and the 32 character `useradd` limit before any command runs.
 * Only a fixed set of commands is used: `useradd`, `usermod`, `userdel`,
-  `chage`, `chpasswd`, `kill -TERM` for a quota lock, plus read-only `ip`,
-  `systemctl`, `who`, `ss` and `xray version|api|run -test`.
+  `chage`, `chpasswd`, `kill -TERM` for a quota lock, `kill -KILL` for the
+  account's remaining processes immediately before deletion, `ss -K` for a
+  targeted Xray session close, plus read-only `ip`, `systemctl`, `who`, `ss`
+  and `xray version|api|run -test`.
 * Xray user changes are argv calls to the official CLI on the loopback API; the
   engine credential travels in a mode-0600 temporary file, never in the command
   line. `systemctl restart` is only issued by an explicit
@@ -137,18 +139,25 @@ layer. The consequences are part of the policy, not a bug:
 * Attribution uses kernel facts (the uid that owns the sshd session process), not
   a username parsed from a log line, so a crafted log entry cannot move traffic
   from one account to another.
-* Only connections on the SSH service port, owned by an `sshd` session process,
-  are counted. The account's other processes are not.
+* Only connections on the SSH service port or the configured dedicated
+  `ssh_ws_listener_port`, owned by an `sshd` session process, are counted. The
+  account's other processes are not. The transport is stored per ledger row;
+  both transports count against the same account and quota.
 * A quota lock needs root. For SSH it runs the same revocation as a manual
   suspension (locked password, non-login shell) and signals only processes whose
   real uid is that account's and whose name is an SSH session process. For a
   proxy account it removes the Xray client from the running engine and from the
-  configuration, and verifies the user is gone. The actions are audited as
-  `ssh.quota_suspend` and `<protocol>.quota_suspend`, and are idempotent.
-* Removing a proxy client stops new connections but does **not** terminate an
-  already established Xray connection. This is a limitation of the engine API,
-  not hidden; blocking a source IP was rejected because another account may sit
-  behind the same address.
+  configuration, verifies the user is gone, then closes that identity's
+  established TCP sockets with `ss -K` filtered by its exact source address and
+  the inbound port. Before killing, every other online Xray identity is checked:
+  a shared address is skipped and reported, never disconnected. The actions are
+  audited as `ssh.quota_suspend` and `<protocol>.quota_suspend`, and are
+  idempotent.
+* The targeted close has limits and reports them: a UDP/QUIC session has no TCP
+  socket to destroy, a shared address is refused, and an engine client absent
+  from the StatsService online map cannot be ruled out as a sharer. The engine is
+  never restarted to disconnect everyone. `statsUserOnline` must be enabled;
+  without it the session source is reported unavailable, not zero.
 * An account whose usage cannot be measured (`UNKNOWN`) is never locked, and an
   unlimited account is never restricted.
 * `usage reset` clears only the counters that count against the quota; the daily
@@ -187,8 +196,10 @@ These are real and must be closed before the affected feature is advertised:
    kernel's connection counters at sampling time, so enforcement stops an account
    only when the sweep sees the overshoot. There is no per-packet rate limiter and
    no byte-exact ceiling; `docs/BANDWIDTH_ACCOUNTING.md` states the accuracy.
-   Per-account measurement exists for SSH and for Xray protocols; an established
-   proxy connection can still transfer after its client is removed.
+   Per-account measurement exists for SSH and for Xray protocols. A proxy
+   identity's established TCP sessions are now closed when its address is unique;
+   a shared address, a UDP/QUIC session or a hidden engine client remains a
+   documented gap.
 7. **Live PAM enforcement is proven on the hosts that were tested, not on a
    booted Ubuntu server.** Real `sshd` logins were refused by a stored limit on
    Ubuntu 22.04.5, Ubuntu 24.04.5 and Amazon Linux 2023; a systemd-booted Ubuntu

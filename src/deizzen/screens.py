@@ -26,6 +26,7 @@ from .commands import (
     database_info,
     managed_accounts,
     migration_status,
+    proxy_sessions,
     resolved_ssh_port,
     scan_sessions,
     traffic_summary,
@@ -96,8 +97,9 @@ def sessions_screen(
     context.migrate()
     sessions = scan_sessions(context)
     accounts = managed_accounts(context, Protocol.SSH)
+    proxy = proxy_sessions(context)
     return reports.render_sessions(
-        sessions, accounts, context.config.tz, _theme(theme), _width(width)
+        sessions, accounts, context.config.tz, _theme(theme), _width(width), proxy=proxy
     )
 
 
@@ -176,6 +178,7 @@ def account_usage_screen(
         _theme(theme),
         _width(width),
         measurement_available=overview.protocol_measured(account.protocol),
+        ssh_ws_available=overview.ssh_ws_available,
     )
 
 
@@ -902,7 +905,10 @@ def version_screen(
             "VERSION INFORMATION",
             [
                 ("DEIZZEN ORBIT", stream.value(__version__)),
-                ("Release phase", "Phase 4 - Xray proxy protocols"),
+                (
+                    "Release phase",
+                    "Phase 5 - SSH-WS accounting, quota enforcement and proxy sessions",
+                ),
                 (
                     "Python",
                     f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",

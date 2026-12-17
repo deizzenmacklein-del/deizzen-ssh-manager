@@ -242,6 +242,41 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=6,
+        name="ssh_ws_transport_split",
+        statements=(
+            # The daily ledger gains the channel a byte crossed on. The primary
+            # key must include it, so the table is rebuilt instead of altered;
+            # every existing row is copied and keeps its totals.
+            """
+            CREATE TABLE usage_daily_new (
+                day TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                transport TEXT NOT NULL DEFAULT 'ssh'
+                    CHECK (transport IN ('ssh', 'ssh-ws', 'xray')),
+                account_id INTEGER NOT NULL,
+                username TEXT NOT NULL,
+                down_bytes INTEGER NOT NULL DEFAULT 0
+                    CHECK (down_bytes >= 0),
+                up_bytes INTEGER NOT NULL DEFAULT 0
+                    CHECK (up_bytes >= 0),
+                PRIMARY KEY (day, protocol, transport, account_id)
+            )
+            """,
+            """
+            INSERT INTO usage_daily_new
+                (day, protocol, transport, account_id, username, down_bytes, up_bytes)
+            SELECT day, protocol,
+                CASE WHEN protocol IN ('trojan', 'vless', 'vmess') THEN 'xray' ELSE 'ssh' END,
+                account_id, username, down_bytes, up_bytes
+            FROM usage_daily
+            """,
+            "DROP TABLE usage_daily",
+            "ALTER TABLE usage_daily_new RENAME TO usage_daily",
+            "CREATE INDEX usage_daily_account_idx ON usage_daily (account_id)",
+        ),
+    ),
 )
 
 

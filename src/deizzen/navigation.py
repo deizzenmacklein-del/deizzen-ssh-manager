@@ -53,6 +53,8 @@ def protocol_options(label: str) -> tuple[MenuOption, ...]:
         MenuOption("10", "RESET USAGE", "proxy.reset"),
         MenuOption("11", "SHOW CLIENT CONFIGURATION", "proxy.config"),
         MenuOption("12", "PROTOCOL STATUS", "proxy.status"),
+        MenuOption("13", "ONLINE SESSIONS", "proxy.sessions", "Xray session counts and addresses"),
+        MenuOption("14", "DISCONNECT SESSIONS", "proxy.disconnect", "Close established sessions"),
         BACK,
     )
 

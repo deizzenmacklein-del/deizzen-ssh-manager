@@ -32,6 +32,7 @@ from .commands import (
     delete_proxy_account,
     delete_ssh_account,
     diagnostics_report,
+    disconnect_proxy_account,
     domain_set,
     domain_show,
     prompt_password,
@@ -228,6 +229,8 @@ class InteractiveMenu:
             "proxy.reset": partial(self.reset_proxy_usage, protocol),
             "proxy.config": partial(self.show_proxy_config, protocol),
             "proxy.status": partial(self.show_protocol, ProtocolKey(protocol.value)),
+            "proxy.sessions": partial(self.show_proxy_sessions, protocol),
+            "proxy.disconnect": partial(self.disconnect_proxy_sessions, protocol),
         }
 
     def protocol_menu(self, protocol: Protocol) -> None:
@@ -517,6 +520,22 @@ class InteractiveMenu:
 
     def show_proxy_config(self, protocol: Protocol) -> None:
         self.say(proxy_connection_info(self.context, protocol, _ask("Username: ")))
+
+    def show_proxy_sessions(self, protocol: Protocol) -> None:
+        self.say(screens.sessions_screen(self.context, self.theme, self.width))
+
+    def disconnect_proxy_sessions(self, protocol: Protocol) -> None:
+        username = _ask("Username: ")
+        self.say(
+            "This closes the established Xray sessions of "
+            f"{username}; it does not change the account record."
+        )
+        if _ask("Disconnect those sessions? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        outcome = disconnect_proxy_account(self.context, protocol, username)
+        self.say(outcome.summary())
 
     def renew_account(self) -> None:
         username = _ask("Username: ")

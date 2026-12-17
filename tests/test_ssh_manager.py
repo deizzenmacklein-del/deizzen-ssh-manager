@@ -18,6 +18,7 @@ from deizzen.ssh_manager import (
     read_session_process,
     resolve_ssh_port,
     session_processes,
+    user_processes,
 )
 from tests.conftest import FakeHost, FakeUser
 
@@ -272,3 +273,22 @@ def test_terminate_sessions_of_a_missing_user_is_a_no_op(
     )
     assert backend.terminate_sessions("nobody-here") == ()
     assert fake_host.commands == []
+
+
+def test_user_processes_include_the_accounts_shell(tmp_path: Path) -> None:
+    proc = make_proc(
+        tmp_path,
+        {1: ("systemd", 0), 2: ("sshd", 1005), 3: ("bash", 1005), 4: ("sleep", 1005)},
+    )
+    assert sorted(process.pid for process in user_processes(1005, proc)) == [2, 3, 4]
+
+
+def test_terminate_user_processes_uses_sigkill_for_deletion(
+    tmp_path: Path, fake_host: FakeHost
+) -> None:
+    proc = make_proc(tmp_path, {77: ("sshd", 1005), 78: ("bash", 1005)})
+    fake_host.users["alice"] = FakeUser(name="alice", uid=1005, gid=1005, home="/home/alice")
+    backend = LinuxAccountBackend(fake_host, lookup=fake_host.lookup, proc_root=proc)
+    killed = backend.terminate_user_processes("alice")
+    assert killed == (77, 78)
+    assert fake_host.commands[-1].argv == ("kill", "-KILL", "77", "78")

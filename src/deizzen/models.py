@@ -35,6 +35,24 @@ class Protocol(str, Enum):
         return self.value.upper()
 
 
+class Transport(str, Enum):
+    """How the bytes reached the account.
+
+    A transport is not an account family. SSH-WebSocket authenticates the same
+    Linux user as a direct SSH login, so its usage belongs to the same account
+    and the same quota; only the recorded channel differs. Proxy bytes come from
+    the Xray engine instead of an sshd connection.
+    """
+
+    SSH = "ssh"
+    SSH_WS = "ssh-ws"
+    XRAY = "xray"
+
+    @property
+    def label(self) -> str:
+        return self.value.upper()
+
+
 class AccountStatus(str, Enum):
     PENDING = "pending"
     ACTIVE = "active"

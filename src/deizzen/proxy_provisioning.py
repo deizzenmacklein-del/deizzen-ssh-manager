@@ -37,6 +37,7 @@ from .models import (
     XrayAccountLink,
     ensure_transition,
 )
+from .proxy_sessions import ProxySessionTerminator, TerminationOutcome
 from .timeutil import utcnow
 from .validation import (
     format_bytes,
@@ -53,6 +54,7 @@ from .xray import (
     XrayBackend,
     XrayCredential,
     XrayCredentialStore,
+    XrayOnline,
     new_credential,
 )
 
@@ -132,6 +134,7 @@ class XrayAccountService:
         clock: Callable[[], datetime] = utcnow,
         dry_run: bool = False,
         credentials: XrayCredentialStore | None = None,
+        terminator: ProxySessionTerminator | None = None,
     ) -> None:
         self._config = config
         self._database = database
@@ -140,6 +143,7 @@ class XrayAccountService:
         self._clock = clock
         self._dry_run = dry_run
         self._credentials = credentials or XrayCredentialStore(config.paths.secrets_dir / "xray")
+        self._terminator = terminator
 
     # -- reads ------------------------------------------------------------- #
 
@@ -350,6 +354,27 @@ class XrayAccountService:
         self._succeed(operation_id, username, "activate", protocol, "Xray identity restored")
         return self.get_account(username, protocol)
 
+    def disconnect(self, username: str, protocol: Protocol) -> TerminationOutcome:
+        """Close one account's established sessions without changing its record."""
+        account = self.get_account(username, protocol)
+        link = self.link(account)
+        operation_id = self._start_operation(username, "disconnect", protocol, account.id)
+        if self._dry_run:
+            self._record_dry_run(operation_id, username, "disconnect", protocol)
+            return TerminationOutcome(
+                link.email, True, dry_run=True, detail="dry run: no socket was closed"
+            )
+        outcome = self._end_sessions(account, link.email)
+        if outcome is None:
+            outcome = TerminationOutcome(
+                link.email, False, detail="no session terminator is configured"
+            )
+        if outcome.available:
+            self._succeed(operation_id, username, "disconnect", protocol, outcome.summary())
+        else:
+            self._fail(operation_id, username, "disconnect", protocol, outcome.summary())
+        return outcome
+
     def delete(self, username: str, protocol: Protocol) -> Account:
         account = self.get_account(username, protocol)
         ensure_transition(account.status, AccountStatus.DELETED)
@@ -358,6 +383,7 @@ class XrayAccountService:
             self._record_dry_run(operation_id, username, "delete", protocol)
             return account
         link = self.link(account)
+        before = self._online_before(link.email)
         transaction: ConfigTransaction | None = None
         committed = False
         removed = False
@@ -381,6 +407,9 @@ class XrayAccountService:
         detail = f"Xray identity {link.email} removed"
         if secret_error:
             detail += f"; credential cleanup needs attention: {secret_error}"
+        outcome = self._end_sessions(account, link.email, before)
+        if outcome is not None:
+            detail += f"; {outcome.summary()}"
         self._succeed(operation_id, username, "delete", protocol, detail)
         return self.get_account(username, protocol)
 
@@ -469,6 +498,7 @@ class XrayAccountService:
             self._record_dry_run(operation_id, username, action, protocol)
             return account
         link = self.link(account)
+        before = self._online_before(link.email)
         transaction: ConfigTransaction | None = None
         committed = False
         removed = False
@@ -482,6 +512,9 @@ class XrayAccountService:
             self._compensate_remove(account, protocol, link.email, transaction, committed, removed)
             self._fail(operation_id, username, action, protocol, str(exc))
             raise
+        outcome = self._end_sessions(account, link.email, before)
+        if outcome is not None:
+            detail = f"{detail}; {outcome.summary()}"
         self._succeed(
             operation_id,
             username,
@@ -490,6 +523,39 @@ class XrayAccountService:
             f"{detail}; Xray identity {link.email} removed",
         )
         return self.get_account(username, protocol)
+
+    def _online_before(self, email: str) -> XrayOnline | None:
+        """Capture the session state before the engine stops accepting the user."""
+        if self._terminator is None:
+            return None
+        try:
+            return self._engine.online(email)
+        except Exception as exc:  # a failed read must not block the revocation
+            log.error("could not read the online state of %s: %s", email, exc)
+            return None
+
+    def _end_sessions(
+        self, account: Account, email: str, before: XrayOnline | None = None
+    ) -> TerminationOutcome | None:
+        """Close established sockets after the engine no longer accepts the user."""
+        if self._terminator is None:
+            return None
+        try:
+            port = self._engine.inbound(account.protocol).port
+        except DeizzenError:
+            try:
+                port = self._engine.port_for(account.protocol)
+            except DeizzenError as exc:
+                return TerminationOutcome(
+                    email, False, detail=f"cannot resolve inbound port: {exc}"
+                )
+        ips = before.ips if before is not None and before.available else None
+        expected = before.count if before is not None and before.available else None
+        try:
+            return self._terminator.terminate(email, port, ips=ips, expected_count=expected)
+        except Exception as exc:  # termination must not undo a revocation
+            log.error("could not terminate the sessions of %s: %s", email, exc)
+            return TerminationOutcome(email, False, detail=str(exc))
 
     def _ensure_engine_user(self, account: Account) -> tuple[ConfigTransaction | None, bool, bool]:
         """Make the engine accept this account again. Returns (tx, committed, added)."""

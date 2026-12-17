@@ -10,12 +10,14 @@ from deizzen.accounts import AccountRepository
 from deizzen.audit import OperationLog, OperationResult
 from deizzen.console import PLAIN
 from deizzen.database import Database
-from deizzen.models import Account, AccountStatus, Protocol
+from deizzen.models import Account, AccountStatus, Protocol, Transport
 from deizzen.protocols import REGISTRY, PortReading, ProtocolStatus
+from deizzen.proxy_sessions import AccountSessions, ProxySessionsReading
 from deizzen.services import ServiceState, ServiceStatus
 from deizzen.sessions import LoginSession, SessionReading
 from deizzen.traffic import TrafficSummary, TrafficTotals
 from deizzen.usage import AccountUsage, UsageOverview
+from deizzen.xray import XrayOnline, XrayOnlineIP
 
 
 def flat_text(text: str) -> str:
@@ -284,3 +286,107 @@ def test_protocol_detail_describes_the_proxy_management_path() -> None:
     assert "TROJAN MANAGEMENT menu" in flat
     assert "reachable Xray API" in flat
     assert "no unit file" in text
+
+
+def test_proxy_sessions_are_listed_from_the_engine() -> None:
+    account = Account(
+        id=1,
+        username="alice",
+        protocol=Protocol.VLESS,
+        status=AccountStatus.ACTIVE,
+        created_at=NOW,
+    )
+    proxy = ProxySessionsReading(
+        True,
+        accounts=(
+            AccountSessions(
+                account=account,
+                email="orbit-vless-alice",
+                online=XrayOnline(
+                    True,
+                    email="orbit-vless-alice",
+                    count=2,
+                    ips=(XrayOnlineIP("203.0.113.7", NOW),),
+                ),
+            ),
+        ),
+    )
+    text = reports.render_sessions(
+        SessionReading(sessions=(), available=True), [], UTC, PLAIN, WIDTH, proxy=proxy
+    )
+    flat = flat_text(text)
+    assert "PROXY SESSIONS (XRAY)" in flat
+    assert "orbit" not in flat  # the engine identity is internal
+    assert "alice" in flat
+    assert "203.0.113.7" in flat
+    assert "2 authenticated Xray session" in flat
+
+
+def test_an_unreadable_proxy_source_is_not_shown_as_zero() -> None:
+    proxy = ProxySessionsReading(False, detail="connection refused")
+    text = reports.render_sessions(
+        SessionReading(sessions=(), available=True), [], UTC, PLAIN, WIDTH, proxy=proxy
+    )
+    assert "could not be read" in flat_text(text)
+    assert "connection refused" in flat_text(text)
+
+
+def test_the_ssh_transport_split_is_shown_only_when_configured() -> None:
+    account = Account(
+        id=1,
+        username="alice",
+        protocol=Protocol.SSH,
+        status=AccountStatus.ACTIVE,
+        created_at=NOW,
+    )
+    usage = AccountUsage(
+        account_id=1,
+        username="alice",
+        today=TrafficTotals(down_bytes=400, up_bytes=0),
+        month=TrafficTotals(down_bytes=400, up_bytes=0),
+        lifetime=TrafficTotals(down_bytes=400, up_bytes=0),
+        quota_used=TrafficTotals(down_bytes=400, up_bytes=0),
+        today_by_transport={
+            Transport.SSH: TrafficTotals(down_bytes=100, up_bytes=0),
+            Transport.SSH_WS: TrafficTotals(down_bytes=300, up_bytes=0),
+        },
+    )
+    overview = UsageOverview(
+        usages=(usage,),
+        samples=1,
+        ssh_ws_available=True,
+        ssh_ws_rows=1,
+        ssh_ws_detail="port 10022",
+    )
+    text = reports.render_bandwidth(
+        TrafficSummary(
+            today=TrafficTotals(), month=TrafficTotals(), lifetime=TrafficTotals(), available=False
+        ),
+        [account],
+        overview,
+        {1: quotas.reading_for(account, usage)},
+        UTC,
+        PLAIN,
+        WIDTH,
+    )
+    flat = flat_text(text)
+    assert "SSH TRANSPORT SPLIT (MEASURED)" in flat
+    assert "100 B" in flat
+    assert "300 B" in flat
+    assert "port 10022" in flat
+
+
+def test_without_a_dedicated_listener_the_bandwidth_screen_states_the_limitation() -> None:
+    text = reports.render_bandwidth(
+        TrafficSummary(
+            today=TrafficTotals(), month=TrafficTotals(), lifetime=TrafficTotals(), available=False
+        ),
+        [],
+        UsageOverview(samples=1),
+        {},
+        UTC,
+        PLAIN,
+        WIDTH,
+    )
+    assert "counted as SSH" in flat_text(text)
+    assert "ORB-002" in flat_text(text)

@@ -12,14 +12,19 @@ only "verified" when the check ran and its result was seen.
 | A stored limit is enforced by PAM at login | second `ssh` session refused with `There were too many logins for '<user>'` (exit status 254); limit 2 refused the third session; removing the limit let the next session through | Amazon Linux 2023, Ubuntu 22.04.5, Ubuntu 24.04.5 |
 | The password on the receipt is the real one | the printed password authenticated a real `ssh` login | all three hosts |
 | Detection follows the distribution's PAM chain | Ubuntu ships `session required pam_limits.so` in `/etc/pam.d/sshd`; the Red Hat family reaches it through `session include password-auth`; both are detected, a non-session include is not | unit tests plus the three hosts |
-| Ubuntu 22.04 and 24.04 compatibility (userspace) | 616-test suite, lint, format and strict typing on Python 3.10.12 and 3.12.3, `deizzen diagnose`, account lifecycle, PAM enforcement | Ubuntu base images 22.04.5 and 24.04.5 |
+| Ubuntu 22.04 and 24.04 compatibility (userspace) | 660-test suite, lint, format and strict typing on Python 3.10.12 and 3.12.3, `deizzen diagnose`, account lifecycle, PAM enforcement | Ubuntu base images 22.04.5 and 24.04.5 |
 | No password reaches a log, the database or a command line | `grep` over `application.log` and `audit.log` after a full lifecycle | development host |
 | Per-account bandwidth is measured, not estimated | a real 4 MiB transfer attributed to the right account to the byte (`bytes_acked:5681942` stored as `5681942`), a second sample adding `0 B`, unrelated connections excluded | Ubuntu 22.04.5 with a real `sshd` and client |
 | An exhausted SSH quota really stops the account | quota 1 MiB -> `1 suspended`; `/usr/sbin/nologin`, locked password, both open sessions terminated, next login `Permission denied` (exit 5); raise quota + `activate` restored login | Ubuntu 22.04.5 |
 | Xray proxy accounts are real engine clients | setup, config validation, add/remove via the HandlerService, `inbounduser` verification, and create/suspend/activate/renew/delete for Trojan, VLESS and VMess | Xray 26.11.9 on the development host |
 | Proxy traffic is measured per identity | three real Xray clients fetched a known HTTPS page; StatsService reported each identity separately and the ledger stored the exact deltas; a replay added zero | Xray 26.11.9 on the development host |
 | An Xray restart does not corrupt accounting | after restart the counter was `32256` down / `5226` up; the sample stored that full amount because the `statssys` uptime identity changed, instead of subtracting the old baseline | Xray 26.11.9 on the development host |
-| Revoking a proxy client works | after removing the VLESS user the next VLESS connection failed while a VMess client still returned HTTP 200; an established VLESS connection continued until it closed | Xray 26.11.9 on the development host |
+| Revoking a proxy client works | after removing the VLESS user the next VLESS connection failed while a VMess client still returned HTTP 200 | Xray 26.11.9 on the development host |
+| A proxy identity's established sessions can be closed | `deizzen disconnect alice --protocol vless` closed the VLESS socket (`1 established socket(s) closed`, engine count 0) while the VMess socket from another address stayed established; a fresh VLESS request returned 200 | Xray 26.11.9, two clients in separate network namespaces |
+| A quota suspension closes the exhausted proxy socket | `usage set bob 1M` + `usage sample` suspended bob (`16.1 MiB over quota`), closed one socket and refused the next VMess request (`000`); a fresh VLESS request still returned `200` | Xray 26.11.9 |
+| A shared source address is refused | alice and carol both online from `10.200.0.2`; `disconnect alice` reported `1 shared address(es) left alone`, closed no socket and both stayed online | Xray 26.11.9 |
+| SSH-WS and direct SSH are separate ledger rows | a real sshd on ports 2222 and 10022, one session each: rows `ssh 1,421,349 down / 3,045 up` and `ssh-ws 2,835,321 down / 3,981 up` for one account; a second sample added `0 B`; both count against one quota | Development host, real sshd and SSH clients |
+| Quota overshoot is measured, not assumed | 2 MiB quota, ~1 MiB/s transfer, 1-second sampling: three runs stored 3,154,266 / 3,154,230 / 3,154,230 bytes, i.e. about 1.008 MiB over quota; the account was locked each time | Development host, real sshd and SSH client |
 
 ## What is not proven
 
@@ -39,17 +44,17 @@ In verification terms:
   old connection baselines do not double count, and that a timer resumes. This is
   ORB-005. A process restart is **not** reboot evidence.
 * **Proxy protocol behaviour on Ubuntu and in third-party clients.** The Xray
-  integration and accounting were exercised against a real engine on the
-  development host, but not on a booted Ubuntu host and not with an Android or
-  desktop VPN client. An established proxy connection is not terminated by
-  removing the client, which is the remaining ORB-001/ORB-006/ORB-013 gap.
-* **Separate SSH-WS traffic.** The relay is absent and an SSH-WS login is the same
-  sshd connection as a direct login, so the bytes are counted as SSH. This is
-  ORB-002.
+  integration, accounting, session counts and targeted termination were
+  exercised against a real engine on the development host, but not on a booted
+  Ubuntu host and not with an Android or desktop VPN client. A shared source
+  address is deliberately not disconnected, and a per-account connection limit
+  remains unsupported (ORB-001/ORB-006/ORB-013).
+* **A real SSH-WebSocket relay.** The accounting split is proven with a real
+  second sshd listener, but no relay creates the WebSocket side yet, so an
+  end-to-end HTTP Custom connection is still unverified (ORB-002 and ORB-007).
 * **An exact quota cutoff.** Enforcement happens when a sample runs, not when a
-  byte limit is crossed. The current guarantee is stated in
-  [`BANDWIDTH_ACCOUNTING.md`](BANDWIDTH_ACCOUNTING.md) and ORB-003; it is not
-  called exact.
+  byte limit is crossed. The 1-second run measured about 1.008 MiB of overshoot
+  at ~1 MiB/s; it is not a byte-exact cutoff and is not called one (ORB-003).
 * **Automatic sampling.** There is no timer; sampling is manual or an
   operator-installed cron entry. This is ORB-004.
 * **Backups, installer, welcome messages, DNS verification, admin authentication,
@@ -61,8 +66,8 @@ In verification terms:
 | ID | Claim that must be proven | Planned check | Host needed | State |
 | --- | --- | --- | --- | --- |
 | ORB-001 | Proxy traffic is attributed to the right account | Two clients on two protocols, known transfers, per-user StatsService counters compared with an independent measurement; restart, replay and cross-account checks | Booted Ubuntu with Xray | Implemented and exercised on a real Xray engine; Ubuntu and third-party clients pending |
-| ORB-002 | SSH-WS traffic is separate or provably inseparable | Direct and WebSocket logins with known transfers; compare listener, relay map and sshd counters; record the result either way | Booted Ubuntu with the relay | Not implemented |
-| ORB-003 | The quota overshoot bound is measured | Saturate at a known rate, sample at a fixed interval, measure bytes over quota over several runs; confirm no collateral lock | Booted Ubuntu with the sampler | Sampling enforcement exists; exact bound unmeasured |
+| ORB-002 | SSH-WS traffic is separate or provably inseparable | Direct and WebSocket logins with known transfers; compare listener, relay map and sshd counters; record the result either way | Booted Ubuntu with the relay | Accounting split proven with two real sshd listeners; relay path unverified |
+| ORB-003 | The quota overshoot bound is measured | Saturate at a known rate, sample at a fixed interval, measure bytes over quota over several runs; confirm no collateral lock | Booted Ubuntu with the sampler | 1-second, ~1 MiB/s run measured ~1.008 MiB overshoot three times; no exact cutoff |
 | ORB-004 | The sampler runs automatically and recovers | Timer fires, missed run catches up, duplicate run adds nothing, failure is logged, restart preserves the schedule | Booted Ubuntu 22.04 and 24.04 | Not implemented |
 | ORB-005 | A reboot loses no accounting and restores state | Snapshot, reboot, verify ledger/baselines/timer/quota/expiry, sample again, confirm no duplicate and no lost history | Booted Ubuntu 22.04 and 24.04 | Application restart proven; reboot unverified |
 
@@ -90,25 +95,49 @@ checks still need a booted Ubuntu host. Run all of them on disposable hosts only
 
 ### ORB-002: SSH-WS separation
 
-1. With the relay installed, hold one direct SSH login and one SSH-WebSocket
-   login at the same time. Use the same account and then two different accounts.
-2. Transfer a known volume on each connection.
-3. Inspect `ss -H -t -n -p -i` and the relay's connection map. Identify the
-   public socket, the relay-to-sshd socket and the owning uid for each.
-4. Run `deizzen usage sample` and compare. Either the two transports are
-   separated by a reliable fact (for example a dedicated loopback listener), or
-   the result is recorded as "counted as SSH, not separable" and no separate
-   number is shown. A timing-based guess does not pass.
+The accounting layer can be proven without the relay by using a second sshd
+listener:
+
+1. Configure `ssh_ws_listener_port` to a second `Port` in `sshd_config` (for
+   example 10022) and keep the direct SSH port (for example 2222).
+2. Create one SSH account and hold one login on each port at the same time.
+3. Transfer a known volume on each session, then run `deizzen usage sample`
+   while both are open.
+4. `usage_daily` must hold one `ssh` row and one `ssh-ws` row for the account;
+   the account total must be their sum, not double, and a second sample must add
+   zero.
+5. Once the relay exists, repeat through a real HTTP Custom connection. Until
+   then the relay path is unverified (ORB-007), even though the accounting split
+   is proven.
 
 ### ORB-003: overshoot measurement
 
-1. Set a small quota on a test account and start a transfer at a known rate.
-2. Sample on a fixed interval (the interval that ORB-004 will schedule).
-3. Record the bytes stored at the moment the account is locked and subtract the
-   quota. Repeat several times on an idle host.
-4. Report the maximum and median overshoot and the interval. If the mechanism
-   cannot do better than sampling, state that guarantee instead of calling it
-   exact. Confirm only the target account was locked.
+1. Set a small quota on a test account and start a transfer at a known rate
+   (for example 1 MiB/s).
+2. Sample on a fixed interval (for example once per second). The account must
+   be locked on the first sample at or above the quota.
+3. Read `accounts.used_bytes` at lock time and subtract the quota. Repeat several
+   times on an idle host.
+4. Report the maximum and median overshoot and the interval. The Phase 5 run
+   measured 1,057,078 to 1,057,114 bytes over a 2 MiB quota at 1 s and ~1 MiB/s.
+   Confirm only the target account was locked. Do not call this exact.
+
+### ORB-013: proxy sessions and targeted disconnect
+
+1. Put two clients in different network namespaces or on different public
+   addresses, and connect one VLESS and one VMess client. Confirm
+   `xray api statsonlineiplist --server 127.0.0.1:10085 -all` reports both.
+2. `sudo deizzen disconnect <vless-account> --protocol vless --yes`. The VLESS
+   server socket must disappear, the engine count must become 0, and the VMess
+   socket must stay established. A fresh VLESS connection must still work unless
+   the account was suspended.
+3. Set a tiny quota on the VMess account and run `deizzen usage sample`. It must
+   be suspended, its socket must close, its next connection must fail, and a
+   fresh VLESS request must still return 200.
+4. Connect a second VLESS account from the same source address as the first.
+   `disconnect` must report `shared address(es) left alone` and close nothing.
+5. Still open: a per-account simultaneous-connection limit. The selected Xray
+   API has no enforcement for it, so DEIZZEN refuses to store one.
 
 ### ORB-004: automatic sampler
 

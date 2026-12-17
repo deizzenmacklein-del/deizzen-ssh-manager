@@ -16,7 +16,7 @@ from deizzen.models import AccountStatus, Protocol
 def test_migrate_creates_the_schema(tmp_path: Path) -> None:
     database = Database(tmp_path / "deizzen.db")
     report = database.migrate()
-    assert report.applied == (1, 2, 3, 4, 5)
+    assert report.applied == (1, 2, 3, 4, 5, 6)
     assert report.version == migrations.latest_version()
     assert database.quick_check() == "ok"
 
@@ -159,7 +159,7 @@ def test_schema_two_database_upgrades_without_losing_accounts(tmp_path: Path) ->
             "VALUES ('alice', 'ssh', 'active', '2026-01-01T00:00:00+00:00')"
         )
     report = database.migrate()
-    assert report.applied == (3, 4, 5)
+    assert report.applied == (3, 4, 5, 6)
     with database.session() as connection:
         account = AccountRepository(connection).require("alice")
     assert account.username == "alice"
@@ -185,7 +185,7 @@ def test_migration_four_upgrades_an_existing_account(tmp_path: Path) -> None:
             "VALUES ('legacy', 'ssh', 'active', 1024, 42, 2, '2026-01-01T00:00:00+00:00')"
         )
     report = database.migrate()
-    assert report.applied == (4, 5)
+    assert report.applied == (4, 5, 6)
     with database.session() as connection:
         row = connection.execute(
             "SELECT quota_bytes, used_bytes, used_down_bytes, used_up_bytes, "
@@ -269,7 +269,7 @@ def test_migration_five_preserves_phase_three_data(tmp_path: Path) -> None:
             (account_id,),
         )
     report = database.migrate()
-    assert report.applied == (5,)
+    assert report.applied == (5, 6)
     with database.session() as connection:
         row = connection.execute(
             "SELECT quota_bytes, used_bytes, used_down_bytes FROM accounts"
@@ -314,3 +314,90 @@ def test_xray_email_maps_to_one_account(tmp_path: Path) -> None:
             "'2026-01-01T00:00:00+00:00')",
             (ids[1],),
         )
+
+
+def test_migration_six_adds_the_transport_split_without_losing_usage(tmp_path: Path) -> None:
+    """A schema-5 ledger keeps every byte and labels old proxy rows correctly."""
+    database = Database(tmp_path / "deizzen.db")
+    with database.session() as connection:
+        migrations.ensure_migration_table(connection)
+        for migration in migrations.MIGRATIONS[:5]:
+            for statement in migration.statements:
+                connection.execute(statement)
+            connection.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) "
+                "VALUES (?, ?, '2026-01-01T00:00:00+00:00')",
+                (migration.version, migration.name),
+            )
+        connection.execute(
+            "INSERT INTO accounts (username, protocol, status, created_at) "
+            "VALUES ('ssh-user', 'ssh', 'active', '2026-01-01T00:00:00+00:00')"
+        )
+        connection.execute(
+            "INSERT INTO accounts (username, protocol, status, created_at) "
+            "VALUES ('vless-user', 'vless', 'active', '2026-01-01T00:00:00+00:00')"
+        )
+        ids = {
+            str(row["username"]): int(row["id"])
+            for row in connection.execute("SELECT id, username FROM accounts").fetchall()
+        }
+        connection.execute(
+            "INSERT INTO usage_daily "
+            "(day, protocol, account_id, username, down_bytes, up_bytes) "
+            "VALUES ('2026-01-01', 'ssh', ?, 'ssh-user', 30, 12)",
+            (ids["ssh-user"],),
+        )
+        connection.execute(
+            "INSERT INTO usage_daily "
+            "(day, protocol, account_id, username, down_bytes, up_bytes) "
+            "VALUES ('2026-01-01', 'vless', ?, 'vless-user', 7, 3)",
+            (ids["vless-user"],),
+        )
+    report = database.migrate()
+    assert report.applied == (6,)
+    with database.session() as connection:
+        rows = connection.execute(
+            "SELECT username, protocol, transport, down_bytes, up_bytes "
+            "FROM usage_daily ORDER BY username"
+        ).fetchall()
+        columns = {
+            str(row["name"])
+            for row in connection.execute("PRAGMA table_info(usage_daily)").fetchall()
+        }
+    assert [
+        (row["username"], row["protocol"], row["transport"], row["down_bytes"], row["up_bytes"])
+        for row in rows
+    ] == [
+        ("ssh-user", "ssh", "ssh", 30, 12),
+        ("vless-user", "vless", "xray", 7, 3),
+    ]
+    assert "transport" in columns
+
+
+def test_the_same_day_can_hold_direct_and_websocket_usage(tmp_path: Path) -> None:
+    database = Database(tmp_path / "deizzen.db")
+    database.migrate()
+    with database.session() as connection:
+        connection.execute(
+            "INSERT INTO accounts (username, protocol, status, created_at) "
+            "VALUES ('alice', 'ssh', 'active', '2026-01-01T00:00:00+00:00')"
+        )
+        account_id = int(connection.execute("SELECT id FROM accounts").fetchone()[0])
+        for transport, down in (("ssh", 10), ("ssh-ws", 20)):
+            connection.execute(
+                "INSERT INTO usage_daily "
+                "(day, protocol, transport, account_id, username, down_bytes, up_bytes) "
+                "VALUES ('2026-01-01', 'ssh', ?, ?, 'alice', ?, 0)",
+                (transport, account_id, down),
+            )
+        rows = connection.execute(
+            "SELECT transport, down_bytes FROM usage_daily ORDER BY transport"
+        ).fetchall()
+        total = connection.execute(
+            "SELECT SUM(down_bytes) FROM usage_daily WHERE account_id = ?", (account_id,)
+        ).fetchone()[0]
+    assert [(row["transport"], row["down_bytes"]) for row in rows] == [
+        ("ssh", 10),
+        ("ssh-ws", 20),
+    ]
+    assert total == 30

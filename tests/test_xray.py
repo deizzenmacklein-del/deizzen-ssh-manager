@@ -59,6 +59,8 @@ class FakeXrayRunner:
         self.api_ok = True
         self.fail_add = False
         self.fail_remove = False
+        self.online_users: list[dict[str, object]] = []
+        self.online_counts: dict[str, int] = {}
 
     def run(self, command: Command) -> CommandResult:
         self.commands.append(command)
@@ -83,6 +85,28 @@ class FakeXrayRunner:
         if args[0] == "statssys":
             return CommandResult(
                 command=command, returncode=0, stdout=json.dumps({"Uptime": self.uptime})
+            )
+        if args[0] == "statsonlineiplist":
+            return CommandResult(
+                command=command,
+                returncode=0,
+                stdout=json.dumps({"users": self.online_users}),
+            )
+        if args[0] == "statsonline":
+            email = args[args.index("-email") + 1]
+            if email not in self.online_counts:
+                return CommandResult(command=command, returncode=1, stderr=f"{email} not found")
+            return CommandResult(
+                command=command,
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "stat": {
+                            "name": f"user>>>{email}>>>online",
+                            "value": self.online_counts[email],
+                        }
+                    }
+                ),
             )
         if args[0] == "adu":
             if self.fail_add:
@@ -130,6 +154,7 @@ def test_setup_creates_the_api_policy_and_managed_inbound(
     assert "StatsService" in document["api"]["services"]
     assert "HandlerService" in document["api"]["services"]
     assert document["policy"]["levels"]["0"]["statsUserUplink"] is True
+    assert document["policy"]["levels"]["0"]["statsUserOnline"] is True
     assert any(
         item["tag"] == "api" and item["listen"] == "127.0.0.1" for item in document["inbounds"]
     )
@@ -335,3 +360,74 @@ def test_a_new_vless_client_keeps_the_existing_inbound_flow(
     updated = json.loads(xray.config_file.read_text(encoding="utf-8"))
     added = updated["inbounds"][0]["settings"]["clients"][1]
     assert added["flow"] == "xtls-rprx-vision"
+
+
+def test_online_all_reads_addresses_and_last_seen(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, runner, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    runner.online_users = [
+        {
+            "email": "orbit-vless-a",
+            "ips": [{"ip": "203.0.113.7", "lastSeen": 1768478400}],
+        }
+    ]
+    reading = xray.online_all()
+    assert reading.available
+    assert reading.users["orbit-vless-a"][0].address == "203.0.113.7"
+    assert reading.users["orbit-vless-a"][0].last_seen is not None
+
+
+def test_online_count_is_zero_when_the_engine_says_not_found(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, runner, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    runner.online_users = []
+    assert xray.online_count("orbit-vless-missing") == 0
+    assert xray.online("orbit-vless-missing").count == 0
+
+
+def test_online_reports_a_session_count_and_address(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, runner, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    runner.online_counts = {"orbit-vless-a": 2}
+    runner.online_users = [
+        {
+            "email": "orbit-vless-a",
+            "ips": [{"ip": "203.0.113.7", "lastSeen": 1768478400}],
+        }
+    ]
+    reading = xray.online("orbit-vless-a")
+    assert reading.available
+    assert reading.count == 2
+    assert reading.addresses == ("203.0.113.7",)
+
+
+def test_an_api_failure_is_not_reported_as_no_sessions(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, runner, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    runner.api_ok = False
+    reading = xray.online_all()
+    assert not reading.available
+    assert "connection refused" in reading.detail
+    assert xray.online_count("orbit-vless-a") is None
+
+
+def test_online_state_requires_the_policy_flag(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, runner, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    document = json.loads(xray.config_file.read_text(encoding="utf-8"))
+    document["policy"]["levels"]["0"]["statsUserOnline"] = False
+    xray.config_file.write_text(json.dumps(document), encoding="utf-8")
+    reading = xray.online_all()
+    assert not reading.available
+    assert "statsUserOnline" in reading.detail
+    assert xray.online_count("orbit-vless-a") is None

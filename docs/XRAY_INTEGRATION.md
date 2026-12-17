@@ -24,12 +24,14 @@ sudo deizzen xray setup trojan     # needs xray_tls_cert and xray_tls_key
 
 1. reads the existing JSON configuration;
 2. adds or preserves the loopback API inbound, the `StatsService` and
-   `HandlerService`, the statistics policy and the routing rule for the API;
+   `HandlerService`, the statistics policy (including `statsUserOnline`) and the
+   routing rule for the API;
 3. adds one inbound with the configured tag (`deizzen-vless`, `deizzen-vmess`,
    `deizzen-trojan`) and port, or verifies the existing one;
 4. validates the candidate with `xray run -test -config <temporary file>`;
 5. keeps the previous file at `<config>.deizzen-backup` (mode 0600) and replaces
-   the live file atomically;
+   the live file atomically; an existing configuration from an older phase needs
+   one `xray setup` run and an engine restart to gain `statsUserOnline`;
 6. adds a `xray.setup.<protocol>` audit event.
 
 The running engine is not reloaded unless `--restart` is passed. A restart is
@@ -151,11 +153,18 @@ guess. When it is `EXHAUSTED`:
 * the action is audited as `<protocol>.quota_suspend`;
 * usage history is kept.
 
-An already established proxy connection is **not** terminated by the Xray
-HandlerService. Removing the client stops new authentications; the open tunnel
-continues until it closes. This is a real limitation of the selected engine API
-and is not described as an exact cutoff. SSH enforcement does terminate the open
-sshd sessions.
+Removing the client stops new authentications but not an established tunnel. In
+Phase 5 the service therefore captures the identity's online addresses before
+removal and closes the matching established TCP sockets with `ss -K`, filtered
+by the exact peer address and the inbound port. It first checks every other
+online Xray identity: if one shares the address, that address is skipped and the
+action is reported instead of disconnecting an unrelated client. The engine is
+never restarted to disconnect everyone, and a UDP/QUIC session has no TCP socket
+for this mechanism to close.
+
+The online map is only trusted when the managed policy enables
+`statsUserOnline`; otherwise the screen says the session source is unavailable
+rather than showing zero.
 
 ## 7. What is verified
 
@@ -173,8 +182,15 @@ On the development host with Xray 26.11.9:
   the same engine still returned `200`.
 * The full create, suspend, activate, renew and delete lifecycle worked against
   the live engine, with the credential file at mode 0600 and removed on delete.
+* Phase 5, with two clients in separate network namespaces: `statsonlineiplist`
+  reported both identities and their source addresses; `deizzen disconnect`
+  closed the VLESS socket while the VMess socket stayed established; a quota
+  suspension closed the exhausted VMess socket and refused its next connection
+  while a fresh VLESS request still returned 200. Two VLESS clients from the same
+  address were both left online and the shared address was reported.
+* A shared address is refused, and a per-account simultaneous-connection limit is
+  still not offered because the selected Xray API has no such enforcement.
 
 What is **not** verified: a booted Ubuntu 22.04/24.04 host with a systemd Xray
-unit, a third-party Android/desktop client, per-account proxy session listing,
-and termination of an established proxy connection. Xray is not installed on a
-production VPS by this work.
+unit, a third-party Android/desktop client, and a connection through a real
+SSH-WebSocket relay. Xray is not installed on a production VPS by this work.

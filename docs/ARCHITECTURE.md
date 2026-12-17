@@ -1,9 +1,10 @@
 # DEIZZEN architecture
 
-The current Phase 4 state implements the application foundation, the ORBIT
+The current Phase 5 state implements the application foundation, the ORBIT
 console, real SSH account management, the full account receipt, PAM-enforced
 simultaneous login limits, measured per-account bandwidth and quota enforcement,
-and genuine Trojan, VLESS and VMess accounts in a real Xray engine.
+SSH vs SSH-WebSocket transport accounting, and genuine Trojan, VLESS and VMess
+accounts in a real Xray engine with targeted session termination.
 Everything in this document describes code that exists in
 `src/deizzen`. Features that are planned but not implemented are listed in
 [`PHASED_PLAN.md`](PHASED_PLAN.md), classified row by row in
@@ -59,8 +60,9 @@ result instead of a guessed value:
 | `protocols.py` | the five protocol rows: service state, port, account count |
 | `sessions.py` | authenticated logins from `who` |
 | `traffic.py` | interface counters plus the persistent ledger |
-| `usage.py` | per-connection counters from `ss`, attribution through `/proc` |
-| `quotas.py` | quota states and the enforcement sweep |
+| `usage.py` | per-connection counters from `ss`, transport classification, attribution through `/proc` |
+| `proxy_sessions.py` | Xray online counts/addresses and targeted session termination |
+| `quotas.py` | quota states, measured overshoot and the enforcement sweep |
 | `diagnostics.py` | the checks behind `deizzen diagnose` |
 | `console.py` | nothing - it only renders text |
 | `dashboard.py`, `reports.py`, `screens.py` | nothing - they turn collected data into text |
@@ -90,6 +92,7 @@ result instead of a guessed value:
 | `proxy_provisioning.py` | The same lifecycle for Xray clients, with config/engine rollback |
 | `xray.py` | Engine discovery, config staging/validation/backup, API users and statistics, credential store |
 | `proxy_usage.py` | Xray counter deltas, engine-restart handling and per-protocol ledger |
+| `proxy_sessions.py` | Xray online map, session counts/addresses, shared-address guard and `ss -K` termination |
 | `login_limits.py` | PAM `maxlogins` detection and the managed limits file block |
 | `expiry.py` | Timezone-aware expiry sweep |
 | `receipt.py` | Account receipts, quick connection field and payloads |
@@ -97,8 +100,8 @@ result instead of a guessed value:
 | `services.py` | systemd unit inspection |
 | `diagnostics.py` | Read-only health checks |
 | `traffic.py` | Persistent server-wide traffic ledger |
-| `usage.py` | Per-account bandwidth: parse `ss`, attribute to an account, record deltas |
-| `quotas.py` | Quota thresholds, states and the sweep that locks exhausted accounts |
+| `usage.py` | Per-account bandwidth: parse `ss`, classify SSH vs SSH-WS, attribute, record deltas |
+| `quotas.py` | Quota thresholds, states, measured overshoot/latency and the sweep that locks exhausted accounts |
 | `dashboard.py` | Pure dashboard rendering |
 | `logsetup.py` | JSON application log and audit log |
 
@@ -286,17 +289,23 @@ accounts.
 **Per-account traffic.** `usage.py` reads the kernel's per-connection TCP
 counters (`bytes_acked` for download, `bytes_received` for upload) with a single
 read-only `ss` call, and attributes each connection through the uid of the sshd
-session process that owns the socket (`/proc/<pid>/status`). The stored baseline
-per connection means each sample only adds the increase, so repeated collection
-cannot double count; a sample key makes an exact replay a no-op as well. Quota
-exhaustion for SSH is enforced by locking the account and ending its sessions;
-for a proxy account it removes the Xray client and verifies it is gone. The
-design, the included traffic types and the known blind spots are documented in
+session process that owns the socket (`/proc/<pid>/status`). The local port
+classifies the transport: the SSH port is `ssh`, a configured dedicated
+`ssh_ws_listener_port` is `ssh-ws`, and any other port is ignored. The stored
+baseline per connection means each sample only adds the increase, so repeated
+collection cannot double count; a sample key makes an exact replay a no-op as
+well. Quota exhaustion for SSH is enforced by locking the account and ending its
+sessions. For a proxy account it removes the Xray client, verifies it is gone,
+then closes the identity's established TCP sockets with a targeted `ss -K` when
+its source address is exclusive. The design, the included traffic types and the
+known blind spots are documented in
 [`BANDWIDTH_ACCOUNTING.md`](BANDWIDTH_ACCOUNTING.md).
 
-**Sessions.** `who` is the source, because a session only exists after a user
-authenticated. The UI calls the result a session count, not a device count, and
-reports proxy protocols as "not measured" rather than as zero.
+**Sessions.** SSH sessions come from `who`, because a session only exists after
+a user authenticated. Proxy sessions come from the Xray StatsService online map
+(`statsonline`, `statsonlineiplist`); the two are shown in separate panels. The
+UI calls the result a session count, not a device count. An unreadable source is
+reported as unavailable, never as zero.
 
 ## Xray integration
 
@@ -320,11 +329,11 @@ in [`XRAY_INTEGRATION.md`](XRAY_INTEGRATION.md). The rules that matter here:
 6. **Proxy traffic is separate.** `proxy_usage.py` reads the StatsService per
    `email`, stores cumulative baselines and an engine identity, and writes the
    same `usage_daily`/quota counters as SSH with the protocol dimension intact.
-
-A proxy quota suspension removes the credential; Xray does not terminate an
-already established connection. That limitation is stated in the console, this
-file and the bandwidth documentation rather than hidden behind an exact-cutoff
-claim.
+7. **Disconnect narrowly.** `proxy_sessions.py` reads the online map, refuses a
+   source address shared with another identity, and closes only the matching
+   established TCP sockets for the inbound port. It never restarts the engine to
+   disconnect everyone. A UDP/QUIC session and a hidden engine client remain
+   documented gaps.
 
 ## Menu structure
 
@@ -341,7 +350,7 @@ the build.
 | Login-limit file and PAM-chain check | both Ubuntu releases plus the development machine, with real `sshd` logins; see "Login limits" above |
 | Ubuntu 22.04 / 24.04 | official Ubuntu base images (22.04.5, 24.04.5): full suite on their own Python, `deizzen diagnose`, account lifecycle and PAM enforcement. No systemd, so services, timers and reboot behaviour are unverified |
 | Per-account bandwidth and quota enforcement | a real Ubuntu 22.04.5 root filesystem with a real `sshd` and client: byte-exact attribution, an idempotent second sample, and a quota lock that removed the shell, locked the password, terminated the open sessions and refused the next login |
-| Xray integration | Xray 26.11.9 on the development host: validated setup for all three protocols, real clients, distinct StatsService counters, replay, engine restart, quota revocation and the full lifecycle; see `docs/VERIFICATION.md` |
+| Xray integration | Xray 26.11.9 on the development host: validated setup for all three protocols, real clients, distinct StatsService counters, replay, engine restart, quota revocation, targeted session termination and the full lifecycle; see `docs/VERIFICATION.md` |
 | Client connection formats | proxy links exercised with an Xray client; no third-party app or SSH-WebSocket relay. See `docs/CLIENT_COMPATIBILITY.md` |
 | Unit, integration and rendering tests | `pytest`, on Python 3.10 and 3.12 |
 | Lint, format, strict typing | `ruff check`, `ruff format --check`, `mypy` |
@@ -353,5 +362,6 @@ backend module that stages, validates and activates its engine configuration; an
 identity/credential mapping with the same rollback rules; a `commands` entry
 point and menu actions; and a separate traffic collector. It must not reuse
 another family's identity or divide the server-wide counters. Proxy session
-monitoring and connection limits are still missing for the Xray families
-(ORB-013) and must not be claimed by adding a menu entry.
+monitoring and targeted disconnect exist for the Xray families; a per-account
+simultaneous-connection limit is still unsupported (ORB-013) and must not be
+claimed by adding a menu entry.

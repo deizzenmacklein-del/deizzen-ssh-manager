@@ -29,9 +29,9 @@ holds the row-by-row status of the master specification, and
 
 | ID | Requirement | Status today | Planned phase | Verification | Dependency / blocker |
 | --- | --- | --- | --- | --- | --- |
-| ORB-001 | Trojan, VLESS and VMess per-account bandwidth accounting | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 | Real Xray: three clients, distinct counters, replay, restart, quota revocation; still needs a booted Ubuntu host and third-party clients | Established proxy sessions survive credential removal; per-account session termination is ORB-013 |
-| ORB-002 | SSH-WS accounting separated from direct SSH | `NOT IMPLEMENTED` | 5 | Direct and WebSocket logins with known transfers; separate or documented as inseparable | SSH-WS relay; must avoid double counting |
-| ORB-003 | Exact quota cutoff instead of sample-time enforcement | `PARTIALLY IMPLEMENTED` | 5 | Controlled saturation, measured overshoot at a fixed interval, no collateral lock | Shaping/accounting mechanism not selected; stable sampler needed for a bounded interval |
+| ORB-001 | Trojan, VLESS and VMess per-account bandwidth accounting | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 | Real Xray: three clients, distinct counters, replay, restart, quota revocation, targeted session termination; still needs a booted Ubuntu host and third-party clients | A source address shared with another identity is not disconnected; UDP/QUIC cannot be closed this way |
+| ORB-002 | SSH-WS accounting separated from direct SSH | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 5 | Dedicated local sshd listener with direct and WebSocket logins of known size; separate rows and no double count (done on a real host). End-to-end relay test still needed | SSH-WS relay (ORB-007); without a dedicated listener the bytes stay SSH |
+| ORB-003 | Exact quota cutoff instead of sample-time enforcement | `PARTIALLY IMPLEMENTED` | 5 | Controlled saturation measured ~1.008 MiB overshoot at 1 s and ~1 MiB/s; still sampling, not byte-exact | Shaping/accounting mechanism not selected; automatic stable sampler is ORB-004 |
 | ORB-004 | Automatic bandwidth sampling | `NOT IMPLEMENTED` | 6 | Booted Ubuntu: timer, missed run, duplicate run, failure logging, restart | systemd units, installer, booted host |
 | ORB-005 | Reboot recovery of accounting, quotas and timers | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 6, rechecked in 7 | Real reboot on Ubuntu 22.04 and 24.04; ledger, baselines, timer and account states checked | Booted disposable Ubuntu hosts; ORB-004 for the timer |
 | ORB-006 | Trojan, VLESS and VMess account lifecycle | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 | Real Xray engine: create, suspend, activate, renew, delete, API verification and config rollback | Booted Ubuntu unit and a third-party client connection are still to be checked |
@@ -41,7 +41,7 @@ holds the row-by-row status of the master specification, and
 | ORB-010 | Installer, OS preflight, dependency checks and the domain prompt | `NOT IMPLEMENTED` | 6 | Install on clean Ubuntu 22.04 and 24.04; preflight reports the OS, dependencies and domain | Disposable Ubuntu hosts |
 | ORB-011 | Backup and restore with integrity checks | `NOT IMPLEMENTED` | 6 | Restore a backup on a clean host and verify accounts and settings | Installer and service definitions |
 | ORB-012 | Administrator authentication, roles and permissions | `NOT IMPLEMENTED` | 6 | Backend authorization tests plus a real login journey | A decision on the admin identity source |
-| ORB-013 | Proxy session monitoring, forced disconnect and proxy connection limits | `NOT IMPLEMENTED` | 5 | Real proxy sessions observed, discontinued and limited; unrelated sessions untouched | ORB-001 and ORB-006 now exist; Xray exposes no per-account connection limit and no per-user disconnect in the selected API |
+| ORB-013 | Proxy session monitoring, forced disconnect and proxy connection limits | `PARTIALLY IMPLEMENTED` | 5 | Real proxy sessions observed and one identity disconnected with unrelated clients untouched (done); per-account connection limit still unsupported | Xray exposes online counts/IPs but no per-account simultaneous-connection limit; a shared source address cannot be disconnected safely |
 | ORB-014 | Nginx integration: managed sites, reverse proxy and safe reload | `NOT IMPLEMENTED` | 4 | A managed route is validated and reloaded; unrelated sites untouched | No Nginx management exists yet |
 | ORB-015 | TLS certificate lifecycle: issue, renew, validate, deploy, verify, roll back | `NOT IMPLEMENTED` | 4 | Public endpoint validates with a real certificate; failed deployment rolls back | No ACME or versioned certificate store exists |
 | ORB-016 | Port conflict detection and safe port changes | `NOT IMPLEMENTED` | 6 | Change a port on a disposable host, keep a recovery session, verify the new listener | The current SSH port is read, but there is no conflict check or safe change workflow |
@@ -76,7 +76,11 @@ Xray clients: the three identities were reported and stored separately
 engine restart produced a full `32256/5226` count instead of a negative delta,
 removing the VLESS client made the next VLESS connection fail while VMess still
 returned HTTP 200, and the full create/suspend/activate/renew/delete lifecycle
-passed. Commands are in [`VERIFICATION.md`](VERIFICATION.md).
+passed. Phase 5 added two clients in separate namespaces: `disconnect` closed the
+VLESS socket while VMess stayed established; a quota-suspended VMess lost its
+socket and its next connection; two VLESS clients behind one address were both
+left online and the shared address was reported. Commands are in
+[`VERIFICATION.md`](VERIFICATION.md).
 
 **Remaining.**
 
@@ -84,10 +88,11 @@ passed. Commands are in [`VERIFICATION.md`](VERIFICATION.md).
    with a real systemd Xray unit (no booted host was available).
 2. Test with at least one third-party VLESS/VMess/Trojan client; an Xray client
    proves the protocol and the counters, not another vendor's app.
-3. An established proxy connection survives removal of its client. Xray's
-   HandlerService has no per-user terminate operation; source-IP blocking can
-   affect another account behind the same address. Until ORB-013 resolves this,
-   the console and docs state the limitation and do not call the cutoff exact.
+3. An established proxy connection is closed with a targeted `ss -K` when its
+   source address belongs to that identity alone. A shared address is left alone
+   and reported, a UDP/QUIC session has no TCP socket to close, and a hidden
+   engine client not in the online map cannot be ruled out as a sharer. The
+   cutoff is still at sample time, not byte-exact.
 
 **Phase and dependencies.** The implementation is Phase 4; the Ubuntu/client
 recheck is Phase 7. The remaining work depends on disposable booted Ubuntu hosts
@@ -99,50 +104,57 @@ limitation is either solved without collateral impact or accepted explicitly.
 
 ## ORB-002 - SSH-WS accounting separated from direct SSH
 
-**Status:** `NOT IMPLEMENTED` (the bytes are currently counted as SSH; separate
-accounting is not available).
+**Status:** `IMPLEMENTED BUT NOT FULLY VERIFIED`. The accounting split exists and
+was exercised with a real second sshd listener; the relay that would create the
+WebSocket side does not exist, so the end-to-end relay path is unverified.
 
-**What exists today.** There is no SSH-WebSocket relay. The collector sees the
-sshd side of a login, so an SSH-WS login - when a relay eventually forwards it -
-is the same sshd connection as a direct login. `docs/BANDWIDTH_ACCOUNTING.md`
-documents that the two cannot be separated today. No separate SSH-WS usage is
-shown anywhere.
+**What exists today.** `ssh_ws_listener_port` names a dedicated local sshd port
+for relay-forwarded logins. `usage.attribute` classifies the local port sshd
+accepted the login on: the normal SSH port is transport `ssh`, the dedicated port
+is `ssh-ws`, and any other port is ignored. Migration 6 rebuilds `usage_daily`
+with a `transport` column in the primary key, preserving every old row and
+labelling old proxy rows `xray`. Both transports add to the same account and
+quota, so the split cannot double count. The dashboard/account screens show the
+split when the listener is configured and state that the transports are
+inseparable otherwise. A real host run with sshd on 2222 and 10022 produced
+`ssh` 1,421,349/3,045 B and `ssh-ws` 2,835,321/3,981 B for one account; a second
+sample added zero.
 
-**Required investigation and implementation.**
+**Required next steps.**
 
-1. When the relay is built (ORB-007), record whether the forwarded connection
-   reaches sshd on a distinct loopback listener/port. A dedicated listener used
-   only by the relay would let attribution distinguish WebSocket traffic by
-   local port.
-2. If the relay must reuse the direct SSH listener, investigate whether the relay
-   can expose a per-connection mapping (public socket to authenticated account)
-   that the collector can join to the sshd socket. Do not guess from timing.
-3. Decide on one authoritative byte source. The public WebSocket socket and the
-   relay-to-sshd socket carry nearly the same bytes; counting both would double
-   count. The SSH-side counters exclude WebSocket framing, so document that
-   difference if the SSH side is chosen.
-4. If no reliable separation exists, keep the current behaviour - count the
-   login as SSH - and state the limitation in the dashboard, the bandwidth
-   documentation and this register. Never invent a separate SSH-WS figure.
+1. The relay (ORB-007) must forward to the dedicated `ssh_ws_listener_port`. A
+   relay that reuses the direct SSH listener cannot be separated by local port;
+   in that state DEIZZEN keeps counting the login as SSH and says so.
+2. Use the sshd-side counter as the single authoritative byte source. The public
+   WebSocket socket carries relay framing and is not an sshd session, so it is
+   never counted; that avoids double counting. The SSH-side figure excludes
+   WebSocket framing and is therefore slightly smaller than the bytes on the
+   public socket.
+3. Verify one real HTTP Custom login through the relay with a known transfer,
+   and repeat after a relay restart.
 
-**Phase and dependencies.** Phase 5 for the accounting investigation; the relay
-is ORB-007 in Phase 4. It cannot be tested before the relay exists.
+**Phase and dependencies.** The accounting work is Phase 5 and is proven with a
+real second sshd listener. The end-to-end relay test is ORB-007.
 
-**Verification.** With a relay running, hold one direct SSH login and one
-SSH-WebSocket login for the same or different accounts; transfer a known volume
-on each; compare the counters. Repeat after a relay restart. If the test shows
-the two cannot be separated, record that result as the closure evidence for a
-documented limitation rather than marking the feature implemented.
+**What closes it.** A relay forwards to the dedicated listener, one direct and
+one WebSocket login transfer known volumes, the rows stay separate, a replay
+adds zero, and the public relay socket is not double counted.
 
 ## ORB-003 - Exact quota cutoff
 
 **Status:** `PARTIALLY IMPLEMENTED`. Enforcement happens when a sample runs, so
-traffic can overshoot between samples.
+traffic can overshoot between samples. A controlled run measured that overshoot
+(about 1.008 MiB at 1 s and ~1 MiB/s); the guarantee is still sample-time, not
+byte-exact.
 
 **What exists today.** `deizzen usage sample` reads the kernel counters, stores
 the delta, and then `quotas.enforce` locks an account whose measured usage has
-reached its quota. Open sessions of that account are terminated. This is real
-enforcement, but it is **not** a byte-exact cutoff:
+reached its quota. Open sessions of that account are terminated. The audit detail
+now records the measured overshoot and the time since the previous sample. A
+controlled 1-second, ~1 MiB/s run against a 2 MiB quota stored 3,154,230 to
+3,154,266 bytes at lock time, i.e. 1,057,078 to 1,057,114 bytes (about 1.008 MiB)
+over quota, three times. This is real enforcement, but it is **not** a byte-exact
+cutoff:
 
 * an open session can transfer more after the sample that saw it below the
   quota and before the sample that locks it;
@@ -173,9 +185,9 @@ enforcement, but it is **not** a byte-exact cutoff:
 
 **Phase and dependencies.** Phase 5. The proxy design in Phase 4 uses the same
 conclusion: removing the engine client is a credential revocation, not a byte
-cutoff, and an established connection can continue. A stable sampler (ORB-004)
-is needed before a bounded interval can be claimed; the current manual sampler
-has no fixed period.
+cutoff. Phase 5 adds a targeted TCP close for a unique address, but the cutoff is
+still at sample time. A stable timer (ORB-004) is needed before a standing
+bounded interval can be claimed; the current manual sampler has no fixed period.
 
 **Verification.** Saturate a test account past a small quota at a known rate,
 sample at the documented interval, and compare the bytes stored at lock time with
@@ -273,7 +285,7 @@ items above do not become the only visible backlog.
 | ORB-010 | Installer with OS preflight, dependency checks and the domain prompt | `NOT IMPLEMENTED` | 6 | Write the installer: OS/dependency/storage checks, directory creation, migration, domain prompt, no destructive overwrite |
 | ORB-011 | Backup and restore with manifest, checksum, safe restore and rollback | `NOT IMPLEMENTED` | 6 | Add a manifest, checksum, protected sensitive content, a restore rehearsal and a rollback copy |
 | ORB-012 | Administrator authentication, roles and backend permissions | `NOT IMPLEMENTED` | 6 | Add an admin identity, roles, backend authorization checks and an audit row for every privileged action |
-| ORB-013 | Proxy session monitoring, forced disconnect and per-account proxy connection limits | `NOT IMPLEMENTED` | 5 | Read real proxy sessions, disconnect through the engine, and enforce a per-account limit only where the protocol supports it; Xray exposes neither a per-user disconnect nor a per-account connection limit in the selected API |
+| ORB-013 | Proxy session monitoring, forced disconnect and per-account proxy connection limits | `PARTIALLY IMPLEMENTED` | 5 | Real sessions are read and a unique-address identity is disconnected; a shared address is refused. A per-account connection limit is still unsupported by the selected Xray API |
 | ORB-014 | Nginx integration and safe reload | `NOT IMPLEMENTED` | 4 | Manage a site, validate it before reload, reload only on success, and leave unrelated sites untouched |
 | ORB-015 | TLS certificate lifecycle | `NOT IMPLEMENTED` | 4 | Issue and renew through ACME, version the certificate, verify chain/key, deploy, verify the endpoint and roll back on failure |
 | ORB-016 | Port conflict detection and safe port changes | `NOT IMPLEMENTED` | 6 | Detect the occupied listener, refuse an unsafe change, keep a recovery session, and verify the new listener |
@@ -285,7 +297,7 @@ items above do not become the only visible backlog.
 
 It does not install a protocol engine, create a systemd unit, or mark a phase
 complete. It records the work and the evidence that will be required. The current
-implementation is the Phase 4 state described in
+implementation is the Phase 5 state described in
 [`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md). ORB-001 and ORB-006 are implemented
 and exercised on a real engine, but remain open until the booted Ubuntu and
 third-party client checks run.

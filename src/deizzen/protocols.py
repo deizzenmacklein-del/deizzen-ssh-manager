@@ -93,7 +93,7 @@ TROJAN = ProtocolSpec(
     default_port=443,
     service_units=("deizzen-xray", "xray"),
     manages_accounts=True,
-    session_source="not measured",
+    session_source="Xray StatsService online map",
     note="Xray client identity in the managed Trojan inbound",
 )
 
@@ -104,7 +104,7 @@ VLESS = ProtocolSpec(
     default_port=443,
     service_units=("deizzen-xray", "xray"),
     manages_accounts=True,
-    session_source="not measured",
+    session_source="Xray StatsService online map",
     note="Xray client identity in the managed VLESS inbound",
 )
 
@@ -115,7 +115,7 @@ VMESS = ProtocolSpec(
     default_port=443,
     service_units=("deizzen-xray", "xray"),
     manages_accounts=True,
-    session_source="not measured",
+    session_source="Xray StatsService online map",
     note="Xray client identity in the managed VMess inbound",
 )
 

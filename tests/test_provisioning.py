@@ -812,3 +812,17 @@ def test_a_failed_session_termination_does_not_hide_the_lock(
         ).fetchone()
     assert operation["result"] == "succeeded"
     assert "could not be ended" in operation["detail"]
+
+
+def test_delete_stops_orphaned_account_processes_before_userdel(
+    config: Config, database: Database, fake_host: FakeHost, tmp_path: Path
+) -> None:
+    proc = fake_proc(tmp_path, {900: ("sshd", 1001), 901: ("bash", 1001)})
+    service = build_service(config, database, fake_host, proc_root=proc)
+    service.create(make_request())
+    service.delete("alice")
+    commands = [command.argv for command in fake_host.commands]
+    kill = next(argv for argv in commands if argv[0] == "kill")
+    assert kill == ("kill", "-KILL", "900", "901")
+    userdel = next(index for index, argv in enumerate(commands) if argv[0] == "userdel")
+    assert commands.index(kill) < userdel

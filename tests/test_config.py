@@ -121,6 +121,7 @@ def test_to_mapping_hides_nothing_secret_and_lists_settings(tmp_path: Path) -> N
         "payload_host",
         "ssh_port",
         "ssh_ws_port",
+        "ssh_ws_listener_port",
         "timezone",
         "environment",
         "dry_run",
@@ -189,4 +190,34 @@ def test_quota_percentages_are_validated(tmp_path: Path, value: str) -> None:
 def test_quota_enforcement_must_be_a_boolean(tmp_path: Path) -> None:
     path = write_config(tmp_path / "deizzen.yaml", "quota_enforcement: yes please\n")
     with pytest.raises(ConfigError, match="quota_enforcement must be true or false"):
+        Config.load(path, environ={})
+
+
+# --------------------------------------------------------------------------- #
+# SSH-WebSocket transport split
+# --------------------------------------------------------------------------- #
+
+
+def test_ssh_ws_listener_port_is_loaded_and_exposed(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path / "deizzen.yaml",
+        "ssh_port: 22\nssh_ws_port: 80\nssh_ws_listener_port: 10022\n",
+    )
+    config = Config.load(path, environ={})
+    assert config.ssh_ws_listener_port == 10022
+    assert config.to_mapping()["ssh_ws_listener_port"] == 10022
+
+
+def test_a_relay_port_without_a_dedicated_listener_warns(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", "ssh_ws_port: 80\n")
+    config = Config.load(path, environ={})
+    assert any("ssh_ws_listener_port is not" in warning for warning in config.warnings)
+
+
+def test_the_websocket_listener_must_differ_from_the_ssh_port(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path / "deizzen.yaml",
+        "ssh_port: 22\nssh_ws_port: 80\nssh_ws_listener_port: 22\n",
+    )
+    with pytest.raises(ConfigError, match="must differ from ssh_port"):
         Config.load(path, environ={})

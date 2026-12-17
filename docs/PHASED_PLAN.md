@@ -70,8 +70,9 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | Usage history kept across a reset and an account deletion | implemented and verified |
 | Dashboard figures for measured / near-quota / over-quota accounts | implemented and verified |
 | Trojan, VLESS, VMess per-account usage | implemented and exercised on a real Xray engine (ORB-001): per-identity StatsService counters, replay and restart handling, quota revocation. Booted Ubuntu and third-party clients remain |
-| SSH-WS counted separately from SSH | not implemented - ORB-002, Phase 5: today it is the same sshd connection and is counted as SSH; separation is unverified |
-| Exact quota cutoff | not implemented - ORB-003, Phase 5: enforcement is at sample time and can overshoot |
+| SSH-WS counted separately from SSH | implemented for a dedicated `ssh_ws_listener_port`; a real two-listener run produced separate rows, but the relay path is unverified - ORB-002 |
+| Exact quota cutoff | not implemented - ORB-003: enforcement is at sample time; a controlled 1-second run measured about 1.008 MiB overshoot at ~1 MiB/s |
+| Proxy session counts and forced disconnect | implemented and exercised on a real Xray engine; a unique source address is targeted, a shared address is refused - ORB-013 (per-account limits still unsupported) |
 | Automatic sampling | not implemented - ORB-004, Phase 6: manual command or operator-installed cron only |
 | Reboot recovery | unverified - ORB-005: process restart is proven, a machine reboot is not |
 
@@ -88,10 +89,10 @@ view by phase.
 | ORB-007 | SSH-over-WebSocket relay and real-client payload verification | 4 |
 | ORB-014 | Nginx integration and safe reload | 4 |
 | ORB-015 | TLS certificate lifecycle | 4 |
-| ORB-002 | SSH-WS separate accounting | 5 |
-| ORB-003 | Exact quota cutoff investigation and measurement | 5 |
+| ORB-002 | SSH-WS separate accounting | 5, implemented for a dedicated listener; relay test open |
+| ORB-003 | Exact quota cutoff investigation and measurement | 5, measured; still partial |
 | ORB-008 | Welcome message management | 5 |
-| ORB-013 | Proxy session monitoring, forced disconnect and connection limits | 5 |
+| ORB-013 | Proxy session monitoring, forced disconnect and connection limits | 5, partial: monitoring/disconnect done, limits unsupported |
 | ORB-004 | Automatic sampling timer | 6 |
 | ORB-005 | Reboot recovery verification | 6, rechecked in 7 |
 | ORB-009 | DNS check after a domain change | 6 |
@@ -111,7 +112,7 @@ gone; every open row above has an ID.
 | Topic | Why it blocks design |
 | --- | --- |
 | Traffic accounting source for the proxy protocols | Decided and implemented: the Xray StatsService, one stable engine `email` per account, cumulative counters with a persisted baseline and an engine-uptime identity (ORB-001) |
-| Quota enforcement | SSH: lock the account and end its sessions. Proxy: remove the engine client so the next connection is refused; an established connection survives, which ORB-013 must address. Sampling means neither is a byte-exact cutoff (ORB-003) |
+| Quota enforcement | SSH: lock the account and end its sessions. Proxy: remove the engine client, then close the identity's established TCP sockets when its source address is unique; a shared address is refused and reported. Sampling means neither is a byte-exact cutoff (ORB-003) |
 | Xray version and StatsService surface | Exercised with Xray 26.11.9: `statsquery`, `statssys`, `adu`, `rmu`, `inbounduser`, `run -test`. The managed configuration remains version-pinned by the installed binary; older VMess options are not assumed |
 | SSH-WebSocket relay | The relay must be restricted, preserve an account mapping for attribution (ORB-002) and not become an open proxy. No implementation has been chosen |
 | "DNS plugin" and "UMS" | Both are names without a defined protocol, authentication method or server component |
@@ -214,17 +215,27 @@ of an established proxy connection, per-account proxy sessions and connection
 limits (ORB-013). The relay, Nginx and TLS items were not implemented; the
 phase is therefore delivered for proxy accounts, not fully closed.
 
-### Phase 5 - Connection experience and monitoring remainder
+### Phase 5 - Connection experience and monitoring remainder (delivered in part)
 
 Scope: SSH-WS separation, exact quota cutoff investigation and measurement,
 welcome-message management, and proxy session monitoring with forced disconnect
 and per-account limits.
 
-Exit criteria: ORB-002 ends in either a reliable separated figure or a recorded
-"counted as SSH, not separable" limitation; ORB-003 reports a measured overshoot
-bound and an honest guarantee instead of calling sampling exact; ORB-008 produces
-a message that is visible on a real SSH login; ORB-013 observes and disconnects
-real proxy sessions without touching unrelated accounts.
+Delivered: migration 6 adds the `transport` dimension; SSH-WS is separated when
+the relay forwards to a dedicated `ssh_ws_listener_port` and a real two-listener
+run produced distinct rows without double counting. Quota breaches record the
+measured overshoot and the time since the previous sample; a controlled run
+measured about 1.008 MiB at 1 s and ~1 MiB/s. Xray session counts and source
+addresses are read from the StatsService, and suspension/deletion/quota close a
+unique identity's established TCP sockets without restarting the engine. A
+shared source address is refused and reported.
+
+Exit criteria: ORB-002 now has a reliable separated figure and a documented
+inability when no dedicated listener exists, but the relay itself is still
+ORB-007. ORB-003 reports a measured overshoot and does not call sampling exact.
+ORB-013 observes and disconnects real proxy sessions without touching unrelated
+accounts; its per-account connection limit remains unsupported. ORB-008
+(welcome-message management) was not part of this delivery and stays open.
 
 ### Phase 6 - Automation and administration
 

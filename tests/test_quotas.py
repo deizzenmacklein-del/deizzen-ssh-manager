@@ -316,3 +316,35 @@ def test_an_account_never_measured_is_still_unknown() -> None:
     assert not overview_without_history.has_measurements
     report = quotas.enforce([account], overview_without_history, RecordingEnforcer())
     assert report.unmeasured == ("alice",)
+
+
+def test_a_breach_reports_measured_overshoot_and_sample_latency() -> None:
+    over = make_account(used=GIB + 50 * 1024**2)
+    enforcer = RecordingEnforcer()
+    report = quotas.enforce(
+        [over],
+        overview(usage_for(over, used=GIB + 50 * 1024**2)),
+        enforcer,
+        sampled_at=NOW,
+        previous_sample_at=NOW - timedelta(seconds=60),
+    )
+    breach = report.breaches[0]
+    assert breach.overshoot_bytes == 50 * 1024**2
+    assert breach.enforced_after_seconds == 60
+    assert "50.0 MiB over quota" in breach.detail()
+    assert "detected 60s after the previous sample" in breach.detail()
+    assert report.max_overshoot_bytes == 50 * 1024**2
+    assert "max overshoot 50.0 MiB" in report.summary()
+    assert enforcer.suspended[0][1] == breach.detail()
+
+
+def test_without_a_previous_sample_no_latency_is_claimed() -> None:
+    over = make_account(used=GIB + 1)
+    report = quotas.enforce(
+        [over],
+        overview(usage_for(over, used=GIB + 1)),
+        RecordingEnforcer(),
+        sampled_at=NOW,
+    )
+    assert report.breaches[0].enforced_after_seconds is None
+    assert "detected" not in report.breaches[0].detail()

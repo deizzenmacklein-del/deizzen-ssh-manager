@@ -322,6 +322,13 @@ class SshAccountService:
             if previous_limit is not None:
                 self._limits.remove(username)
             if self._backend.get(username) is not None:
+                if not self._dry_run:
+                    # A quota suspension ends the sshd session but can leave a
+                    # child process behind, and userdel refuses to remove a user
+                    # that still runs something.
+                    ended = self._backend.terminate_user_processes(username)
+                    if ended:
+                        log.info("stopped %d remaining process(es) of %s", len(ended), username)
                 self._backend.delete(username, remove_home=remove_home, verify=not self._dry_run)
         except DeizzenError as exc:
             if previous_limit is not None and not self._dry_run:

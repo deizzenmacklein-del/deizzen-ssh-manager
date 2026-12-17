@@ -20,12 +20,13 @@ from zoneinfo import ZoneInfo
 from . import console
 from .accounts import AccountRepository
 from .console import PLAIN, Theme
-from .models import Account, AccountStatus, Protocol
+from .models import Account, AccountStatus, Protocol, Transport
 from .protocols import ProtocolStatus
+from .proxy_sessions import ProxySessionsReading
 from .quotas import QuotaReading, QuotaState
 from .sessions import SessionReading
 from .timeutil import format_local, format_timestamp
-from .traffic import TrafficSummary
+from .traffic import TrafficSummary, TrafficTotals
 from .usage import AccountUsage, UsageOverview, source_for
 from .validation import format_bytes
 
@@ -180,62 +181,126 @@ def render_sessions(
     tz: ZoneInfo,
     theme: Theme = PLAIN,
     width: int = console.DEFAULT_WIDTH,
+    proxy: ProxySessionsReading | None = None,
 ) -> str:
-    """List the logins the host reports right now."""
+    """List SSH logins and, when provided, the Xray proxy sessions."""
+    blocks: list[str] = []
     if not sessions.available:
-        return "\n".join(
-            console.boxed(
-                "ONLINE DEVICES / CONNECTIONS",
+        blocks.append(
+            "\n".join(
+                console.boxed(
+                    "SSH SESSIONS",
+                    [
+                        theme.yellow("Login sessions could not be read from this host."),
+                        "",
+                        f"Source  : {sessions.source}",
+                        f"Reason  : {sessions.detail or 'unknown'}",
+                        "",
+                        theme.dim(
+                            "DEIZZEN reports sessions from the host login records; it never "
+                            "guesses a device count from open TCP connections."
+                        ),
+                    ],
+                    theme,
+                    width,
+                )
+            )
+        )
+    else:
+        known = {account.username for account in accounts}
+        rows: list[list[str]] = []
+        for session in sessions.sessions:
+            rows.append(
                 [
-                    theme.yellow("Login sessions could not be read from this host."),
-                    "",
-                    f"Source  : {sessions.source}",
-                    f"Reason  : {sessions.detail or 'unknown'}",
-                    "",
-                    theme.dim(
-                        "DEIZZEN reports sessions from the host login records; it never "
-                        "guesses a device count from open TCP connections."
-                    ),
-                ],
-                theme,
-                width,
+                    session.user,
+                    session.terminal,
+                    format_local(session.started, tz) if session.started else "unknown",
+                    session.source,
+                    "managed" if session.user in known else "not a managed account",
+                ]
+            )
+        blocks.append(
+            "\n".join(
+                console.table(
+                    ["User", "Terminal", "Since", "Source", "Account"],
+                    rows,
+                    theme,
+                    width,
+                    title="SSH SESSIONS",
+                    notes=[
+                        theme.dim(
+                            f"{sessions.count} authenticated session(s) reported by "
+                            f"'{sessions.source}'."
+                        ),
+                        theme.dim(
+                            "A session is an authenticated login, not a physical device; "
+                            "SSH-WS uses the same Linux account and is split in the "
+                            "bandwidth ledger only with a dedicated listener."
+                        ),
+                    ],
+                )
             )
         )
-    known = {account.username for account in accounts}
-    rows: list[list[str]] = []
-    for session in sessions.sessions:
-        rows.append(
-            [
-                session.user,
-                session.terminal,
-                format_local(session.started, tz) if session.started else "unknown",
-                session.source,
-                "managed" if session.user in known else "not a managed account",
+        if sessions.detail:
+            blocks.append(theme.yellow(sessions.detail))
+
+    if proxy is not None:
+        if not proxy.available:
+            blocks.append(
+                "\n".join(
+                    console.boxed(
+                        "PROXY SESSIONS (XRAY)",
+                        [
+                            theme.yellow("Xray sessions could not be read."),
+                            f"Reason  : {proxy.detail or 'unknown'}",
+                            "",
+                            theme.dim(
+                                "No proxy session count is shown until the StatsService "
+                                "answers; an unreadable source is never displayed as zero."
+                            ),
+                        ],
+                        theme,
+                        width,
+                    )
+                )
+            )
+        else:
+            online = proxy.online_accounts
+            rows = [
+                [
+                    entry.account.protocol.label,
+                    entry.account.username,
+                    "unknown" if entry.count is None else str(entry.count),
+                    ", ".join(entry.addresses) or "-",
+                    format_local(entry.last_seen, tz) if entry.last_seen else "unknown",
+                ]
+                for entry in online
             ]
-        )
-    blocks = [
-        "\n".join(
-            console.table(
-                ["User", "Terminal", "Since", "Source", "Account"],
-                rows,
-                theme,
-                width,
-                title="ONLINE DEVICES / CONNECTIONS",
-                notes=[
-                    theme.dim(
-                        f"{sessions.count} authenticated session(s) reported by "
-                        f"'{sessions.source}'."
-                    ),
-                    theme.dim(
-                        "Proxy protocol sessions (Trojan, VLESS, VMess) have no source in "
-                        "this release and are not listed."
-                    ),
-                ],
+            notes = [
+                theme.dim(
+                    f"{proxy.sessions} authenticated Xray session(s) across "
+                    f"{len(online)} online account(s)"
+                    + ("; at least one count is unreadable." if proxy.has_unknown_counts else ".")
+                ),
+                theme.dim(
+                    "Source: the loopback Xray StatsService online map. An address is "
+                    "reported by the engine, not inferred from a TCP connection."
+                ),
+            ]
+            if not rows:
+                notes.append(theme.dim("No managed proxy client is online right now."))
+            blocks.append(
+                "\n".join(
+                    console.table(
+                        ["Protocol", "Account", "Sessions", "Source IP", "Last seen"],
+                        rows,
+                        theme,
+                        width,
+                        title="PROXY SESSIONS (XRAY)",
+                        notes=notes,
+                    )
+                )
             )
-        )
-    ]
-    if sessions.detail:
-        blocks.append(theme.yellow(sessions.detail))
     return "\n\n".join(blocks)
 
 
@@ -309,6 +374,29 @@ def render_bandwidth(
                 _quota_state(reading, theme),
             ]
         )
+    notes = [
+        theme.dim(
+            "Used counts measured traffic since the quota was last reset; the "
+            "daily history is never reset."
+        ),
+        theme.dim(
+            "Source: SSH from kernel per-connection counters via ss; proxy "
+            "accounts from the Xray StatsService. Sampling: "
+            f"{collector}."
+        ),
+        theme.dim(
+            "Server bandwidth is measured from interface counters and is never "
+            "divided between accounts. Proxy usage comes from the Xray "
+            "StatsService and stays 'not measured' until that collector runs."
+        ),
+    ]
+    if not usages.ssh_ws_available:
+        notes.append(
+            theme.dim(
+                "SSH-WebSocket is counted as SSH: no dedicated ssh_ws_listener_port is "
+                "configured, so the two transports cannot be separated (ORB-002)."
+            )
+        )
     blocks.append(
         "\n".join(
             console.table(
@@ -317,25 +405,52 @@ def render_bandwidth(
                 theme,
                 width,
                 title="ACCOUNT BANDWIDTH",
-                notes=[
-                    theme.dim(
-                        "Used counts measured traffic since the quota was last reset; the "
-                        "daily history is never reset."
-                    ),
-                    theme.dim(
-                        "Source: SSH from kernel per-connection counters via ss; proxy "
-                        "accounts from the Xray StatsService. Sampling: "
-                        f"{collector}."
-                    ),
-                    theme.dim(
-                        "Server bandwidth is measured from interface counters and is never "
-                        "divided between accounts. Proxy usage comes from the Xray "
-                        "StatsService and stays 'not measured' until that collector runs."
-                    ),
-                ],
+                notes=notes,
             )
         )
     )
+    if usages.ssh_ws_available:
+        ssh_accounts = [account for account in accounts if account.protocol is Protocol.SSH]
+        transport_rows: list[list[str]] = []
+        for account in ssh_accounts:
+            usage = usages.for_account(account.id)
+            direct = usage.today_by_transport.get(Transport.SSH) if usage else None
+            websocket = usage.today_by_transport.get(Transport.SSH_WS) if usage else None
+            transport_rows.append(
+                [
+                    account.username,
+                    format_bytes(direct.total_bytes) if direct is not None else NO_SAMPLE,
+                    format_bytes(websocket.total_bytes) if websocket is not None else NO_SAMPLE,
+                    format_bytes(
+                        (direct or TrafficTotals()).total_bytes
+                        + (websocket or TrafficTotals()).total_bytes
+                    )
+                    if direct is not None or websocket is not None
+                    else NO_SAMPLE,
+                ]
+            )
+        blocks.append(
+            "\n".join(
+                console.table(
+                    ["Account", "SSH direct today", "SSH-WS today", "Today total"],
+                    transport_rows,
+                    theme,
+                    width,
+                    title="SSH TRANSPORT SPLIT (MEASURED)",
+                    notes=[
+                        theme.dim(
+                            "An SSH-WebSocket login is separated by the "
+                            f"{usages.ssh_ws_detail}; both transports belong to the same "
+                            "account and the same quota."
+                        ),
+                        theme.dim(
+                            "'not measured yet' means no login on that transport has been "
+                            "sampled; it is not a zero."
+                        ),
+                    ],
+                )
+            )
+        )
     return "\n\n".join(blocks)
 
 
@@ -366,6 +481,7 @@ def render_account_usage(
     theme: Theme = PLAIN,
     width: int = console.DEFAULT_WIDTH,
     measurement_available: bool = True,
+    ssh_ws_available: bool = False,
 ) -> str:
     """One account's measured usage: quota period, day, month, lifetime, history."""
     source = source_for(account.protocol)
@@ -400,6 +516,29 @@ def render_account_usage(
         ]
     else:
         rows.append(("Measured usage", "not measured for this protocol"))
+    if account.protocol is Protocol.SSH:
+        if ssh_ws_available:
+            direct = usage.today_by_transport.get(Transport.SSH)
+            websocket = usage.today_by_transport.get(Transport.SSH_WS)
+            rows.append(
+                (
+                    "SSH direct today",
+                    format_bytes(direct.total_bytes) if direct is not None else NO_SAMPLE,
+                )
+            )
+            rows.append(
+                (
+                    "SSH-WS today",
+                    format_bytes(websocket.total_bytes) if websocket is not None else NO_SAMPLE,
+                )
+            )
+        else:
+            rows.append(
+                (
+                    "SSH-WS usage",
+                    "not separable: no dedicated ssh_ws_listener_port is configured",
+                )
+            )
     blocks = ["\n".join(console.panel(f"USAGE - {account.username.upper()}", rows, theme, width))]
     if measured and usage.history:
         blocks.append(

@@ -13,11 +13,16 @@ from deizzen.database import Database
 from deizzen.errors import BackendError, ValidationError
 from deizzen.models import QUOTA_SUSPEND_REASON, AccountStatus, Protocol
 from deizzen.proxy_provisioning import ProxyAccountRequest, XrayAccountService
+from deizzen.proxy_sessions import ProxySessionTerminator
+from deizzen.run import Command, CommandResult
 from deizzen.xray import (
     ConfigTransaction,
     Inbound,
     XrayCredential,
     XrayCredentialStore,
+    XrayOnline,
+    XrayOnlineIP,
+    XrayOnlineUsers,
     XrayStats,
     XrayStatus,
 )
@@ -48,6 +53,8 @@ class FakeXrayEngine:
         self.credentials: dict[tuple[Protocol, str], XrayCredential] = {}
         self.pending: dict[int, tuple[str, Protocol, str]] = {}
         self.committed: dict[int, tuple[str, Protocol, str]] = {}
+        self.online_ips: dict[str, tuple[XrayOnlineIP, ...]] = {}
+        self.online_counts: dict[str, int] = {}
         self.fail_add = False
         self.fail_remove = False
         self.fail_stage = False
@@ -148,6 +155,24 @@ class FakeXrayEngine:
 
     def stats(self) -> XrayStats:
         return XrayStats(True, {})
+
+    def online_all(self) -> XrayOnlineUsers:
+        return XrayOnlineUsers(True, self.online_ips)
+
+    def online_count(self, email: str) -> int | None:
+        if email not in self.online_ips:
+            return 0
+        return self.online_counts.get(email, 1)
+
+    def online(self, email: str) -> XrayOnline:
+        if email not in self.online_ips:
+            return XrayOnline(True, email=email)
+        return XrayOnline(
+            True,
+            email=email,
+            count=self.online_counts.get(email, 1),
+            ips=self.online_ips[email],
+        )
 
 
 @pytest.fixture
@@ -459,3 +484,137 @@ def test_vmess_share_link_is_base64_json() -> None:
     assert payload["port"] == "10002"
     assert payload["id"] == credential.uuid
     assert payload["net"] == "tcp"
+
+
+class FakeSsRunner:
+    """Answers the two ss calls used by targeted termination."""
+
+    def __init__(self, engine: FakeXrayEngine) -> None:
+        self.engine = engine
+        self.commands: list[Command] = []
+        self.killed: set[str] = set()
+        self.fail = False
+
+    def run(self, command: Command) -> CommandResult:
+        self.commands.append(command)
+        if self.fail:
+            return CommandResult(command=command, returncode=1, stderr="ss failed")
+        argv = list(command.argv)
+        address = argv[argv.index("dst") + 1]
+        if "-K" in argv:
+            self.killed.add(address)
+            for email, entries in self.engine.online_ips.items():
+                if any(entry.address == address for entry in entries):
+                    self.engine.online_counts[email] = 0
+            return CommandResult(command=command, returncode=0, stdout="")
+        if address in self.killed:
+            return CommandResult(command=command, returncode=0, stdout="")
+        return CommandResult(
+            command=command,
+            returncode=0,
+            stdout="ESTAB 0 0 10.0.0.5:443 203.0.113.7:50000\n",
+        )
+
+
+def online_for(engine: FakeXrayEngine, email: str, count: int = 1) -> None:
+    engine.online_ips[email] = (XrayOnlineIP(address="203.0.113.7"),)
+    engine.online_counts[email] = count
+
+
+def service_with_terminator(
+    proxy_setup: tuple[XrayAccountService, FakeXrayEngine, XrayCredentialStore],
+    fail: bool = False,
+) -> tuple[XrayAccountService, FakeXrayEngine, FakeSsRunner]:
+    service, engine, _ = proxy_setup
+    runner = FakeSsRunner(engine)
+    runner.fail = fail
+    service._terminator = ProxySessionTerminator(engine, runner)  # noqa: SLF001
+    return service, engine, runner
+
+
+def test_suspending_a_proxy_account_closes_its_established_sessions(
+    proxy_setup: tuple[XrayAccountService, FakeXrayEngine, XrayCredentialStore],
+) -> None:
+    service, engine, runner = service_with_terminator(proxy_setup)
+    result = service.create(vless_request())
+    assert result.account is not None
+    email = service.link(result.account).email
+    online_for(engine, email)
+    service.suspend("alice", Protocol.VLESS)
+    assert any("-K" in command.argv for command in runner.commands)
+    assert engine.online_counts[email] == 0
+
+
+def test_quota_suspension_carries_the_measured_overshoot(
+    proxy_setup: tuple[XrayAccountService, FakeXrayEngine, XrayCredentialStore],
+) -> None:
+    service, engine, _ = service_with_terminator(proxy_setup)
+    result = service.create(vless_request())
+    assert result.account is not None
+    email = service.link(result.account).email
+    online_for(engine, email)
+    service.suspend_for_quota(
+        result.account,
+        "quota exhausted: 1.1 GiB of 1.0 GiB used (102 MiB over quota)",
+    )
+    with database_rows(service) as connection:
+        row = connection.execute(
+            "SELECT detail FROM audit_events WHERE action = 'vless.quota_suspend'"
+        ).fetchone()
+    assert "over quota" in row["detail"]
+    assert "1 established socket(s) closed" in row["detail"]
+
+
+def test_deleting_an_account_closes_its_sessions(
+    proxy_setup: tuple[XrayAccountService, FakeXrayEngine, XrayCredentialStore],
+) -> None:
+    service, engine, runner = service_with_terminator(proxy_setup)
+    result = service.create(vless_request())
+    assert result.account is not None
+    email = service.link(result.account).email
+    online_for(engine, email)
+    service.delete("alice", Protocol.VLESS)
+    assert any("-K" in command.argv for command in runner.commands)
+    assert engine.online_counts[email] == 0
+
+
+def test_a_failed_termination_does_not_undo_the_suspension(
+    proxy_setup: tuple[XrayAccountService, FakeXrayEngine, XrayCredentialStore],
+) -> None:
+    service, engine, _ = service_with_terminator(proxy_setup, fail=True)
+    result = service.create(vless_request())
+    assert result.account is not None
+    email = service.link(result.account).email
+    online_for(engine, email)
+    account = service.suspend("alice", Protocol.VLESS)
+    assert account.status is AccountStatus.SUSPENDED
+
+
+def test_activation_does_not_disconnect_a_client(
+    proxy_setup: tuple[XrayAccountService, FakeXrayEngine, XrayCredentialStore],
+) -> None:
+    service, engine, runner = service_with_terminator(proxy_setup)
+    service.create(vless_request())
+    service.suspend("alice", Protocol.VLESS)
+    runner.commands.clear()
+    service.activate("alice", Protocol.VLESS)
+    assert not any("-K" in command.argv for command in runner.commands)
+
+
+def test_disconnect_closes_sessions_without_changing_the_account(
+    proxy_setup: tuple[XrayAccountService, FakeXrayEngine, XrayCredentialStore],
+) -> None:
+    service, engine, runner = service_with_terminator(proxy_setup)
+    result = service.create(vless_request())
+    assert result.account is not None
+    email = service.link(result.account).email
+    online_for(engine, email)
+    outcome = service.disconnect("alice", Protocol.VLESS)
+    assert outcome.available
+    assert outcome.terminated_sockets == 1
+    assert service.get_account("alice", Protocol.VLESS).status is AccountStatus.ACTIVE
+    assert any("-K" in command.argv for command in runner.commands)
+
+
+def database_rows(service: XrayAccountService):  # type: ignore[no-untyped-def]
+    return service._database.session()  # noqa: SLF001

@@ -17,6 +17,12 @@
 # Public port of the SSH-WebSocket relay, once that phase exists.
 # ssh_ws_port: 80
 
+# Local sshd port that the relay forwards to. When set, DEIZZEN separates
+# SSH-WebSocket bytes from direct SSH by the port sshd accepted the login on.
+# The relay must use this listener; setting it alone does not create the relay.
+# Bind it to loopback only, otherwise it is a second public SSH entrance.
+# ssh_ws_listener_port: 10022
+
 # Timezone used for displayed dates and expiry boundaries (UTC by default).
 # timezone: Europe/Berlin
 

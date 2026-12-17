@@ -7,9 +7,9 @@ simultaneous login limits through PAM, measures each account's bandwidth, and
 enforces bandwidth quotas.
 
 The project is built in phases and this document only describes what exists.
-**Phase 4 (Xray proxy protocols and accounting) is implemented.** The
-SSH-WebSocket relay, welcome messages, the installer, backups and administrator
-authentication are **not implemented**.
+**Phase 5 (SSH-WS transport accounting, quota enforcement and Xray session
+termination) is implemented.** The SSH-WebSocket relay itself, welcome messages,
+the installer, backups and administrator authentication are **not implemented**.
 [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) classifies every
 requirement of the master specification, and
 [`docs/OUTSTANDING_REQUIREMENTS.md`](docs/OUTSTANDING_REQUIREMENTS.md) tracks the
@@ -76,13 +76,19 @@ open work by ID so it cannot disappear between phases.
   cumulative; the database stores the last reading per identity and adds only
   the increase. The engine uptime comes from `statssys`, so an engine restart is
   detected even when the new counter has already passed the old baseline.
+* The SSH daily ledger keeps direct SSH and SSH-WebSocket bytes in separate rows
+  when the relay forwards to a dedicated local sshd listener
+  (`ssh_ws_listener_port`). Both rows belong to the same account and the same
+  quota, so the split never double counts. Without that listener the screen
+  says the two transports are not separable.
 * Upload, download and total are never inferred from the server-wide total, and
   a protocol whose collector has not run stays `not measured` instead of `0`.
 * Quotas are `NORMAL`, `WARNING` (80% by default), `EXHAUSTED` or `UNKNOWN`;
   thresholds are configurable. An exhausted SSH account is locked on the host
   and its open sessions are ended. An exhausted proxy account is removed from
-  the engine, so its next connection is refused; the engine does not terminate
-  an already established proxy connection, and the documentation says so.
+  the engine, so its next connection is refused; its established TCP sessions
+  are closed when the source address is unique, and a shared address is left
+  alone and reported.
 * `usage reset` clears the counters that count against the quota; the daily
   history is never deleted. `usage set` changes the quota. Restoring access
   after a quota lock stays an explicit `activate`.
@@ -94,8 +100,9 @@ open work by ID so it cannot disappear between phases.
 * Server-wide traffic is measured from interface counters and stored in a
   persistent ledger, so daily, monthly and lifetime totals survive a restart.
 * Online SSH accounts are counted from authenticated logins (`who`), never from
-  open TCP connections. Proxy sessions have no per-account source in this
-  release and are shown as `not measured`.
+  open TCP connections. Proxy session counts and source addresses come from the
+  Xray StatsService online map; an unreadable map is shown as unavailable, never
+  as zero.
 * Protocol status distinguishes `ACTIVE`, `INACTIVE` and `UNKNOWN`, and never
   treats a configuration file as proof that a service runs.
 * `deizzen diagnose` runs the read-only health checks with `ok`, `warn`, `fail`
@@ -120,7 +127,7 @@ open work by ID so it cannot disappear between phases.
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest` (616 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5), 3.10.22 and 3.12.16 |
+| Tests, lint, format, strict typing | `pytest` (660 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5), 3.10.22 and 3.12.16 |
 | Real Linux account lifecycle | create, renew, suspend, activate, password change, connection limit, expiry revocation (twice, second run a no-op), delete with home directory, verified with `getent`, `chage --list` and `getent shadow` on Amazon Linux 2023, and again inside a real Ubuntu 22.04.5 root filesystem |
 | Ubuntu 22.04 LTS | 22.04.5 userspace from the official Ubuntu base image: full test suite green on its Python 3.10.12, `diagnose` reports OS/Python/database/PAM/commands `ok`, account lifecycle run, real SSH login stopped by a limit |
 | Ubuntu 24.04 LTS | 24.04.5 userspace from the official Ubuntu base image: full test suite green on its Python 3.12.3, same `diagnose` result, real SSH login stopped by a limit, limit removal lets the login through |
@@ -129,17 +136,18 @@ open work by ID so it cannot disappear between phases.
 | Real Xray engine | Xray 26.11.9 on this development host: setup, config validation, backup, add/remove user through the API, inbound-user verification, and a full create/suspend/activate/renew/delete lifecycle for all three protocols |
 | Real proxy traffic | Xray clients through VLESS, VMess and Trojan transferred a known HTTPS page; StatsService reported each identity separately (`~5.4 KiB` down and `~0.9 KiB` up per connection) and the ledger stored exactly those deltas; a replay added nothing |
 | Xray restart | After restarting the engine, a new sample counted the new counter in full instead of subtracting the pre-restart baseline; the engine-uptime identity changed as expected |
-| Proxy quota enforcement | Removing the VLESS client made the next VLESS connection fail; a VMess client on the same engine still connected. An already established VLESS connection continued after removal - a documented limitation |
+| Proxy quota enforcement | Removing the VLESS client made the next VLESS connection fail; a VMess client on the same engine still connected. An established VLESS session is now closed by targeted `ss -K` when its address is unique to that identity; a shared address is skipped and reported |
 | Real HTTP Custom client | **not tested**: the field shape is documented by independent guides, but no Android client was driven and no SSH-WebSocket relay exists yet (ORB-007) |
-| SSH-WS bandwidth separately | **not available**: an SSH-WS login is the same sshd connection and is counted as SSH (ORB-002) |
+| SSH-WS bandwidth separately | **implemented, not verified through a relay**: a real sshd on a second listener produced separate direct (`1,421,349 B`) and WebSocket (`2,835,321 B`) rows, a replay added zero, and both count against the same account. The relay that would create the WebSocket side is still absent (ORB-002, ORB-007) |
 | Automatic sampling and reboot recovery | **not implemented or verified**: sampling is manual and no booted Ubuntu host was available (ORB-004, ORB-005) |
 | Third-party proxy clients | **not tested**: an Xray client is a real protocol client, but no Android/desktop VPN application was driven |
-| Proxy sessions and connection limits | **not implemented**: Xray exposes no per-account simultaneous-connection limit here, so DEIZZEN refuses to store one (ORB-013) |
+| Proxy sessions and forced disconnect | **implemented and exercised on a real engine**: session counts and source addresses from the online map, targeted disconnect of one identity; shared addresses are refused. A per-account simultaneous-connection limit remains unsupported (ORB-013) |
 
 DEIZZEN has therefore proven Linux account automation, PAM limits, measured SSH
-bandwidth, and a real Xray lifecycle with measured proxy bandwidth and credential
-revocation. It has not proven a booted Ubuntu host, automatic scheduling,
-third-party phone clients, or termination of an established proxy connection.
+bandwidth, and a real Xray lifecycle with measured proxy bandwidth, credential
+revocation and targeted session termination. It has not proven a booted Ubuntu
+host, automatic scheduling, a real SSH-WebSocket relay test, or third-party phone
+clients.
 Test one real client before handing accounts to customers;
 `docs/CLIENT_COMPATIBILITY.md` states exactly which format is verified and which
 is not, and `docs/VERIFICATION.md` records the commands used and how to repeat
@@ -169,9 +177,13 @@ sudo deizzen domain set panel.example.com
 ```
 
 The domain is then reused automatically on every receipt. The SSH port is read
-from `sshd_config` rather than assumed to be 22. `ssh_ws_port` only affects
-receipts and the dashboard: the relay that would use it is not implemented, so
-the generated payloads are marked reference-only and cannot connect yet.
+from `sshd_config` rather than assumed to be 22. `ssh_ws_port` is the public relay
+port; the relay itself is not implemented, so the generated payloads are marked
+reference-only and cannot connect yet. `ssh_ws_listener_port` names the dedicated
+local sshd port the relay must forward to; when it is set, DEIZZEN separates
+SSH-WebSocket bytes from direct SSH bytes in the daily ledger. Setting it alone
+does not create a relay. Bind that listener to loopback only, otherwise it is a
+second public SSH entrance that bypasses the relay's controls.
 
 Xray settings are optional until you manage a proxy protocol:
 
@@ -256,13 +268,18 @@ client; no third-party application was driven.
   the stable engine email. The last cumulative reading is stored; a replay adds
   nothing, a counter reset is counted from zero, and an Xray restart is detected
   through its uptime.
-* SSH-WebSocket logins are the same sshd connection and are counted as SSH.
+* SSH-WebSocket logins are separated from direct SSH only when the relay
+  forwards to the dedicated `ssh_ws_listener_port`; the daily ledger then stores
+  a `transport` per row. Both rows count against the same account and quota, so
+  nothing is double counted. Without that listener the bytes stay in the SSH
+  row and the screen says the split is unavailable.
 * Trojan, VLESS and VMess usage is never mixed; each `usage_daily` row carries
-  the protocol and account id.
+  the protocol, transport and account id.
 * An exhausted SSH quota locks the host account and ends its sessions. An
-  exhausted proxy quota removes the Xray client, so new connections are refused.
-  Xray keeps established connections alive after the client is removed; that is
-  a limitation, not a claim of exact cutoff. `quota_enforcement: false` measures
+  exhausted proxy quota removes the Xray client and closes that identity's
+  established TCP sockets when its source address is unique; a shared address is
+  skipped and reported rather than disconnected. This is sample-time
+  enforcement, not a byte-exact cutoff. `quota_enforcement: false` measures
   without locking.
 
 ## The dashboard
@@ -270,9 +287,9 @@ client; no third-party application was driven.
 | Panel | Content |
 | --- | --- |
 | Server information | OS, kernel, CPU model and cores, domain, IPv4 and IPv6 address, uptime, load, virtualisation |
-| System performance | CPU, RAM and storage bars with used/total and percentage, plus active sessions |
+| System performance | CPU, RAM and storage bars with used/total and percentage, plus authenticated SSH sessions |
 | Network performance | Daily download/upload/total, monthly and lifetime totals, interface names, then account figures: accounts measured, near quota, over quota |
-| Protocol & service status | SSH, SSH-WS, Trojan, VLESS, VMess: ACTIVE/INACTIVE/UNKNOWN, account count, actual port from the managed inbound, online sessions where measured |
+| Protocol & service status | SSH, SSH-WS, Trojan, VLESS, VMess: ACTIVE/INACTIVE/UNKNOWN, account count, actual port from the managed inbound, online SSH or Xray sessions where measured |
 | Main menu | Twelve numbered functions and `[L] MORE ACTIONS` |
 
 Anything that cannot be measured is printed as `unavailable` with the reason,
@@ -299,6 +316,11 @@ and a `COLLECTION PROBLEMS` panel lists whatever that run could not read.
   DEIZZEN block, refuses a malformed block, and refuses to duplicate a
   `maxlogins` rule the administrator wrote elsewhere.
 * A quota sweep locks only the account whose measured usage reached its quota.
+* Xray session termination targets an exact source address and inbound port,
+  refuses a shared address, and verifies the engine no longer reports the
+  identity; it never restarts the engine to disconnect everyone.
+* Deleting a Linux account stops any remaining processes of that uid before
+  `userdel`, so a suspended session's child process cannot block the delete.
 * `usage reset` clears the counters that count against the quota, never the daily
   usage history.
 

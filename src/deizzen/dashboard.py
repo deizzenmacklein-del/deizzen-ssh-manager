@@ -235,8 +235,8 @@ def _protocol_notes(data: DashboardData) -> list[str]:
     unavailable = [status for status in data.protocols if status.sessions is None]
     if unavailable:
         notes.append(
-            "Online: authenticated logins per account. '-' means this release has no "
-            "session source for that protocol."
+            "Online: authenticated sessions per protocol. '-' means the source could "
+            "not be read (or no source exists); see ONLINE DEVICES / CONNECTIONS."
         )
     inactive = [status for status in data.protocols if not status.active]
     if inactive:

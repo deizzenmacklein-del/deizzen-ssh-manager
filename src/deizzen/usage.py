@@ -60,7 +60,7 @@ from zoneinfo import ZoneInfo
 from .accounts import AccountRepository, SshAccountMapRepository
 from .errors import BackendError
 from .logsetup import get_logger
-from .models import Account, AccountStatus, Protocol, SshUidEntry
+from .models import Account, AccountStatus, Protocol, SshUidEntry, Transport
 from .run import Command, CommandRunner
 from .ssh_manager import PROC_ROOT, SSH_SESSION_PROCESS_NAMES, read_session_process
 from .timeutil import format_timestamp, parse_timestamp
@@ -274,6 +274,9 @@ class AttributedSocket:
     account_id: int
     username: str
     uid: int
+    #: ``SSH`` for a direct login, ``SSH_WS`` when the connection arrived on
+    #: the dedicated relay-to-sshd listener. The account and quota are shared.
+    transport: Transport = Transport.SSH
 
 
 @dataclass(frozen=True)
@@ -295,17 +298,36 @@ class Attribution:
         return len(self.sockets)
 
 
+def _transport_for(
+    local_port: int, ssh_port: int | None, ssh_ws_listener_port: int | None
+) -> Transport | None:
+    """Classify one login by the port sshd accepted it on.
+
+    The relay's public WebSocket socket is never counted: its owner is the relay
+    process, not an sshd session. Only the relay-to-sshd connection has an sshd
+    session owner, and it is the one connection that carries the bytes.
+    """
+    if ssh_ws_listener_port is not None and local_port == ssh_ws_listener_port:
+        return Transport.SSH_WS
+    if ssh_port is None or local_port == ssh_port:
+        return Transport.SSH
+    return None
+
+
 def attribute(
     snapshot: SsSnapshot,
     accounts_by_uid: Mapping[int, SshUidEntry],
     ssh_port: int | None,
     owner: Callable[[int], object | None] = read_session_process,
+    ssh_ws_listener_port: int | None = None,
 ) -> Attribution:
     """Match each measured connection to the account that owns it.
 
     ``owner`` returns anything with ``uid`` and ``name`` attributes (a
     :class:`~deizzen.ssh_manager.SessionProcess` in production) or ``None`` when
-    the process is gone.
+    the process is gone. ``ssh_ws_listener_port`` is the dedicated sshd port the
+    relay forwards to; when it is not configured, both transports are counted as
+    SSH and the caller reports that the split is unavailable.
     """
     attributed: list[AttributedSocket] = []
     unmeasured = 0
@@ -314,9 +336,10 @@ def attribute(
         if not socket.measured:
             unmeasured += 1
             continue
-        # Every SSH login arrives on the SSH service port; anything else is not
-        # usage of a hosted account even when the process belongs to one.
-        if ssh_port is not None and socket.local.port != ssh_port:
+        transport = _transport_for(socket.local.port, ssh_port, ssh_ws_listener_port)
+        if transport is None:
+            # A connection on another port is not usage of a hosted account even
+            # when the process belongs to one.
             foreign += 1
             continue
         match: AttributedSocket | None = None
@@ -331,7 +354,11 @@ def attribute(
             if entry is None:
                 continue
             match = AttributedSocket(
-                socket=socket, account_id=entry.account_id, username=entry.username, uid=int(uid)
+                socket=socket,
+                account_id=entry.account_id,
+                username=entry.username,
+                uid=int(uid),
+                transport=transport,
             )
             break
         if match is None:
@@ -379,11 +406,30 @@ class _Accumulator:
     down_bytes: int = 0
     up_bytes: int = 0
     connections: int = 0
+    by_transport: dict[Transport, list[int]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class TransportDelta:
+    """Traffic one account moved on one transport in a sample."""
+
+    transport: Transport
+    down_bytes: int
+    up_bytes: int
+
+    @property
+    def total_bytes(self) -> int:
+        return self.down_bytes + self.up_bytes
 
 
 @dataclass(frozen=True)
 class UsageDelta:
-    """Traffic added for one account by one sample."""
+    """Traffic added for one account by one sample.
+
+    ``down_bytes`` and ``up_bytes`` are the account total across transports, so
+    quota and account summaries never double count. ``transports`` carries the
+    split for the SSH, SSH-WebSocket and Xray ledger rows.
+    """
 
     account_id: int
     username: str
@@ -391,6 +437,7 @@ class UsageDelta:
     up_bytes: int
     #: Connections seen for this account in the sample.
     connections: int = 0
+    transports: tuple[TransportDelta, ...] = ()
 
     @property
     def total_bytes(self) -> int:
@@ -501,6 +548,9 @@ def record_sample(
         account_totals.down_bytes += delta_down
         account_totals.up_bytes += delta_up
         account_totals.connections += 1
+        transport = account_totals.by_transport.setdefault(item.transport, [0, 0])
+        transport[0] += delta_down
+        transport[1] += delta_up
         connection.execute(
             """
             INSERT INTO usage_sockets (
@@ -547,17 +597,35 @@ def record_sample(
             totals.connections,
         )
         repository.add_usage(account_id, down, up, sampled_at)
-        connection.execute(
-            """
-            INSERT INTO usage_daily (day, protocol, account_id, username, down_bytes, up_bytes)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT (day, protocol, account_id) DO UPDATE SET
-                username = excluded.username,
-                down_bytes = usage_daily.down_bytes + excluded.down_bytes,
-                up_bytes = usage_daily.up_bytes + excluded.up_bytes
-            """,
-            (day, protocol.value, account_id, username, down, up),
-        )
+        transports: list[TransportDelta] = []
+        for transport_name, (transport_down, transport_up) in totals.by_transport.items():
+            connection.execute(
+                """
+                INSERT INTO usage_daily
+                    (day, protocol, transport, account_id, username, down_bytes, up_bytes)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (day, protocol, transport, account_id) DO UPDATE SET
+                    username = excluded.username,
+                    down_bytes = usage_daily.down_bytes + excluded.down_bytes,
+                    up_bytes = usage_daily.up_bytes + excluded.up_bytes
+                """,
+                (
+                    day,
+                    protocol.value,
+                    transport_name.value,
+                    account_id,
+                    username,
+                    transport_down,
+                    transport_up,
+                ),
+            )
+            transports.append(
+                TransportDelta(
+                    transport=transport_name,
+                    down_bytes=transport_down,
+                    up_bytes=transport_up,
+                )
+            )
         deltas.append(
             UsageDelta(
                 account_id=account_id,
@@ -565,6 +633,7 @@ def record_sample(
                 down_bytes=down,
                 up_bytes=up,
                 connections=connections,
+                transports=tuple(transports),
             )
         )
 
@@ -621,6 +690,23 @@ def _totals(
     return TrafficTotals(down_bytes=int(row["down"]), up_bytes=int(row["up"]))
 
 
+def _totals_by_transport(
+    connection: sqlite3.Connection, where: str, params: tuple[object, ...]
+) -> dict[Transport, TrafficTotals]:
+    rows = connection.execute(
+        "SELECT transport, COALESCE(SUM(down_bytes), 0) AS down, "
+        "COALESCE(SUM(up_bytes), 0) AS up "
+        f"FROM usage_daily WHERE {where} GROUP BY transport",
+        params,
+    ).fetchall()
+    return {
+        Transport(row["transport"]): TrafficTotals(
+            down_bytes=int(row["down"]), up_bytes=int(row["up"])
+        )
+        for row in rows
+    }
+
+
 @dataclass(frozen=True)
 class DayUsage:
     """One calendar day of measured traffic for one account."""
@@ -643,6 +729,10 @@ class AccountUsage:
     quota_used: TrafficTotals
     last_sampled_at: datetime | None = None
     history: tuple[DayUsage, ...] = ()
+    #: Today's and lifetime bytes split by the channel they crossed on. A
+    #: missing key is "never measured on that transport", not zero.
+    today_by_transport: Mapping[Transport, TrafficTotals] = field(default_factory=dict)
+    lifetime_by_transport: Mapping[Transport, TrafficTotals] = field(default_factory=dict)
 
     @property
     def measured(self) -> bool:
@@ -664,6 +754,13 @@ class UsageOverview:
     #: When each protocol's collector last ran. Empty means the caller did not
     #: provide per-protocol state and the old global rule applies.
     protocol_samples: Mapping[Protocol, datetime | None] = field(default_factory=dict)
+    #: True when a dedicated sshd listener for the SSH-WS relay is configured,
+    #: so direct and WebSocket logins can be told apart by the local port.
+    ssh_ws_available: bool = False
+    ssh_ws_detail: str = ""
+    #: Account-day ledger rows recorded on the SSH-WS transport. Zero means no
+    #: WebSocket bytes have been recorded yet, not that the transport is idle.
+    ssh_ws_rows: int = 0
 
     def for_account(self, account_id: int) -> AccountUsage | None:
         for usage in self.usages:
@@ -696,6 +793,11 @@ class UsageOverview:
         return self.samples > 0 or any(usage.last_sampled_at is not None for usage in self.usages)
 
     @property
+    def ssh_ws_measured(self) -> bool:
+        """True once an SSH-WS connection has actually been recorded."""
+        return self.ssh_ws_rows > 0
+
+    @property
     def lifetime(self) -> TrafficTotals:
         down = sum(usage.lifetime.down_bytes for usage in self.usages)
         up = sum(usage.lifetime.up_bytes for usage in self.usages)
@@ -715,8 +817,10 @@ def account_usage(
     history: tuple[DayUsage, ...] = ()
     if history_days > 0:
         rows = connection.execute(
-            "SELECT day, down_bytes, up_bytes FROM usage_daily "
-            "WHERE account_id = ? ORDER BY day DESC LIMIT ?",
+            "SELECT day, COALESCE(SUM(down_bytes), 0) AS down_bytes, "
+            "COALESCE(SUM(up_bytes), 0) AS up_bytes "
+            "FROM usage_daily WHERE account_id = ? GROUP BY day "
+            "ORDER BY day DESC LIMIT ?",
             (account.id, history_days),
         ).fetchall()
         history = tuple(
@@ -739,7 +843,22 @@ def account_usage(
         ),
         last_sampled_at=account.usage_sampled_at,
         history=history,
+        today_by_transport=_totals_by_transport(
+            connection, "account_id = ? AND day = ?", (account.id, day)
+        ),
+        lifetime_by_transport=_totals_by_transport(connection, "account_id = ?", (account.id,)),
     )
+
+
+def last_sample(connection: sqlite3.Connection, source: str | None = None) -> datetime | None:
+    """When the most recent collection run was recorded, optionally by source."""
+    if source is None:
+        row = connection.execute("SELECT MAX(sampled_at) AS last FROM usage_samples").fetchone()
+    else:
+        row = connection.execute(
+            "SELECT MAX(sampled_at) AS last FROM usage_samples WHERE source = ?", (source,)
+        ).fetchone()
+    return parse_timestamp(row["last"] if row else None)
 
 
 def overview(
@@ -749,6 +868,8 @@ def overview(
     tz: ZoneInfo,
     collector_available: bool | None = None,
     collector_detail: str = "",
+    ssh_ws_available: bool = False,
+    ssh_ws_detail: str = "",
 ) -> UsageOverview:
     """Per-account usage for the list screens and the dashboard.
 
@@ -773,6 +894,10 @@ def overview(
         elif source == "xray":
             for protocol in (Protocol.TROJAN, Protocol.VLESS, Protocol.VMESS):
                 protocol_samples[protocol] = when
+    ws = connection.execute(
+        "SELECT COUNT(*) AS total FROM usage_daily WHERE transport = ?",
+        (Transport.SSH_WS.value,),
+    ).fetchone()
     return UsageOverview(
         usages=usages,
         collector_available=available,
@@ -780,6 +905,9 @@ def overview(
         last_sample_at=parse_timestamp(last["last"] if last else None),
         samples=samples,
         protocol_samples=protocol_samples,
+        ssh_ws_available=ssh_ws_available,
+        ssh_ws_detail=ssh_ws_detail,
+        ssh_ws_rows=int(ws["total"]) if ws else 0,
     )
 
 
@@ -810,8 +938,9 @@ USAGE_SOURCES: dict[Protocol, UsageSource] = {
         source="ss tcp_info",
         detail=(
             "Kernel per-connection byte counters, attributed through the uid of the "
-            "sshd session process. SSH-WebSocket logins are the same sshd connection, "
-            "so they are counted here and cannot be separated from a direct login."
+            "sshd session process. A direct login and an SSH-WebSocket login are "
+            "separated by the local sshd port only when the relay forwards to a "
+            "dedicated ssh_ws_listener_port; otherwise both count as SSH."
         ),
     ),
     Protocol.TROJAN: UsageSource(
@@ -880,6 +1009,7 @@ __all__ = [
     "SS_COMMAND",
     "SampleOutcome",
     "SocketReading",
+    "TransportDelta",
     "SocketTraffic",
     "SsSnapshot",
     "USAGE_SOURCES",
@@ -889,6 +1019,7 @@ __all__ = [
     "account_usage",
     "accounts_by_uid",
     "attribute",
+    "last_sample",
     "managed_usage_accounts",
     "measurable_protocols",
     "new_sample_key",

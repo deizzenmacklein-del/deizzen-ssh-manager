@@ -595,3 +595,20 @@ def test_cli_parser_accepts_xray_setup_and_status() -> None:
     assert setup.protocol == "trojan"
     assert setup.restart is True
     assert parser.parse_args(["xray", "status"]).action == "status"
+
+
+def test_sessions_command_shows_ssh_and_reports_xray_unavailable(
+    capsys: pytest.CaptureFixture[str], installation: Path
+) -> None:
+    code, out, err = run(capsys, "sessions")
+    assert code == 0
+    assert "SSH SESSIONS" in out
+    assert "PROXY SESSIONS (XRAY)" in out
+    assert "could not be read" in out
+    assert err == ""
+
+
+def test_disconnect_requires_a_proxy_protocol() -> None:
+    parser = cli_module.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["disconnect", "alice"])

@@ -29,6 +29,7 @@ from .commands import (
     delete_proxy_account,
     delete_ssh_account,
     diagnostics_report,
+    disconnect_proxy_account,
     domain_set,
     domain_show,
     list_proxy_accounts,
@@ -80,6 +81,14 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("menu", help="open the interactive management menu")
 
     subparsers.add_parser("diagnose", help="run read-only health checks")
+    subparsers.add_parser("sessions", help="show SSH and Xray sessions that are online now")
+
+    disconnect = subparsers.add_parser(
+        "disconnect", help="close the established sessions of one proxy account"
+    )
+    disconnect.add_argument("username")
+    disconnect.add_argument("--protocol", choices=["trojan", "vless", "vmess"], required=True)
+    disconnect.add_argument("--yes", action="store_true", help="do not ask for confirmation")
 
     create = subparsers.add_parser("create", help="create an account")
     create_subparsers = create.add_subparsers(dest="protocol", required=True)
@@ -342,6 +351,29 @@ def _dispatch(
         report, failed = diagnostics_report(context)
         print(report)
         return EXIT_FAILED_CHECKS if failed else EXIT_OK
+
+    if args.command == "sessions":
+        from .screens import sessions_screen
+
+        print(sessions_screen(context, width=console.terminal_width()))
+        return EXIT_OK
+
+    if args.command == "disconnect":
+        protocol = Protocol(args.protocol)
+        if not context.dry_run and not args.yes:
+            try:
+                answer = input(
+                    f"Close the established {protocol.label} sessions of {args.username}? [y/N] "
+                )
+            except EOFError:
+                print("deizzen: no confirmation available; re-run with --yes", file=sys.stderr)
+                return EXIT_ERROR
+            if answer.strip().lower() not in {"y", "yes"}:
+                print("cancelled")
+                return EXIT_ERROR
+        outcome = disconnect_proxy_account(context, protocol, args.username)
+        print(outcome.summary())
+        return EXIT_OK if outcome.complete else EXIT_ERROR
 
     if args.command == "create":
         if args.protocol == "ssh":

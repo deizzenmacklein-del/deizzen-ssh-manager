@@ -35,7 +35,9 @@ import secrets
 import tempfile
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 from typing import Protocol as TypingProtocol
@@ -215,6 +217,38 @@ class XrayStats:
 
 
 @dataclass(frozen=True)
+class XrayOnlineIP:
+    """One source address the engine reports as online for a client identity."""
+
+    address: str
+    last_seen: datetime | None = None
+
+
+@dataclass(frozen=True)
+class XrayOnline:
+    """Online state of one engine identity, or why it could not be read."""
+
+    available: bool
+    email: str = ""
+    count: int = 0
+    ips: tuple[XrayOnlineIP, ...] = ()
+    detail: str = ""
+
+    @property
+    def addresses(self) -> tuple[str, ...]:
+        return tuple(entry.address for entry in self.ips)
+
+
+@dataclass(frozen=True)
+class XrayOnlineUsers:
+    """Every identity the StatsService currently reports as online."""
+
+    available: bool
+    users: Mapping[str, tuple[XrayOnlineIP, ...]] = field(default_factory=dict)
+    detail: str = ""
+
+
+@dataclass(frozen=True)
 class XrayStatus:
     """What this host actually has, for screens and diagnostics."""
 
@@ -259,6 +293,12 @@ class XrayBackend(TypingProtocol):
     def inbound_client(self, protocol: Protocol, email: str) -> dict[str, Any] | None: ...
 
     def stats(self) -> XrayStats: ...
+
+    def online_all(self) -> XrayOnlineUsers: ...
+
+    def online_count(self, email: str) -> int | None: ...
+
+    def online(self, email: str) -> XrayOnline: ...
 
     def stage_add_user(
         self, protocol: Protocol, credential: XrayCredential
@@ -526,6 +566,73 @@ class XrayEngine:
                 engine_id = str(int(time.time()) - uptime)
         return XrayStats(True, counters, engine_id=engine_id)
 
+    def online_all(self) -> XrayOnlineUsers:
+        """Online identities and source addresses from the StatsService."""
+        if not self.binary.is_file():
+            return XrayOnlineUsers(
+                False, detail=f"the Xray binary is not installed at {self.binary}"
+            )
+        if not self.config_file.is_file():
+            return XrayOnlineUsers(False, detail=f"no Xray configuration at {self.config_file}")
+        try:
+            document = self.load()
+        except BackendError as exc:
+            return XrayOnlineUsers(False, detail=str(exc))
+        if not _online_policy_enabled(document):
+            return XrayOnlineUsers(
+                False,
+                detail=(
+                    "Xray statsUserOnline is not enabled for level 0; re-run "
+                    "'deizzen xray setup <protocol>' and restart the engine"
+                ),
+            )
+        result = self._run_api("statsonlineiplist", "--server", self.api, "-all")
+        if not result.ok:
+            return XrayOnlineUsers(
+                False, detail=result.output() or "xray api statsonlineiplist failed"
+            )
+        try:
+            users = _parse_online_users(result.stdout)
+        except (ValueError, TypeError) as exc:
+            return XrayOnlineUsers(False, detail=f"cannot parse Xray online sessions: {exc}")
+        return XrayOnlineUsers(True, users)
+
+    def online_count(self, email: str) -> int | None:
+        """Active session count for one identity; ``None`` when not readable."""
+        try:
+            document = self.load()
+        except BackendError:
+            return None
+        if not _online_policy_enabled(document):
+            return None
+        result = self._run_api("statsonline", "--server", self.api, "-email", email)
+        if not result.ok:
+            output = result.output()
+            if "not found" in output.lower():
+                return 0
+            return None
+        try:
+            return _parse_online_count(result.stdout)
+        except (ValueError, TypeError):
+            return None
+
+    def online(self, email: str) -> XrayOnline:
+        users = self.online_all()
+        if not users.available:
+            return XrayOnline(False, email=email, detail=users.detail)
+        ips = users.users.get(email, ())
+        if not ips:
+            return XrayOnline(True, email=email)
+        count = self.online_count(email)
+        if count is None:
+            return XrayOnline(
+                False,
+                email=email,
+                ips=ips,
+                detail="the engine reported online addresses but not a session count",
+            )
+        return XrayOnline(True, email=email, count=count, ips=ips)
+
     def add_user(self, protocol: Protocol, credential: XrayCredential) -> None:
         # The API builds the user from a full inbound definition. Copy the real
         # one so an existing transport, port and TLS setting is used unchanged;
@@ -776,6 +883,9 @@ class XrayEngine:
             raise BackendError("the Xray policy level '0' must be an object")
         level["statsUserUplink"] = True
         level["statsUserDownlink"] = True
+        # Needed for the session screen and for targeted disconnect. Without it
+        # the online counters/maps are absent; DEIZZEN then reports UNKNOWN.
+        level["statsUserOnline"] = True
 
 
 def _address_port(address: str) -> int:
@@ -950,6 +1060,80 @@ def _parse_uptime(text: str) -> int | None:
     return max(int(value), 0)
 
 
+def _optional_timestamp(value: object) -> datetime | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    epoch = int(value)
+    if epoch <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(epoch, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _online_policy_enabled(document: dict[str, Any]) -> bool:
+    policy = document.get("policy")
+    if not isinstance(policy, dict):
+        return False
+    levels = policy.get("levels")
+    if not isinstance(levels, dict):
+        return False
+    level = levels.get("0")
+    if not isinstance(level, dict):
+        return False
+    return level.get("statsUserOnline") is True
+
+
+def _parse_online_users(text: str) -> dict[str, tuple[XrayOnlineIP, ...]]:
+    """Parse ``xray api statsonlineiplist -all`` output."""
+    data = json.loads(text or "{}")
+    if not isinstance(data, dict):
+        raise ValueError("online reply is not an object")
+    raw_users = data.get("users", [])
+    if not isinstance(raw_users, list):
+        raise ValueError("online 'users' is not a list")
+    users: dict[str, tuple[XrayOnlineIP, ...]] = {}
+    for item in raw_users:
+        if not isinstance(item, dict):
+            continue
+        email = str(item.get("email", "")).strip()
+        if not email:
+            continue
+        raw_ips = item.get("ips", [])
+        if not isinstance(raw_ips, list):
+            continue
+        entries: list[XrayOnlineIP] = []
+        for entry in raw_ips:
+            if not isinstance(entry, dict):
+                continue
+            address = str(entry.get("ip", "")).strip()
+            if not address:
+                continue
+            entries.append(
+                XrayOnlineIP(
+                    address=address,
+                    last_seen=_optional_timestamp(entry.get("lastSeen")),
+                )
+            )
+        users[email] = tuple(entries)
+    return users
+
+
+def _parse_online_count(text: str) -> int:
+    """Parse the ``value`` of ``xray api statsonline``; absent means zero."""
+    data = json.loads(text or "{}")
+    if not isinstance(data, dict):
+        raise ValueError("online count reply is not an object")
+    stat = data.get("stat", {})
+    if not isinstance(stat, dict):
+        raise ValueError("online count 'stat' is not an object")
+    value = stat.get("value", 0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("online count value is not a number")
+    return max(int(value), 0)
+
+
 def _parse_stats(text: str) -> dict[str, tuple[int, int]]:
     data = json.loads(text or "{}")
     if not isinstance(data, dict):
@@ -981,6 +1165,9 @@ __all__ = [
     "XrayCredential",
     "XrayCredentialStore",
     "XrayEngine",
+    "XrayOnline",
+    "XrayOnlineIP",
+    "XrayOnlineUsers",
     "XrayStats",
     "XrayStatus",
     "new_credential",
