@@ -240,6 +240,18 @@ run, and the collector fired without manual help (`source=timer` rows in
 * `schedule remove` deleted only the four units; the database, the account and
   its usage rows were still present.
 
+**Re-run, 2026-12-17.** The same checks were repeated on freshly built guests so
+that the observations are recorded rather than only the conclusion. On 22.04.5
+the first four timer runs were 22:49:17 to 22:50:03 UTC (`source=timer`); a timer
+stopped for 45 seconds produced exactly one catch-up run (id 9, 22:51:39); a
+renamed `ss` produced runs 11 and 12 as `failed` with `diagnose` reporting the
+same reason, and restoring it gave run 13 `success`; `interval 30s` rewrote
+`OnCalendar=*-*-* *:*:0/30`; removal left 26 run rows and every account intact.
+On 24.04.5 the equivalent sequence was runs 1-3 at 23:07:33 to 23:08:03, a
+single catch-up run (id 11, 23:10:39), run 13 `failed` then run 15 `success`,
+and the same interval and removal results. The readings are listed in
+[`VERIFICATION.md`](VERIFICATION.md#phase-6-re-run-timer-and-reboot-evidence-2026-12-17).
+
 **Remaining.** Xray-specific sampling has not been exercised on a booted Ubuntu
 host because no Xray engine was installed in the test guests; that is part of
 ORB-001, not a gap in the timer itself.
@@ -280,6 +292,18 @@ failed on the next start.
   `failed ... interrupted before it reported a result`, then recorded its own
   success. This exercises the recovery path; no sample process was actually
   killed.
+
+**Re-run, 2026-12-17.** Both guests were rebuilt and rebooted again. On 22.04.5
+the boot id changed from `5b95e279...` to `5acba427...` (boot at 22:55:47 UTC);
+the schema, the active, expired and quota-suspended accounts, both `usage_daily`
+rows and all 23 earlier run rows were unchanged, and the timer recorded the
+`Persistent` catch-up at 22:56:04 followed by 22:56:32 without adding a byte. On
+24.04.5 the boot id changed from `6fb6366b...` to `32caed5b...` (23:12:26); the
+ledger and the expired/suspended states were unchanged and `journalctl -b`
+showed the first post-boot run at 23:12:34. A stale `running` row was recovered
+as `failed ... interrupted before it reported a result` by the next run at
+23:14:03. Full readings are in
+[`VERIFICATION.md`](VERIFICATION.md#phase-6-re-run-timer-and-reboot-evidence-2026-12-17).
 
 **Remaining.** The reboot matrix covered SSH accounting. Xray counter recovery
 after an engine restart on a booted Ubuntu host is still part of ORB-001, which

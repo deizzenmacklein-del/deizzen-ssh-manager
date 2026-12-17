@@ -145,7 +145,9 @@ SQLite, so they survive a reboot. After boot:
   and re-enable worked, the interval change rewrote the calendar, and removal
   kept the database and accounts. Each guest was rebooted; the schema, SSH usage,
   quota/expiry state and timers survived, sampling resumed and no bytes were
-  counted twice. The evidence is in [`VERIFICATION.md`](VERIFICATION.md).
+  counted twice. The evidence is in [`VERIFICATION.md`](VERIFICATION.md); a dated
+  re-run on 2026-12-17 repeated every step and recorded the run ids, timestamps,
+  boot ids and byte totals there.
 * **Xray under a booted systemd unit is not covered by those guests.** No Xray
   engine was installed there, so Xray sampling and recovery remain ORB-001.
 * The daily expiry timer uses the host clock because systemd 249 rejects a named

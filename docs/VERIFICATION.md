@@ -36,6 +36,66 @@ only "verified" when the check ran and its result was seen.
 | Every sampling interval is a valid calendar | `systemd-analyze calendar` accepted 15s, 30s, 1m, 2m, 5m, 10m, 15m, 30m, 1h and the daily 00:15 expression | Ubuntu 22.04.5 (systemd 249.11) and Ubuntu 24.04.5 (systemd 255.4) |
 | Run records and sampling lock | Unit tests run the installer against a simulated systemd, verify install/rollback/removal, assert a second flock holder is refused, and check success/failure/skipped/interrupted run rows | `tests/test_scheduler.py`, `tests/test_commands.py` |
 
+## Phase 6 re-run: timer and reboot evidence (2026-12-17)
+
+The booted-guest checks were run again from scratch so that the observations, not
+only the conclusion, are recorded. Each guest was a disposable QEMU machine built
+from the Ubuntu base 22.04.5 and 24.04.5 root filesystems plus `systemd`,
+`linux-image-virtual`, `openssh-server`, `python3-venv`, `iproute2` and `procps`,
+then booted with systemd as PID 1. QEMU 11.0.0 ran in TCG mode (the development
+host has no `/dev/kvm`) with 2 vCPU and 1.5 GiB RAM, on an Amazon Linux 2023
+development host. Neither guest had a network card or an Xray engine, so the SSH
+sessions below are real logins to the guest's own `sshd` over loopback; proxy
+sampling is out of scope for this run and stays ORB-001. The guests are
+disposable and were discarded after the run, so the readings below were taken
+from `maintenance_runs`, `usage_daily`, `accounts`, `systemctl` and `journalctl`
+on the running machines.
+
+### ORB-004: what the timer actually did
+
+| Observation | Ubuntu 22.04.5 (systemd 249.11, Python 3.10.12) | Ubuntu 24.04.5 (systemd 255.4, Python 3.12.3) |
+| --- | --- | --- |
+| Install | `schedule install` at 22:49 UTC; both timers `enabled` + `active`; `list-timers` showed NEXT 22:49:17 with LAST `n/a` | install at 23:07 UTC; both timers `enabled` + `active`; NEXT 23:07:30 with LAST `n/a` |
+| Fires without help | runs 1-4 at 22:49:17, 22:49:33, 22:49:47, 22:50:03, all `source=timer, outcome=success` | runs 1-3 at 23:07:33, 23:07:48, 23:08:03, all `source=timer, outcome=success` |
+| Missed run caught up | timer stopped 22:50:50, still 8 runs at 22:51:36; started 22:51:36, exactly one run (id 9) at 22:51:39 | timer stopped 23:09:44, still 10 runs at 23:10:36; started 23:10:36, exactly one run (id 11) at 23:10:39 |
+| Failure recorded | `/usr/bin/ss` renamed at 22:51:53: runs 11 (22:52:03) and 12 (22:52:18) `failed` with `Usage sampling unavailable: 'ss' is not installed on this host`; `diagnose` showed `Automatic sampling WARN the last run failed at 2026-12-17 22:52 UTC` | same rename: run 13 `failed` with the same detail |
+| Recovery | `/usr/bin/ss` restored: run 13 `success` at 22:52:33; `diagnose` returned `OK ... last success 2026-12-17 22:52 UTC` | restored: run 15 `success` |
+| Disable / enable | `schedule disable --yes` left the timer `inactive`; `schedule enable` made it `active` | same result on both operations |
+| Interval change | `schedule interval 30s` rewrote `OnCalendar=*-*-* *:*:0/30`, restarted the timer (LAST 22:53:01, NEXT 22:53:30) | same rewrite; timer `active` afterwards |
+| Removal | four units deleted, `list-timers --all` empty, 26 run rows plus every account and usage row still in the database, schema 7/7 | units deleted, run rows, accounts and usage rows retained |
+
+### ORB-005: what a real reboot changed
+
+**Ubuntu 22.04.5.** Before reboot (22:55:32 UTC): boot id
+`5b95e279-0412-44ad-866b-7446efd11268`, schema 7/7, `qa-bw` active with
+5,611,280 bytes used against a 1 GiB quota, `qa-exp` `expired` with a `nologin`
+shell, `qa-quota` `suspended` at 2,808,464 bytes against a 1,048,576-byte quota,
+usage rows `qa-bw 5,607,314/3,966` and `qa-quota 2,805,398/3,066`, 23 run rows.
+`systemctl reboot` was issued; `journalctl --list-boots` then showed the previous
+boot ending at 22:55:38 and a new boot id `5acba427-782e-4d9c-8c68-59d279f75fd0`
+at 22:55:47. After boot both timers were `enabled` and `active`; run 24 was
+recorded at 22:56:04 (`source=timer`, the `Persistent` catch-up) and run 25 at
+22:56:32. Schema, all three account states, the quota figures and both usage
+rows were byte-for-byte unchanged: no pre-reboot bytes were counted again. The
+post-boot collector logged `qa-quota was already suspended`, and `deizzen expire`
+reported `2 account(s) checked, 0 suspended`, so nothing was reactivated.
+
+**Ubuntu 24.04.5.** Before reboot (23:11:56 UTC): boot id
+`6fb6366b-c264-447b-885a-f0aee4c84b42`, schema 7/7, `qa24` active with 2,810,626
+bytes used, `qa24e` `expired`, `qa24q` `suspended` at 2,810,490 bytes against a
+1,048,576-byte quota, usage rows `2,806,303/4,323` and `2,806,303/4,187`, 16 run
+rows. After the reboot the boot id was `32caed5b-965e-4d41-b5fa-aab91599ca85`
+(23:12:26), both timers were `enabled` and `active`, and `journalctl -b -u
+deizzen-collector` showed the first post-boot run at 23:12:34 (id 18) followed by
+id 19 at 23:13:03. Ledger, account states and schema were unchanged. To exercise
+the interrupted-run path a `running` row was inserted with a start time an hour
+old; the next run marked it `failed ... interrupted before it reported a result`
+and recorded its own success as run 23 at 23:14:03.
+
+What this run does **not** show: Xray sampling under a booted unit (no engine in
+the guests), a reboot while Xray holds counter baselines, or behaviour under
+real load. Those remain with ORB-001.
+
 ## What is not proven
 
 The full open-work list is [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md).
