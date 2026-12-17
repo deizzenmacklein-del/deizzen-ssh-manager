@@ -41,6 +41,10 @@ from .commands import (
     renew_ssh_account,
     reset_account_usage,
     run_expiry_sweep,
+    schedule_install,
+    schedule_remove,
+    schedule_set_enabled,
+    schedule_set_interval,
     set_account_quota,
     set_connection_limit,
     suspend_proxy_account,
@@ -257,12 +261,85 @@ class InteractiveMenu:
     def settings_menu(self) -> None:
         self.say(screens.settings_screen(self.context, self.theme, self.width))
 
+    def maintenance_actions(self) -> dict[str, Callable[[], object]]:
+        return {
+            "automation.status": self.show_automation,
+            "automation.enable": self.enable_sampling,
+            "automation.disable": self.disable_sampling,
+            "automation.interval": self.change_sampling_interval,
+            "automation.sample": self.run_sampling,
+            "automation.history": self.show_sampling_history,
+            "automation.install": self.install_timers,
+            "automation.remove": self.remove_timers,
+            "automation.expire": self.run_expiry_now,
+        }
+
     def maintenance_menu(self) -> None:
+        self._submenu(
+            "SCHEDULED MAINTENANCE & AUTOMATION",
+            navigation.MAINTENANCE_MENU,
+            self.maintenance_actions(),
+        )
+
+    def show_automation(self) -> None:
         self.context.refresh_time()
         self.say(screens.maintenance_screen(self.context, self.theme, self.width))
-        if _ask("\nRun the expiry sweep now? [y/N]: ").lower() in {"y", "yes"}:
-            self.context.refresh_time()
-            self.say(run_expiry_sweep(self.context))
+
+    def enable_sampling(self) -> None:
+        self.context.refresh_time()
+        self.say(schedule_set_enabled(self.context, True))
+        self.say(screens.maintenance_screen(self.context, self.theme, self.width))
+
+    def disable_sampling(self) -> None:
+        self.context.refresh_time()
+        self.say(
+            "This stops automatic bandwidth sampling. Accounts are not changed and the "
+            "stored ledger is kept, but quotas are only enforced when a sample runs."
+        )
+        if _ask("Disable automatic sampling? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(schedule_set_enabled(self.context, False))
+
+    def change_sampling_interval(self) -> None:
+        self.say(
+            "Allowed intervals: 15s, 30s, 1m, 2m, 5m, 10m, 15m, 30m, 1h. "
+            "The timer fires on this fixed period."
+        )
+        value = _ask("New sampling interval: ")
+        if not value:
+            self.say("unchanged")
+            return
+        self.context.refresh_time()
+        self.say(schedule_set_interval(self.context, value))
+
+    def run_sampling(self) -> None:
+        self.context.refresh_time()
+        self.say(collect_usage(self.context).summary())
+
+    def show_sampling_history(self) -> None:
+        self.say(screens.sampling_history_screen(self.context, self.theme, self.width))
+
+    def install_timers(self) -> None:
+        self.context.refresh_time()
+        self.say(schedule_install(self.context))
+        self.say(screens.maintenance_screen(self.context, self.theme, self.width))
+
+    def remove_timers(self) -> None:
+        self.say(
+            "This stops and removes the DEIZZEN timers. The database, usage history and "
+            "accounts are kept; automatic sampling stops."
+        )
+        if _ask("Remove the timers? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(schedule_remove(self.context))
+
+    def run_expiry_now(self) -> None:
+        self.context.refresh_time()
+        self.say(run_expiry_sweep(self.context))
 
     def database_menu(self) -> None:
         self.say(screens.database_screen(self.context, self.theme, self.width))

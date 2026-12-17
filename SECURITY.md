@@ -65,9 +65,20 @@ Do not include passwords, keys or host details in a public report.
   sshd PAM session stack and that the session records it counts in
   (`/run/utmp`) exist. If either is missing, the operation fails instead of
   writing a limit no service will read.
-* Services DEIZZEN manages in this phase are read through systemd. The only
-  restart DEIZZEN can issue is the explicit Xray restart after a validated
-  setup; nothing else is started, stopped or restarted.
+* Services DEIZZEN manages in this phase are read through systemd. DEIZZEN can
+  restart Xray after a validated setup, and it can enable, disable, restart or
+  remove only its own collector/expiry timers. It does not start, stop or
+  restart unrelated units.
+* The four scheduled units are generated from validated settings and written to
+  fixed names under `/etc/systemd/system` (override: `DEIZZEN_SYSTEMD_DIR`) with
+  mode 0644. Their service environment pins the config, state, log and secrets
+  directories, so a timer cannot be pointed at another database by a stray
+  environment variable. They run as root only because socket attribution,
+  account locking and Xray changes require it, and carry `PrivateTmp`,
+  `NoNewPrivileges`, `ProtectKernelTunables`, `ProtectKernelModules`,
+  `ProtectControlGroups`, `RestrictRealtime` and `LockPersonality`.
+* `deizzen schedule remove` stops and deletes only those four units. It never
+  deletes the database, usage ledger, accounts or secrets.
 * Xray configuration changes require root, are validated by the engine before
   replacement, are written atomically with mode 0600 and keep the previous file
   as a `.deizzen-backup`.
@@ -179,8 +190,10 @@ These are real and must be closed before the affected feature is advertised:
 
 1. **A booted Ubuntu host is unverified.** The account lifecycle, PAM login
    limits, bandwidth measurement and quota locking were run inside real Ubuntu
-   22.04.5 and 24.04.5 root filesystems, but without systemd. Service control,
-   timers and reboot recovery still have to be proven on a disposable VPS.
+   22.04.5 and 24.04.5 root filesystems, but without systemd PID 1. The generated
+   units and every calendar expression pass the systemd 249 and 255 validators,
+   but timer firing, `Persistent` catch-up and reboot recovery still have to be
+   proven on a disposable booted VPS.
 2. **No authentication.** The interface is a local terminal command wrapped in
    `sudo`. There is no administrator login, role or permission model, so anyone
    able to run `deizzen` with `sudo` can manage accounts. Access control is

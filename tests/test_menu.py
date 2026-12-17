@@ -46,6 +46,7 @@ def context(
         limits_file=tmp_path / "limits.d" / "deizzen.conf",
         pam_dir=pam_dir,
         utmp_file=utmp_file,
+        systemd_dir=tmp_path / "systemd",
     )
     configured = Config(
         paths=paths,
@@ -98,6 +99,14 @@ def test_every_more_action_has_a_handler(context: commands.AppContext) -> None:
     menu = InteractiveMenu(context)
     handlers = menu.more_actions()
     expected = {option.action for option in navigation.MORE_ACTIONS_MENU if option.action != "back"}
+    assert set(handlers) == expected
+    assert all(callable(handler) for handler in handlers.values())
+
+
+def test_every_maintenance_option_has_a_handler(context: commands.AppContext) -> None:
+    menu = InteractiveMenu(context)
+    handlers = menu.maintenance_actions()
+    expected = {option.action for option in navigation.MAINTENANCE_MENU if option.action != "back"}
     assert set(handlers) == expected
     assert all(callable(handler) for handler in handlers.values())
 
@@ -180,6 +189,24 @@ def test_more_actions_menu_opens_and_returns(
     assert code == 0
     assert out.count("MORE ACTIONS") >= 1
     assert "CHANGE SERVER DOMAIN" in out
+
+
+def test_automation_status_runs_from_more_actions(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = drive(context, monkeypatch, ["L", "5", "1", "B", "B", "12"])
+    assert code == 0
+    assert "AUTOMATIC SAMPLING" in out
+    assert "SCHEDULED EXPIRY" in out
+    assert "not installed" in " ".join(out.replace("|", " ").split())
+
+
+def test_disabling_sampling_requires_confirmation(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = drive(context, monkeypatch, ["L", "5", "3", "n", "B", "B", "12"])
+    assert code == 0
+    assert "cancelled" in out
 
 
 def test_version_information_runs_from_more_actions(

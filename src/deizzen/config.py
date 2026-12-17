@@ -18,6 +18,12 @@ import yaml
 
 from .errors import ConfigError
 from .paths import Paths
+from .scheduler import (
+    DEFAULT_MAINTENANCE_TIME,
+    DEFAULT_SAMPLING_INTERVAL,
+    SUPPORTED_INTERVALS,
+    parse_maintenance_time,
+)
 from .validation import validate_domain
 
 ENVIRONMENTS = frozenset({"lab", "staging", "production"})
@@ -41,6 +47,9 @@ ALLOWED_KEYS = frozenset(
         "quota_warn_percent",
         "quota_alert_percent",
         "quota_enforcement",
+        "sampling_enabled",
+        "sampling_interval_seconds",
+        "maintenance_time",
         "secrets_dir",
         "xray_binary",
         "xray_config",
@@ -85,6 +94,12 @@ class Config:
     #: Whether an exhausted quota locks the account. Measurement still happens
     #: when this is off; only the host change is skipped.
     quota_enforcement: bool = True
+    #: Scheduled automation. The timer units are installed separately by
+    #: ``deizzen schedule install``; these values decide whether the collector
+    #: timer is enabled and at what interval it fires.
+    sampling_enabled: bool = True
+    sampling_interval_seconds: int = DEFAULT_SAMPLING_INTERVAL
+    maintenance_time: str = DEFAULT_MAINTENANCE_TIME
     #: Xray integration. The engine owns its configuration; DEIZZEN stages a
     #: validated copy and talks to the loopback-only API, never to a public one.
     xray_binary: Path = Path("/usr/local/bin/xray")
@@ -123,6 +138,15 @@ class Config:
             )
         if (self.xray_tls_cert is None) != (self.xray_tls_key is None):
             raise ConfigError("xray_tls_cert and xray_tls_key must be set together")
+        if self.sampling_interval_seconds not in SUPPORTED_INTERVALS:
+            raise ConfigError(
+                "sampling_interval_seconds must be one of "
+                + ", ".join(str(item) for item in SUPPORTED_INTERVALS)
+            )
+        try:
+            parse_maintenance_time(self.maintenance_time)
+        except Exception as exc:
+            raise ConfigError(str(exc)) from exc
         tags = (self.xray_trojan_tag, self.xray_vless_tag, self.xray_vmess_tag)
         if len(set(tags)) != len(tags):
             raise ConfigError("xray inbound tags must be different for each protocol")
@@ -193,6 +217,9 @@ class Config:
             quota_warn_percent=_percent(raw.get("quota_warn_percent"), "quota_warn_percent", 80),
             quota_alert_percent=_percent(raw.get("quota_alert_percent"), "quota_alert_percent", 90),
             quota_enforcement=_boolean(raw.get("quota_enforcement"), "quota_enforcement", True),
+            sampling_enabled=_boolean(raw.get("sampling_enabled"), "sampling_enabled", True),
+            sampling_interval_seconds=_sampling_interval(raw.get("sampling_interval_seconds")),
+            maintenance_time=_maintenance_time(raw.get("maintenance_time")),
             xray_binary=_optional_path(raw.get("xray_binary"), "xray_binary")
             or Path("/usr/local/bin/xray"),
             xray_config=_optional_path(raw.get("xray_config"), "xray_config")
@@ -262,6 +289,9 @@ class Config:
             "quota_warn_percent": self.quota_warn_percent,
             "quota_alert_percent": self.quota_alert_percent,
             "quota_enforcement": self.quota_enforcement,
+            "sampling_enabled": self.sampling_enabled,
+            "sampling_interval_seconds": self.sampling_interval_seconds,
+            "maintenance_time": self.maintenance_time,
             "xray_binary": str(self.xray_binary),
             "xray_config": str(self.xray_config),
             "xray_api": self.xray_api,
@@ -337,6 +367,42 @@ def _percent(value: Any, key: str, default: int) -> int:
     if not 1 <= value <= 99:
         raise ConfigError(f"{key} must be between 1 and 99 percent")
     return value
+
+
+def _sampling_interval(value: Any) -> int:
+    if value in (None, ""):
+        return DEFAULT_SAMPLING_INTERVAL
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(
+            "sampling_interval_seconds must be an integer number of seconds; "
+            f"allowed values are {', '.join(str(item) for item in SUPPORTED_INTERVALS)}"
+        )
+    if value not in SUPPORTED_INTERVALS:
+        raise ConfigError(
+            "sampling_interval_seconds must be one of "
+            + ", ".join(str(item) for item in SUPPORTED_INTERVALS)
+        )
+    return value
+
+
+def _maintenance_time(value: Any) -> str:
+    if value in (None, ""):
+        return DEFAULT_MAINTENANCE_TIME
+    # YAML reads an unquoted ``23:59`` as the sexagesimal integer 1439. Accept
+    # that form as minutes since midnight so a valid time is not rejected only
+    # because it was written without quotes.
+    if isinstance(value, int) and not isinstance(value, bool):
+        if not 0 <= value < 24 * 60:
+            raise ConfigError("maintenance_time must be between 00:00 and 23:59")
+        hour, minute = divmod(value, 60)
+        return f"{hour:02d}:{minute:02d}"
+    if not isinstance(value, str):
+        raise ConfigError("maintenance_time must use the 24-hour HH:MM form, e.g. 00:15")
+    try:
+        hour, minute = parse_maintenance_time(value)
+    except Exception as exc:
+        raise ConfigError(str(exc)) from exc
+    return f"{hour:02d}:{minute:02d}"
 
 
 def _optional_path(value: Any, key: str) -> Path | None:

@@ -133,6 +133,9 @@ def test_to_mapping_hides_nothing_secret_and_lists_settings(tmp_path: Path) -> N
         "quota_warn_percent",
         "quota_alert_percent",
         "quota_enforcement",
+        "sampling_enabled",
+        "sampling_interval_seconds",
+        "maintenance_time",
         "xray_binary",
         "xray_config",
         "xray_api",
@@ -221,3 +224,47 @@ def test_the_websocket_listener_must_differ_from_the_ssh_port(tmp_path: Path) ->
     )
     with pytest.raises(ConfigError, match="must differ from ssh_port"):
         Config.load(path, environ={})
+
+
+# --------------------------------------------------------------------------- #
+# Scheduled automation
+# --------------------------------------------------------------------------- #
+
+
+def test_schedule_defaults(tmp_path: Path) -> None:
+    config = Config.load(tmp_path / "deizzen.yaml", environ={})
+    assert config.sampling_enabled is True
+    assert config.sampling_interval_seconds == 60
+    assert config.maintenance_time == "00:15"
+
+
+def test_schedule_settings_are_read_and_normalised(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path / "deizzen.yaml",
+        "sampling_enabled: false\nsampling_interval_seconds: 300\nmaintenance_time: 1:05\n",
+    )
+    config = Config.load(path, environ={})
+    assert config.sampling_enabled is False
+    assert config.sampling_interval_seconds == 300
+    assert config.maintenance_time == "01:05"
+
+
+@pytest.mark.parametrize("value", ["10", "90", "3601", "sixty"])
+def test_sampling_interval_is_validated(tmp_path: Path, value: str) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", f"sampling_interval_seconds: {value}\n")
+    with pytest.raises(ConfigError, match="sampling_interval_seconds"):
+        Config.load(path, environ={})
+
+
+@pytest.mark.parametrize("value", ["24:00", "noon", "12:60"])
+def test_maintenance_time_is_validated(tmp_path: Path, value: str) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", f"maintenance_time: {value!r}\n")
+    with pytest.raises(ConfigError, match="maintenance_time"):
+        Config.load(path, environ={})
+
+
+def test_systemd_unit_directory_can_be_redirected(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", "primary_domain: panel.example.com\n")
+    systemd = tmp_path / "systemd"
+    config = Config.load(path, environ={"DEIZZEN_SYSTEMD_DIR": str(systemd)})
+    assert config.paths.systemd_dir == systemd

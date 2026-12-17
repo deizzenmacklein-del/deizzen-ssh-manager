@@ -33,6 +33,7 @@ def installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: FakeHost
     state.mkdir()
     monkeypatch.setenv("DEIZZEN_STATE_DIR", str(state))
     monkeypatch.setenv("DEIZZEN_LOG_DIR", str(tmp_path / "log"))
+    monkeypatch.setenv("DEIZZEN_SYSTEMD_DIR", str(tmp_path / "systemd"))
     monkeypatch.delenv("DEIZZEN_DB", raising=False)
     config = state / "deizzen.yaml"
     pam_dir = state / "pam.d"
@@ -612,3 +613,93 @@ def test_disconnect_requires_a_proxy_protocol() -> None:
     parser = cli_module.build_parser()
     with pytest.raises(SystemExit):
         parser.parse_args(["disconnect", "alice"])
+
+
+def test_schedule_status_reports_the_configuration(
+    installation: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = run(capsys, "schedule", "status")
+    assert code == 0
+    assert "AUTOMATIC SAMPLING" in out
+    assert "SCHEDULED EXPIRY" in out
+    assert "not installed" in out
+
+
+def test_schedule_install_interval_enable_and_remove(
+    installation: Path,
+    capsys: pytest.CaptureFixture[str],
+    host: FakeHost,
+) -> None:
+    host.systemd_available = True
+    systemd = Path(installation).parent / "systemd"
+
+    code, out, _ = run(capsys, "schedule", "install")
+    assert code == 0
+    assert "Installed unit files" in out
+    assert (systemd / "deizzen-collector.timer").is_file()
+    assert (systemd / "deizzen-expiry.timer").is_file()
+
+    code, out, _ = run(capsys, "schedule", "interval", "5m")
+    assert code == 0
+    assert "5 minutes" in out
+    timer = (systemd / "deizzen-collector.timer").read_text(encoding="utf-8")
+    assert "OnCalendar=*-*-* *:0/5:00" in timer
+
+    code, out, _ = run(capsys, "schedule", "disable", "--yes")
+    assert code == 0
+    assert "disabled" in out
+    assert host.systemd_units["deizzen-collector.timer"] == "inactive"
+
+    code, out, _ = run(capsys, "schedule", "enable")
+    assert code == 0
+    assert "enabled" in out
+    assert host.systemd_units["deizzen-collector.timer"] == "active"
+
+    code, out, _ = run(capsys, "schedule", "remove", "--yes")
+    assert code == 0
+    assert "Removed unit files" in out
+    assert not (systemd / "deizzen-collector.timer").exists()
+
+
+def test_schedule_disable_without_confirmation_is_refused(
+    installation: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    host: FakeHost,
+) -> None:
+    host.systemd_available = True
+    run(capsys, "schedule", "install")
+
+    def no_input(prompt: str = "") -> str:
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", no_input)
+    code, _, err = run(capsys, "schedule", "disable")
+    assert code == 1
+    assert "no confirmation available" in err
+    assert host.systemd_units["deizzen-collector.timer"] == "active"
+
+
+def test_an_unsupported_schedule_interval_is_rejected(
+    installation: Path, capsys: pytest.CaptureFixture[str], host: FakeHost
+) -> None:
+    host.systemd_available = True
+    code, _, err = run(capsys, "schedule", "interval", "90m")
+    assert code == 1
+    assert "sampling interval" in err
+
+
+def test_scheduled_flag_is_recorded_as_a_timer_run(
+    installation: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from deizzen import scheduler
+    from deizzen.database import Database
+
+    code, out, _ = run(capsys, "expire", "--scheduled")
+    assert code == 0
+    assert "Expiry sweep" in out
+    database = Database(Path(installation) / "database" / "deizzen.db")
+    with database.session() as connection:
+        run_record = scheduler.last_run(connection, scheduler.JOB_EXPIRY, scheduler.RUN_SUCCESS)
+    assert run_record is not None
+    assert run_record.source == "timer"

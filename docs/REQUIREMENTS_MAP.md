@@ -28,7 +28,7 @@ row names the check that was run.
 | Per-account bandwidth | Measured on a real Ubuntu 22.04.5 root filesystem with a real `sshd` and a real SSH client: 4 MiB transferred, `bytes_acked:5681942` stored as `5681942` down and `5929` up; a second sample 3 s later added `0 B`; the host's unrelated connections at that moment (7 in the sample) were excluded |
 | Quota enforcement | Same host: quota 1 MiB, sample -> `1 suspended`; shell `/usr/sbin/nologin`, password locked, both open sessions terminated, next login refused (`Permission denied`, exit 5); raising the quota plus `activate` restored login |
 | Real host, verified independently | `getent passwd`, `getent shadow`, `chage --list` after every step; `/home/<user>` gone after delete |
-| Simulated | systemd unit states and the simulated host used by the test suite. The Ubuntu runs are userspace-only: no systemd, so service start/stop, timers and reboot recovery are unverified |
+| Simulated | systemd unit states and the simulated host used by the test suite. The Ubuntu runs are userspace-only: no systemd PID 1, so service start/stop, timer firing and reboot recovery are unverified. The generated units themselves were checked with the target systemd binaries |
 | Ubuntu 22.04 / 24.04 LTS | **Tested** (22.04.5, 24.04.5 userspaces): full suite on the distro Python, `deizzen diagnose`, account lifecycle, live PAM-enforced login, real bandwidth measurement and a live quota lock |
 | Xray proxy integration | **Tested on the development host** with Xray 26.11.9: setup for all three protocols, real Xray clients, distinct StatsService counters, replay, engine restart, quota revocation and the full lifecycle. Not run on a booted Ubuntu host or with a third-party client |
 | Ubuntu 22.04 LTS specifically for bandwidth | **Tested**: the bandwidth and quota verification ran inside 22.04.5 with its own `iproute2` 5.15, whose `ss` output is the one the parser is tested against |
@@ -53,7 +53,7 @@ carried forward after the bandwidth phase are:
 | ORB-001 | Trojan, VLESS and VMess per-account bandwidth accounting | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 |
 | ORB-002 | SSH-WS accounting separated from direct SSH | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 5 (relay test open) |
 | ORB-003 | Exact quota cutoff instead of sample-time enforcement | `PARTIALLY IMPLEMENTED` (overshoot measured) | 5 |
-| ORB-004 | Automatic bandwidth sampling | `NOT IMPLEMENTED` | 6 |
+| ORB-004 | Automatic bandwidth sampling | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 6 |
 | ORB-005 | Reboot recovery of accounting, quotas and timers | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 6, rechecked in 7 |
 
 Phase numbering follows the owner's running order: Phase 3 is the measured
@@ -180,7 +180,7 @@ as ORB-008 and ORB-009.
 | Change Server Domain (validate, confirm, apply, audit) | `IMPLEMENTED AND VERIFIED` | `commands.domain_set` + audit event; the confirmation step is in the menu |
 | DNS checked after a domain change | `PARTIALLY IMPLEMENTED` | ORB-009, Phase 6. DEIZZEN reports the local address and asks the operator to confirm the A record; it does **not** resolve the domain yet |
 | Welcome message, server/protocol/port configuration | `PARTIALLY IMPLEMENTED` | ORB-008, Phase 5. Status screens with real data; editing is not implemented |
-| Scheduled maintenance and expiry scheduler | `PARTIALLY IMPLEMENTED` | ORB-019, Phase 6. The sweep runs manually and is idempotent; no systemd timer is installed |
+| Scheduled maintenance and expiry scheduler | `IMPLEMENTED BUT NOT FULLY VERIFIED` | ORB-019. `deizzen schedule install` writes and enables the collector and expiry timers; the sweep is idempotent and each run is recorded. The timer has not fired on a booted host |
 | System / audit logs | `IMPLEMENTED AND VERIFIED` | Recent audit events and operations, plus the log file paths |
 | Database management | `IMPLEMENTED AND VERIFIED` | Path, size, schema version, integrity, migration state |
 | Backup and restore | `NOT IMPLEMENTED` | ORB-011, Phase 6; the screen gives the documented `sqlite3 .backup` procedure instead of a fake button |
@@ -200,9 +200,9 @@ as ORB-008 and ORB-009.
 | Requirement | Status | Evidence |
 | --- | --- | --- |
 | Expiry enforcement, idempotent, verified per account | `IMPLEMENTED AND VERIFIED` | Real revocation on the sandbox; a second run reported `0 suspended` |
-| Reliable scheduler (systemd timer) | `NOT IMPLEMENTED` | ORB-019, Phase 6. `deizzen expire` is safe for cron/timer use today |
-| Bandwidth quota checks in the daily run | `IMPLEMENTED AND VERIFIED` as a command | `deizzen usage sample` measures and enforces in one idempotent run and is safe from cron; automatic scheduling is still `NOT IMPLEMENTED` (ORB-004, Phase 6) |
-| Health monitoring and maintenance logs | `PARTIALLY IMPLEMENTED` | Every attempt is recorded; no scheduled health run exists (ORB-019) |
+| Reliable scheduler (systemd timer) | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `scheduler.py` generates and installs the collector and expiry units, runs them as oneshot services with `Persistent=true`, and records each run. `systemd-analyze verify`/`calendar` pass on Ubuntu 22.04.5 and 24.04.5; timer firing after boot is ORB-004/ORB-005 |
+| Bandwidth quota checks in the daily run | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `deizzen usage sample` measures and enforces in one idempotent run; the collector timer runs it on a fixed interval. A booted-host timer observation is still outstanding (ORB-004) |
+| Health monitoring and maintenance logs | `PARTIALLY IMPLEMENTED` | `maintenance_runs` records every sample and expiry run, and `diagnose` checks the sampler. No separate scheduled health command exists (ORB-019) |
 
 ## §14 Administrative security
 
@@ -235,17 +235,18 @@ by DEIZZEN, and the screen says exactly that.
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 (Phase 1) → 431 (Phase 2) → 563 (Phase 3) → 616 (Phase 4) → 660 (Phase 5); every previous assertion kept except the ones whose specified behaviour changed |
-| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | 660-test suite run on 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5), 3.10.22 and 3.12.16 |
+| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 (Phase 1) → 431 (Phase 2) → 563 (Phase 3) → 616 (Phase 4) → 660 (Phase 5) → 724 (Phase 6); every previous assertion kept except the ones whose specified behaviour changed |
+| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | 724-test suite run on 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5), 3.10.22 and 3.12.16 |
 | Lint, format, strict typing | `IMPLEMENTED AND VERIFIED` | `ruff check`, `ruff format --check`, `mypy --strict` |
 | SSH lifecycle on a real host | `IMPLEMENTED AND VERIFIED` | See the verification record |
-| Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` for userspace work: the 660-test suite, lint, format and strict typing pass in both official base images; booted-host behaviour (services, timers, reboot) remains unverified and is tracked as ORB-005 |
+| Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` for userspace work: the 724-test suite, lint, format and strict typing pass in both official base images; the generated units and calendar expressions pass the target systemd 249 and 255 validators. Booted-host behaviour (timer firing, reboot) remains unverified and is tracked as ORB-004/ORB-005 |
 | Dashboard rendering tests | `IMPLEMENTED AND VERIFIED` | `tests/test_dashboard.py`, `tests/test_console.py` |
 | Login-limit file tests | `IMPLEMENTED AND VERIFIED` | `tests/test_login_limits.py`: PAM chain, atomic write, malformed block, external conflict, dry run, permissions |
 | Receipt/connection-format tests | `IMPLEMENTED AND VERIFIED` | `tests/test_dashboard.py`: quick field, both payloads, inactive relay warning, IPv6 bracket |
 | Connection-limit enforcement tests | `IMPLEMENTED AND VERIFIED` | Provisioning rollback, DB restore, host/record comparison and PAM include styles tested; live enforcement proven with real SSH logins on Ubuntu 22.04.5, Ubuntu 24.04.5 and Amazon Linux 2023 |
 | Client compatibility tests | `PARTIALLY IMPLEMENTED` | Proxy links were exercised with a real Xray client; no third-party Android/desktop app and no SSH-WebSocket relay, so those rows stay documented-only in `docs/CLIENT_COMPATIBILITY.md` |
 | Traffic accounting tests | `IMPLEMENTED AND VERIFIED` | `tests/test_traffic.py` |
+| Scheduled automation tests | `IMPLEMENTED AND VERIFIED` | `tests/test_scheduler.py`: interval/calendar generation, unit text, install/rollback/removal, status, sampling lock, run records, interrupted-run recovery and pruning; `tests/test_commands.py` exercises enable/disable/interval; `tests/test_diagnostics.py` checks the schedule health |
 | Session tests | `IMPLEMENTED AND VERIFIED` | `tests/test_sessions.py` |
 | Protocol status tests | `IMPLEMENTED AND VERIFIED` | `tests/test_protocols.py` |
 | Menu navigation tests | `IMPLEMENTED AND VERIFIED` | `tests/test_navigation.py`, `tests/test_menu.py` |
@@ -275,8 +276,33 @@ by DEIZZEN, and the screen says exactly that.
 | 3 — Measured bandwidth and quotas (owner numbering) | `IMPLEMENTED AND VERIFIED` for SSH; proxy accounting is ORB-001 and SSH-WS separation is ORB-002 |
 | 4 — Protocol integrations and proxy accounting | `IMPLEMENTED BUT NOT FULLY VERIFIED` — ORB-001 and ORB-006 are implemented and exercised on a real Xray engine; booted Ubuntu and third-party client checks remain. ORB-007, ORB-014 and ORB-015 are not implemented |
 | 5 — Connection experience and monitoring remainder | `PARTIALLY IMPLEMENTED` — ORB-002 accounting split and ORB-003 overshoot measurement are done, ORB-013 monitoring/disconnect is done; ORB-008 welcome messages and the relay/limits remain |
-| 6 — Automation and administration | `NOT IMPLEMENTED` — ORB-004, ORB-005, ORB-009, ORB-010, ORB-011, ORB-012, ORB-016, ORB-017, ORB-018, ORB-019 |
+| 6 — Automation and administration | `PARTIALLY IMPLEMENTED` — ORB-004 and the expiry half of ORB-019 are implemented and unit-validated; ORB-005 still needs a real reboot. ORB-009, ORB-010, ORB-011, ORB-012, ORB-016, ORB-017 and ORB-018 remain open |
 | 7 — Final verification | `BLOCKED` on booted Ubuntu access; the reboot matrix is ORB-005 |
+
+## What Phase 6 delivered in this change
+
+1. **Systemd units.** `scheduler.py` generates a collector service/timer and an
+   expiry service/timer from the configuration. The collector runs
+   `usage sample --scheduled` on a 15s-1h calendar interval; expiry runs
+   `expire --scheduled` daily. Both are oneshot, root-run, hardened and
+   `Persistent=true`. `systemd-analyze verify` and `calendar` accept them on
+   Ubuntu 22.04.5 (systemd 249) and 24.04.5 (systemd 255).
+2. **Safe installer.** `deizzen schedule install|enable|disable|interval|remove`
+   writes atomically, reloads systemd, rolls back the previous files on failure,
+   audits every change, and never deletes the database or account history.
+3. **Run records and recovery.** Migration 7 adds `maintenance_runs`; every
+   sample and expiry run stores its source, outcome and detail. A second sampler
+   is refused by a `flock` and recorded as `skipped`; an interrupted run is
+   marked failed on the next start; old run rows are pruned but the traffic
+   ledger is not.
+4. **Diagnostics and console.** `deizzen schedule status` and the More Actions
+   screen show the timers, next/last trigger, last success/failure and recent
+   runs. `deizzen diagnose` warns when sampling is disabled, absent, stalled or
+   failing.
+5. **Tests and docs.** The suite grew from 660 to 724 tests; `docs/AUTOMATION.md`
+   documents the units, install/remove, recovery and the remaining booted-host
+   checks. ORB-004 moved from `NOT IMPLEMENTED` to `IMPLEMENTED BUT NOT FULLY
+   VERIFIED`; ORB-005 remains open for a real reboot.
 
 ## What Phase 5 delivered in this change
 

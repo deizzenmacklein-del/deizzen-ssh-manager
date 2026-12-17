@@ -300,21 +300,23 @@ sudo deizzen usage set alice 50G         # change the quota (0 or unlimited remo
 sudo deizzen usage reset alice --yes     # clear the quota counters, keep the history
 ```
 
-Run `deizzen usage sample` from cron or a systemd timer while no administrator is
-looking: the more often it runs, the smaller the part of a closing session that
-goes unseen. The dashboard records a server-wide interface sample whenever it is
-drawn (a database write, never a host change); it does not sample per-account
-usage. The bandwidth screen offers the full sweep as an explicit action.
+Install the systemd timer instead of adding a cron entry:
 
-One sweep also checks quotas, so a single timer entry covers measurement and
-enforcement:
-
-```
-*/5 * * * * root /usr/local/bin/deizzen usage sample >/dev/null 2>&1
+```bash
+sudo deizzen schedule install
+sudo deizzen schedule interval 60      # 15s, 30s, 1m, 2m, 5m, 10m, 15m, 30m, 1h
+sudo deizzen schedule status
 ```
 
-The installer and the systemd timer itself belong to a later phase; until then
-that line is the documented way to schedule it.
+The collector runs `deizzen usage sample --scheduled` on the configured interval.
+It measures SSH and Xray, records the ledger and enforces quotas in one idempotent
+run. A manual run or dashboard render cannot overlap it: a non-blocking process
+lock makes the second run `skipped`, so the same bytes are never counted twice.
+Do not add a second cron entry for the same command.
+
+The dashboard records a server-wide interface sample whenever it is drawn (a
+database write, never a host change); it does not sample per-account usage. The
+bandwidth screen offers the full sweep as an explicit action.
 
 ## 8. Open items and the accuracy of the cutoff
 
@@ -328,8 +330,8 @@ targeted termination. The remaining work is tracked by ID in
 | ORB-001 | Trojan, VLESS and VMess accounting | Implemented and exercised on a real Xray engine: per-user counters, restart handling, quota revocation and targeted session termination. Not verified on a booted Ubuntu host or with third-party clients; shared addresses are not disconnected |
 | ORB-002 | SSH-WS separated from direct SSH | Implemented in the accounting layer for a dedicated `ssh_ws_listener_port`, with a real two-listener test; the relay that would create the WebSocket side is still absent, so the live relay path is unverified |
 | ORB-003 | Exact quota cutoff | Enforcement is at sample time, not at the byte limit. A controlled 1-second, ~1 MiB/s run measured 1,057,114 bytes of overshoot; the guarantee is still the first sample at or above the quota |
-| ORB-004 | Automatic sampling | Manual `deizzen usage sample` or an operator cron entry; no DEIZZEN timer |
-| ORB-005 | Reboot recovery | A process restart is proven; a machine reboot is unverified |
+| ORB-004 | Automatic sampling | The collector/expiry units, installer, run records and lock exist; units and calendars validate on systemd 249 and 255. Timer firing on a booted host is still unverified |
+| ORB-005 | Reboot recovery | Recovery code and `Persistent=true` units exist; a process restart is proven, a machine reboot is unverified |
 
 ### What the current enforcement guarantees
 
@@ -344,8 +346,10 @@ taken, so:
 * a session that opens and closes entirely between two samples is never seen at
   all, so all of its traffic is lost from the ledger.
 
-While sampling is manual, `T` is whatever the operator chooses, so there is no
-standing maximum overshoot. A controlled run on this development host used a
+If the collector timer is disabled, `T` is whatever the operator chooses, so
+there is no standing maximum overshoot. The timer supplies a fixed `T`, but the
+overshoot at its default 60-second interval has not yet been measured on a
+booted host. A controlled run on this development host used a
 1-second sampling loop while an SSH transfer ran at about 1 MiB/s against a
 2 MiB quota. Three runs stored 3,154,230 to 3,154,266 bytes when the lock
 happened, i.e. **1,057,078 to 1,057,114 bytes over quota** (about 1.008 MiB),
@@ -367,9 +371,11 @@ client check and a per-account simultaneous-connection limit (Xray exposes no
 such limit in the selected API). Sharing a source address correctly causes the
 disconnect to be refused rather than risking another account; that is ORB-013.
 
-### What automatic sampling will change
+### What automatic sampling changes
 
-ORB-004 will replace the operator cron line with a persistent systemd timer. A
-fixed interval narrows the lost tail and makes the `R x T` bound meaningful, but
-it does not turn sampling into an exact cutoff. ORB-003 must still be measured
-and documented after the timer exists.
+The collector timer replaces the operator cron line with a fixed, persistent
+interval (60 seconds by default). That narrows the lost tail and makes the
+`R x T` bound meaningful: at ~1 MiB/s and a 60-second interval the worst case is
+about 60 MiB, far larger than the 1-second lab run. The overshoot at the default
+interval has not yet been measured on a booted host; ORB-003 remains partial.
+A fixed interval does not turn sampling into an exact cutoff.

@@ -277,6 +277,31 @@ MIGRATIONS: tuple[Migration, ...] = (
             "CREATE INDEX usage_daily_account_idx ON usage_daily (account_id)",
         ),
     ),
+    Migration(
+        version=7,
+        name="scheduled_run_history",
+        statements=(
+            # One row per automatic or manual maintenance run. It records the
+            # outcome even when no traffic could be sampled, which is what makes
+            # "last failed run" a real fact instead of a guess from usage_samples.
+            """
+            CREATE TABLE maintenance_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job TEXT NOT NULL
+                    CHECK (job IN ('usage', 'expiry')),
+                source TEXT NOT NULL DEFAULT 'manual'
+                    CHECK (source IN ('manual', 'timer', 'recovery')),
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                outcome TEXT NOT NULL
+                    CHECK (outcome IN ('running', 'success', 'failed', 'skipped')),
+                detail TEXT NOT NULL DEFAULT ''
+            )
+            """,
+            "CREATE INDEX maintenance_runs_job_idx ON maintenance_runs (job, started_at)",
+            "CREATE INDEX maintenance_runs_started_idx ON maintenance_runs (started_at)",
+        ),
+    ),
 )
 
 

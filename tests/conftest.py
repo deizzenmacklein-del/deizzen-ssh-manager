@@ -44,6 +44,11 @@ class FakeHost:
     ss_output: str = ""
     #: Set to make ``ss`` fail, as it would for a missing iproute2 package.
     ss_missing: bool = False
+    #: When true, answer the systemctl calls DEIZZEN makes. Off by default so a
+    #: test that does not configure systemd keeps the old "not available" path.
+    systemd_available: bool = False
+    #: Units and their active state, e.g. {"deizzen-collector.timer": "active"}.
+    systemd_units: dict[str, str] = field(default_factory=dict)
 
     # -- runner interface -------------------------------------------------- #
 
@@ -60,6 +65,7 @@ class FakeHost:
             "userdel": self._userdel,
             "ss": self._ss,
             "kill": self._kill,
+            "systemctl": self._systemctl,
         }
         handler = handlers.get(binary)
         if handler is None:
@@ -153,6 +159,60 @@ class FakeHost:
         return CommandResult(command=command, returncode=0, stdout=self.ss_output)
 
     def _kill(self, command: Command) -> CommandResult:
+        return CommandResult(command=command, returncode=0)
+
+    def _systemctl(self, command: Command) -> CommandResult:
+        if not self.systemd_available:
+            return CommandResult(command=command, returncode=127, stderr="systemctl: not found")
+        arguments = list(command.argv[1:])
+        action = arguments[0] if arguments else ""
+        unit = arguments[-1] if arguments else ""
+        if action == "list-unit-files":
+            if unit in self.systemd_units:
+                return CommandResult(
+                    command=command,
+                    returncode=0,
+                    stdout=f"UNIT FILE    STATE\n{unit} enabled\n\n1 unit files listed.\n",
+                )
+            return CommandResult(command=command, returncode=0, stdout="0 unit files listed.\n")
+        if action == "is-active":
+            state = self.systemd_units.get(unit, "inactive")
+            return CommandResult(
+                command=command, returncode=0 if state == "active" else 3, stdout=f"{state}\n"
+            )
+        if action == "is-failed":
+            state = self.systemd_units.get(unit, "inactive")
+            return CommandResult(
+                command=command, returncode=0 if state == "failed" else 1, stdout=f"{state}\n"
+            )
+        if action == "show":
+            return CommandResult(
+                command=command,
+                returncode=0,
+                stdout=(
+                    "NextElapseUSecRealtime=Wed 2026-01-01 12:01:00 UTC\n"
+                    "LastTriggerUSec=Wed 2026-01-01 12:00:00 UTC\n"
+                ),
+            )
+        if action == "enable":
+            for name in arguments[1:]:
+                if not name.startswith("--"):
+                    self.systemd_units[name] = "active"
+            return CommandResult(command=command, returncode=0)
+        if action == "disable":
+            for name in arguments[1:]:
+                if not name.startswith("--"):
+                    self.systemd_units[name] = "inactive"
+            return CommandResult(command=command, returncode=0)
+        if action in {"restart", "try-restart"}:
+            for name in arguments[1:]:
+                if not name.startswith("--") and (
+                    action == "restart" or self.systemd_units.get(name) == "active"
+                ):
+                    # systemctl starts an inactive unit on restart; try-restart
+                    # only touches one that is already active.
+                    self.systemd_units[name] = "active"
+            return CommandResult(command=command, returncode=0)
         return CommandResult(command=command, returncode=0)
 
     def _userdel(self, command: Command) -> CommandResult:

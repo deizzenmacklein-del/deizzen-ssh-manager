@@ -1,10 +1,11 @@
 # DEIZZEN architecture
 
-The current Phase 5 state implements the application foundation, the ORBIT
+The current Phase 6 state implements the application foundation, the ORBIT
 console, real SSH account management, the full account receipt, PAM-enforced
 simultaneous login limits, measured per-account bandwidth and quota enforcement,
-SSH vs SSH-WebSocket transport accounting, and genuine Trojan, VLESS and VMess
-accounts in a real Xray engine with targeted session termination.
+SSH vs SSH-WebSocket transport accounting, genuine Trojan, VLESS and VMess
+accounts in a real Xray engine with targeted session termination, and automatic
+systemd-timer sampling with a daily expiry sweep.
 Everything in this document describes code that exists in
 `src/deizzen`. Features that are planned but not implemented are listed in
 [`PHASED_PLAN.md`](PHASED_PLAN.md), classified row by row in
@@ -95,6 +96,7 @@ result instead of a guessed value:
 | `proxy_sessions.py` | Xray online map, session counts/addresses, shared-address guard and `ss -K` termination |
 | `login_limits.py` | PAM `maxlogins` detection and the managed limits file block |
 | `expiry.py` | Timezone-aware expiry sweep |
+| `scheduler.py` | Systemd unit generation, timer installation, the sampling `flock` and `maintenance_runs` history |
 | `receipt.py` | Account receipts, quick connection field and payloads |
 | `system_monitor.py` | Host measurements with explicit "unavailable" results |
 | `services.py` | systemd unit inspection |
@@ -122,10 +124,38 @@ SQLite in WAL mode, foreign keys enabled, one file per installation.
 | `usage_samples` | One row per collection run; the primary key rejects a replayed sample |
 | `xray_account_map` | Account id to one Xray `email` identity and inbound tag; no credential |
 | `xray_counters` | Last cumulative Xray counters per identity, plus the engine identity |
+| `maintenance_runs` | One row per manual or timer sample/expiry run: source, start, finish, outcome and detail |
 | `schema_migrations` | Applied migration versions |
 
 Migrations are plain SQL with a version number and are applied in a
 transaction, so `deizzen db migrate` is idempotent.
+
+## Scheduled automation
+
+`scheduler.py` generates four units from the configuration rather than keeping
+hand-edited copies:
+
+| Unit | Role |
+| --- | --- |
+| `deizzen-collector.service` | oneshot: `deizzen usage sample --scheduled` |
+| `deizzen-collector.timer` | calendar interval (15s to 1h), `Persistent=true` |
+| `deizzen-expiry.service` | oneshot: `deizzen expire --scheduled` |
+| `deizzen-expiry.timer` | daily at the host-local `maintenance_time`, `Persistent=true` |
+
+The service environment pins the config, state, log and secrets directories used
+at install time. `deizzen schedule install` writes the files atomically, runs
+`systemctl daemon-reload`, enables the two timers, and restores the previous
+files if any step fails. Removal stops and deletes only these four units.
+
+`SamplingLock` takes a non-blocking `flock` under `<state_dir>/run` around every
+SSH+Xray sample, so a dashboard render and the timer cannot both read the same
+baseline. The loser records a `skipped` run. `maintenance_runs` is the durable
+history: a run is written even when measurement is unavailable, and a row left
+`running` for more than 15 minutes is marked failed by the next start.
+
+The daily timer uses the host clock because systemd 249 rejects a named timezone
+in `OnCalendar`. The expiry boundary itself still uses `deizzen.yaml`'s
+`timezone`; [`AUTOMATION.md`](AUTOMATION.md) states the alignment requirement.
 
 ## Status transitions
 
@@ -348,7 +378,7 @@ the build.
 | --- | --- |
 | Real Linux account lifecycle | Amazon Linux 2023 and a real Ubuntu 22.04.5 root filesystem, verified with `getent`, `chage --list`, `getent shadow` and a real SSH login |
 | Login-limit file and PAM-chain check | both Ubuntu releases plus the development machine, with real `sshd` logins; see "Login limits" above |
-| Ubuntu 22.04 / 24.04 | official Ubuntu base images (22.04.5, 24.04.5): full suite on their own Python, `deizzen diagnose`, account lifecycle and PAM enforcement. No systemd, so services, timers and reboot behaviour are unverified |
+| Ubuntu 22.04 / 24.04 | official Ubuntu base images (22.04.5, 24.04.5): full suite on their own Python, `deizzen diagnose`, account lifecycle and PAM enforcement. systemd 249 and 255 validate every generated unit and calendar expression, but the containers are not booted, so timer firing and reboot behaviour remain unverified |
 | Per-account bandwidth and quota enforcement | a real Ubuntu 22.04.5 root filesystem with a real `sshd` and client: byte-exact attribution, an idempotent second sample, and a quota lock that removed the shell, locked the password, terminated the open sessions and refused the next login |
 | Xray integration | Xray 26.11.9 on the development host: validated setup for all three protocols, real clients, distinct StatsService counters, replay, engine restart, quota revocation, targeted session termination and the full lifecycle; see `docs/VERIFICATION.md` |
 | Client connection formats | proxy links exercised with an Xray client; no third-party app or SSH-WebSocket relay. See `docs/CLIENT_COMPATIBILITY.md` |

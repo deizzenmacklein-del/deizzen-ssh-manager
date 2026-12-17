@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-from . import migrations
+from . import migrations, scheduler
 from .config import Config
 from .database import Database
 from .errors import LimitError
@@ -26,6 +26,7 @@ from .login_limits import LoginLimitStore
 from .services import ServiceProbe, ServiceSpec, ServiceState
 from .ssh_manager import resolve_ssh_port
 from .system_monitor import SystemSnapshot
+from .timeutil import format_local, utcnow
 
 
 class CheckStatus(str, Enum):
@@ -275,6 +276,89 @@ def check_bandwidth_measurement() -> Check:
     )
 
 
+def check_sampling_schedule(config: Config, database: Database, probe: ServiceProbe) -> Check:
+    """Is the automatic sampler installed, active and actually recording runs?"""
+    if not config.sampling_enabled:
+        return Check(
+            "Automatic sampling",
+            CheckStatus.WARN,
+            "disabled in the configuration; quotas only change when 'deizzen usage sample' runs",
+        )
+    timer_file = config.paths.systemd_dir / scheduler.COLLECTOR_TIMER
+    if not timer_file.is_file():
+        return Check(
+            "Automatic sampling",
+            CheckStatus.WARN,
+            f"{timer_file} is not installed; run 'deizzen schedule install'",
+        )
+    status = probe.status(ServiceSpec(scheduler.COLLECTOR_TIMER, "automatic usage sampler timer"))
+    if status.state is ServiceState.FAILED:
+        return Check("Automatic sampling", CheckStatus.FAIL, status.detail or "timer failed")
+    if status.state is ServiceState.UNKNOWN:
+        return Check(
+            "Automatic sampling",
+            CheckStatus.UNKNOWN,
+            f"systemd could not be asked about {scheduler.COLLECTOR_TIMER}: {status.detail}",
+        )
+    if status.state is not ServiceState.RUNNING:
+        return Check(
+            "Automatic sampling",
+            CheckStatus.WARN,
+            f"{scheduler.COLLECTOR_TIMER} is {status.state.value}; "
+            "automatic sampling is not running",
+        )
+    if not database.path.exists():
+        return Check(
+            "Automatic sampling",
+            CheckStatus.WARN,
+            "the timer is active but the database does not exist yet",
+        )
+    try:
+        if database.version() < migrations.latest_version():
+            return Check(
+                "Automatic sampling",
+                CheckStatus.WARN,
+                "the timer is active but the database schema is not migrated",
+            )
+        with database.session() as connection:
+            success = scheduler.last_run(
+                connection, scheduler.JOB_USAGE, scheduler.RUN_SUCCESS, source="timer"
+            )
+            failure = scheduler.last_run(
+                connection, scheduler.JOB_USAGE, scheduler.RUN_FAILED, source="timer"
+            )
+    except Exception as exc:  # pragma: no cover - corrupt database path
+        return Check("Automatic sampling", CheckStatus.UNKNOWN, f"run history unreadable: {exc}")
+    if failure is not None and (success is None or failure.started_at > success.started_at):
+        return Check(
+            "Automatic sampling",
+            CheckStatus.WARN,
+            f"the last run failed at {format_local(failure.started_at, config.tz)}: "
+            f"{failure.detail or 'no detail'}",
+        )
+    if success is None:
+        return Check(
+            "Automatic sampling",
+            CheckStatus.WARN,
+            f"{scheduler.COLLECTOR_TIMER} is active but no successful run is recorded yet",
+        )
+    age = (utcnow() - success.started_at).total_seconds()
+    stale_after = config.sampling_interval_seconds * 3 + 300
+    if age > stale_after:
+        return Check(
+            "Automatic sampling",
+            CheckStatus.WARN,
+            f"last successful run was {format_local(success.started_at, config.tz)} "
+            f"(more than {stale_after // 60} minutes ago)",
+        )
+    return Check(
+        "Automatic sampling",
+        CheckStatus.OK,
+        f"{scheduler.COLLECTOR_TIMER} active; last success "
+        f"{format_local(success.started_at, config.tz)}",
+    )
+
+
 def check_disk_space(snapshot: SystemSnapshot) -> Check:
     disk = snapshot.disk
     if disk is None:
@@ -317,6 +401,7 @@ def run_diagnostics(
     checks.extend(check_login_limits(config))
     checks.append(check_required_commands())
     checks.append(check_bandwidth_measurement())
+    checks.append(check_sampling_schedule(config, database, probe))
     checks.append(check_disk_space(snapshot))
     return checks
 

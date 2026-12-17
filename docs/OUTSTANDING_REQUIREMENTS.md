@@ -31,9 +31,9 @@ holds the row-by-row status of the master specification, and
 | --- | --- | --- | --- | --- | --- |
 | ORB-001 | Trojan, VLESS and VMess per-account bandwidth accounting | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 | Real Xray: three clients, distinct counters, replay, restart, quota revocation, targeted session termination; still needs a booted Ubuntu host and third-party clients | A source address shared with another identity is not disconnected; UDP/QUIC cannot be closed this way |
 | ORB-002 | SSH-WS accounting separated from direct SSH | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 5 | Dedicated local sshd listener with direct and WebSocket logins of known size; separate rows and no double count (done on a real host). End-to-end relay test still needed | SSH-WS relay (ORB-007); without a dedicated listener the bytes stay SSH |
-| ORB-003 | Exact quota cutoff instead of sample-time enforcement | `PARTIALLY IMPLEMENTED` | 5 | Controlled saturation measured ~1.008 MiB overshoot at 1 s and ~1 MiB/s; still sampling, not byte-exact | Shaping/accounting mechanism not selected; automatic stable sampler is ORB-004 |
-| ORB-004 | Automatic bandwidth sampling | `NOT IMPLEMENTED` | 6 | Booted Ubuntu: timer, missed run, duplicate run, failure logging, restart | systemd units, installer, booted host |
-| ORB-005 | Reboot recovery of accounting, quotas and timers | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 6, rechecked in 7 | Real reboot on Ubuntu 22.04 and 24.04; ledger, baselines, timer and account states checked | Booted disposable Ubuntu hosts; ORB-004 for the timer |
+| ORB-003 | Exact quota cutoff instead of sample-time enforcement | `PARTIALLY IMPLEMENTED` | 5, overshoot recheck in 7 | Controlled saturation measured ~1.008 MiB overshoot at 1 s and ~1 MiB/s; the collector timer now provides a fixed interval, but the default-interval overshoot is not measured and enforcement is still not byte-exact | Shaping/accounting mechanism not selected; requires a booted host at the documented interval |
+| ORB-004 | Automatic bandwidth sampling | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 6 | Units and installer implemented; `systemd-analyze verify`/`calendar` pass on systemd 249 and 255; a booted host must still observe a timer firing, a missed run catching up and a failure being recorded | Booted Ubuntu 22.04/24.04 host |
+| ORB-005 | Reboot recovery of accounting, quotas and timers | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 6, rechecked in 7 | Real reboot on Ubuntu 22.04 and 24.04; ledger, baselines, timer and account states checked. Recovery code and persistent units exist; a real reboot is not observed | Booted disposable Ubuntu hosts |
 | ORB-006 | Trojan, VLESS and VMess account lifecycle | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 | Real Xray engine: create, suspend, activate, renew, delete, API verification and config rollback | Booted Ubuntu unit and a third-party client connection are still to be checked |
 | ORB-007 | SSH-WS relay and real client connection formats | `NOT IMPLEMENTED` | 4 | Real HTTP Custom client through the relay; payloads marked tested or not | Relay, relay host, Android client |
 | ORB-008 | Welcome message management | `NOT IMPLEMENTED` | 5 | Applied message visible on a real SSH login; client support documented | None beyond the SSH host |
@@ -47,7 +47,7 @@ holds the row-by-row status of the master specification, and
 | ORB-016 | Port conflict detection and safe port changes | `NOT IMPLEMENTED` | 6 | Change a port on a disposable host, keep a recovery session, verify the new listener | The current SSH port is read, but there is no conflict check or safe change workflow |
 | ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | `BLOCKED` | 6 | Definition agreed before any code; then a real protocol test | Scope and protocol definitions are unconfirmed |
 | ORB-018 | Update management | `NOT IMPLEMENTED` | 6 | Stage, apply and roll back an update on a disposable host | No update workflow exists |
-| ORB-019 | Scheduled expiry and health runs | `PARTIALLY IMPLEMENTED` | 6 | Timer fires after reboot; expiry and health results are logged | `deizzen expire` is manual; no timer exists |
+| ORB-019 | Scheduled expiry and health runs | `PARTIALLY IMPLEMENTED` | 6, rechecked in 7 | Timer fires after reboot; expiry and health results are logged | Expiry timer and run records exist; health run is still manual and timer firing after boot is unverified |
 
 The detailed sections below cover the five items that were explicitly carried
 into this register. The remaining rows are the other unfinished requirements from
@@ -159,17 +159,18 @@ cutoff:
 * an open session can transfer more after the sample that saw it below the
   quota and before the sample that locks it;
 * a session that closes between two samples loses its final interval;
-* while sampling is manual there is no fixed interval, so no maximum overshoot
-  in bytes can be claimed at all.
+* when the timer is disabled, `T` is whatever the operator chooses, so no
+  maximum overshoot in bytes can be claimed at all.
 
 **Required investigation and implementation.**
 
 1. Establish a measurable guarantee for the supported sampling interval. For a
    connection running at `R` bytes per second and an interval of `T` seconds,
    the overshoot of an open session is at most `R x T`; a session closing
-   between samples can also lose up to `R x T` after its last sample. With
-   manual sampling `T` is unbounded, so the current guarantee is "at sample
-   time", not a byte limit.
+   between samples can also lose up to `R x T` after its last sample. The
+   collector timer gives a fixed `T` (60 seconds by default), but the overshoot
+   at that interval has not been measured on a booted host; the current
+   guarantee is still "at sample time", not a byte limit.
 2. Evaluate mechanisms that could enforce closer to the byte limit on Linux:
    per-session cgroup accounting with an eBPF drop/count hook, `nftables` quota
    objects, and traffic-control policing by uid or connection. None of these is
@@ -183,11 +184,11 @@ cutoff:
    link rate; report the maximum and median observed overshoot, not a
    theoretical promise.
 
-**Phase and dependencies.** Phase 5. The proxy design in Phase 4 uses the same
-conclusion: removing the engine client is a credential revocation, not a byte
-cutoff. Phase 5 adds a targeted TCP close for a unique address, but the cutoff is
-still at sample time. A stable timer (ORB-004) is needed before a standing
-bounded interval can be claimed; the current manual sampler has no fixed period.
+**Phase and dependencies.** Phase 5, rechecked in Phase 7. The proxy design in
+Phase 4 uses the same conclusion: removing the engine client is a credential
+revocation, not a byte cutoff. The collector timer (ORB-004) now gives a stable
+interval, but the default-interval overshoot still has to be measured on a
+booted host before a bound can be stated.
 
 **Verification.** Saturate a test account past a small quota at a known rate,
 sample at the documented interval, and compare the bytes stored at lock time with
@@ -198,40 +199,52 @@ limitation, not with a claim of exactness.
 
 ## ORB-004 - Automatic bandwidth sampling
 
-**Status:** `NOT IMPLEMENTED`. Sampling is manual (or an operator-installed cron
-entry); there is no DEIZZEN timer.
+**Status:** `IMPLEMENTED BUT NOT FULLY VERIFIED`. The units, installer, run
+records and diagnostics exist and validate on both target systemd versions; no
+booted host has observed the timer fire.
 
-**What exists today.** `deizzen usage sample` is idempotent, records a run key,
-and is safe to call from cron. The dashboard records a server-wide interface
-sample when it is drawn; it does **not** take a per-account usage sample, and a
-drawn screen is not a schedule. No systemd service or timer is installed, no
-missed-run recovery exists, and no failure alert is scheduled.
+**What exists today.** `scheduler.py` generates
+`deizzen-collector.service/.timer` and `deizzen-expiry.service/.timer` from the
+configuration. `deizzen schedule install` writes them atomically, reloads
+systemd and enables both timers; `enable`, `disable`, `interval` and `remove`
+are separate, audited operations. The collector timer uses an exact calendar
+expression for 15s to 1h (default 60s), `Persistent=true`, and a oneshot service
+with a 300-second timeout. The expiry timer runs daily at the configured
+host-local time. The service environment pins the config, state, log and secrets
+directories, so the timer cannot silently open another database.
 
-**Required implementation (Phase 6, explicitly preserved).**
+A non-blocking `flock` serialises every SSH+Xray sample, including dashboard
+renders. A second process records a `skipped` run instead of reading the same
+baseline. Migration 7 adds `maintenance_runs`; every manual and timer run stores
+its source, start, finish, outcome and detail. A run left `running` for more than
+15 minutes is marked failed by the next start, so an interrupted run cannot hide
+forever. A run that finds the previous sample older than two intervals plus one
+minute records the gap in its detail, because closed sessions in that period
+cannot be reconstructed. `deizzen schedule status` shows the timers, next/last
+trigger and run history; `diagnose` warns when sampling is disabled, the timer is
+absent or stalled, or the last run failed.
 
-1. Add a systemd service and timer (or a justified equivalent) that run the
-   sampler on a documented interval.
-2. Use the configured timezone for day and month buckets; schedule in a way that
-   does not shift the accounting period.
-3. Make the unit oneshot and non-overlapping, with a bounded runtime, so a slow
-   run cannot stack up.
-4. Enable persistent scheduling so a missed run is caught up after downtime, and
-   rely on the existing sample key to make a replay harmless.
-5. Log each run and each failure to the application/journal log; expose the last
-   run, last success and last error in diagnostics.
-6. Keep resource use small: one read-only `ss`, one database transaction, no
-   packet capture and no long-running daemon.
-7. Document the interval and its effect on ORB-003's overshoot bound.
+**Verified.** `systemd-analyze verify` accepted all four units and
+`systemd-analyze calendar` accepted every interval on real Ubuntu 22.04.5
+(systemd 249.11) and Ubuntu 24.04.5 (systemd 255.4) root filesystems. Unit tests
+cover install, rollback, disable/enable, interval change, removal without data
+loss, the sampling lock, successful/failed/skipped runs and interrupted-run
+recovery.
 
-**Phase and dependencies.** Phase 6. It needs the systemd unit files, the
-installer (ORB-010) and a booted Ubuntu host for verification.
+**Remaining.**
 
-**Verification.** On booted Ubuntu 22.04 and 24.04: install the timer, confirm it
-fires, stop it across a scheduled time and confirm `Persistent=true` catches up,
-run the sampler twice with the same key and confirm the second run adds nothing,
-force a sampler failure and confirm it is logged, restart the application and
-confirm the schedule and ledger are intact. Until then the documented manual
-command remains `deizzen usage sample` from cron.
+1. On booted Ubuntu 22.04 and 24.04, install the timer and observe it fire.
+2. Stop the timer across a scheduled time and confirm `Persistent=true` runs the
+   missed sample once.
+3. Force a failure and confirm it appears as a failed run in status and
+   diagnostics.
+4. Restart the application and confirm the timer and ledger survive.
+5. Re-measure the ORB-003 overshoot at the documented interval now that the
+   period is fixed.
+
+**Phase and dependencies.** Phase 6; the booted-host checks are ORB-004/ORB-005
+and need disposable Ubuntu hosts. The unit installer does not replace the app
+installer (ORB-010); it only writes DEIZZEN's four units.
 
 ## ORB-005 - Reboot recovery
 
@@ -239,10 +252,12 @@ command remains `deizzen usage sample` from cron.
 application restart is proven; recovery after a real reboot is not.
 
 **What exists today.** Usage is stored in SQLite (`usage_daily`,
-`usage_samples`, `usage_sockets`), the baseline key includes the kernel boot id,
-and separate processes were proven to read the same ledger. The Ubuntu runs were
-userspace chroots without systemd, so no booted host, service start or timer
-resume was observed.
+`usage_samples`, `usage_sockets`, `maintenance_runs`), the baseline key includes
+the kernel boot id, and separate processes were proven to read the same ledger.
+The units are enabled with `Persistent=true`, so systemd starts them after boot
+and catches up a missed calendar run. The run-recovery code marks a crashed run
+failed on the next start. The Ubuntu runs were userspace chroots without systemd,
+so no booted host, service start, timer resume or real reboot was observed.
 
 **Required implementation and verification.**
 
@@ -253,8 +268,8 @@ resume was observed.
 2. Confirm that baselines from the previous boot are not matched to new
    connections. The boot id is already part of the key; verify it in practice and
    confirm a reused 4-tuple is counted from zero rather than from the old total.
-3. Once ORB-004 exists, confirm the timer starts after reboot, a missed run is
-   caught up, and the next sample does not duplicate the last pre-reboot sample.
+3. Confirm the installed timer starts after reboot, a missed run is caught up,
+   and the next sample does not duplicate the last pre-reboot sample.
 4. Confirm quota and expiry state after reboot: an account locked before the
    reboot stays locked, an exhausted quota is still enforced, and an expired
    account is not reactivated by a restart.
@@ -291,7 +306,7 @@ items above do not become the only visible backlog.
 | ORB-016 | Port conflict detection and safe port changes | `NOT IMPLEMENTED` | 6 | Detect the occupied listener, refuse an unsafe change, keep a recovery session, and verify the new listener |
 | ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | `BLOCKED` | 6 | Agree the protocol, authentication and scope first; do not add a menu entry without a real service behind it |
 | ORB-018 | Update management | `NOT IMPLEMENTED` | 6 | Stage, apply and roll back an update with version and health checks |
-| ORB-019 | Scheduled expiry and health runs | `PARTIALLY IMPLEMENTED` | 6 | Install the expiry and health timers, log their results, and catch up after downtime |
+| ORB-019 | Scheduled expiry and health runs | `PARTIALLY IMPLEMENTED` | 6, rechecked in 7 | The expiry timer and its run records exist and are installed with `deizzen schedule install`; the health run is still manual and timer firing after boot is unverified |
 
 ## What this register does not do
 

@@ -16,6 +16,7 @@ import pytest
 
 from deizzen import diagnostics
 from deizzen.config import Config
+from deizzen.database import Database
 from deizzen.login_limits import LoginLimitStore
 from deizzen.system_monitor import (
     DiskInfo,
@@ -179,3 +180,124 @@ def test_bandwidth_measurement_is_ok_as_root(monkeypatch: pytest.MonkeyPatch) ->
     check = diagnostics.check_bandwidth_measurement()
     assert check.status is diagnostics.CheckStatus.OK
     assert "readable as root" in check.detail
+
+
+# --------------------------------------------------------------------------- #
+# Automatic sampling schedule
+# --------------------------------------------------------------------------- #
+
+
+def schedule_config(config: Config, tmp_path: Path, *, enabled: bool = True) -> Config:
+    from dataclasses import replace
+
+    systemd = tmp_path / "systemd"
+    systemd.mkdir()
+    (systemd / "deizzen-collector.timer").write_text("[Timer]\n", encoding="utf-8")
+    return replace(
+        config,
+        sampling_enabled=enabled,
+        paths=replace(config.paths, systemd_dir=systemd),
+    )
+
+
+def test_sampling_schedule_warns_when_disabled(
+    config: Config, database: Database, tmp_path: Path
+) -> None:
+    from deizzen.services import ServiceProbe
+    from tests.conftest import FakeHost
+
+    configured = schedule_config(config, tmp_path, enabled=False)
+    check = diagnostics.check_sampling_schedule(configured, database, ServiceProbe(FakeHost()))
+    assert check.status is diagnostics.CheckStatus.WARN
+    assert "disabled" in check.detail
+
+
+def test_sampling_schedule_warns_when_no_timer_is_installed(
+    config: Config, database: Database, tmp_path: Path
+) -> None:
+    from dataclasses import replace
+
+    from deizzen.services import ServiceProbe
+    from tests.conftest import FakeHost
+
+    configured = replace(
+        config,
+        paths=replace(config.paths, systemd_dir=tmp_path / "missing"),
+    )
+    check = diagnostics.check_sampling_schedule(configured, database, ServiceProbe(FakeHost()))
+    assert check.status is diagnostics.CheckStatus.WARN
+    assert "schedule install" in check.detail
+
+
+def test_sampling_schedule_reports_an_active_timer_without_a_run(
+    config: Config, database: Database, tmp_path: Path
+) -> None:
+    from deizzen.services import ServiceProbe
+    from tests.conftest import FakeHost
+
+    host = FakeHost(systemd_available=True)
+    host.systemd_units["deizzen-collector.timer"] = "active"
+    check = diagnostics.check_sampling_schedule(
+        schedule_config(config, tmp_path), database, ServiceProbe(host)
+    )
+    assert check.status is diagnostics.CheckStatus.WARN
+    assert "no successful run" in check.detail
+
+
+def test_sampling_schedule_is_ok_after_a_recorded_run(
+    config: Config, database: Database, tmp_path: Path
+) -> None:
+    from deizzen import scheduler
+    from deizzen.services import ServiceProbe
+    from deizzen.timeutil import utcnow
+    from tests.conftest import FakeHost
+
+    host = FakeHost(systemd_available=True)
+    host.systemd_units["deizzen-collector.timer"] = "active"
+    with database.session() as connection:
+        run_id = scheduler.start_run(connection, scheduler.JOB_USAGE, utcnow(), source="timer")
+        scheduler.finish_run(connection, run_id, scheduler.RUN_SUCCESS, "measured", utcnow())
+    check = diagnostics.check_sampling_schedule(
+        schedule_config(config, tmp_path), database, ServiceProbe(host)
+    )
+    assert check.status is diagnostics.CheckStatus.OK
+
+
+def test_sampling_schedule_reports_a_failed_last_run(
+    config: Config, database: Database, tmp_path: Path
+) -> None:
+    from deizzen import scheduler
+    from deizzen.services import ServiceProbe
+    from deizzen.timeutil import utcnow
+    from tests.conftest import FakeHost
+
+    host = FakeHost(systemd_available=True)
+    host.systemd_units["deizzen-collector.timer"] = "active"
+    with database.session() as connection:
+        run_id = scheduler.start_run(connection, scheduler.JOB_USAGE, utcnow(), source="timer")
+        scheduler.finish_run(connection, run_id, scheduler.RUN_FAILED, "ss missing", utcnow())
+    check = diagnostics.check_sampling_schedule(
+        schedule_config(config, tmp_path), database, ServiceProbe(host)
+    )
+    assert check.status is diagnostics.CheckStatus.WARN
+    assert "ss missing" in check.detail
+
+
+def test_a_manual_run_does_not_prove_automatic_sampling(
+    config: Config, database: Database, tmp_path: Path
+) -> None:
+    from deizzen import scheduler
+    from deizzen.services import ServiceProbe
+    from deizzen.timeutil import utcnow
+    from tests.conftest import FakeHost
+
+    host = FakeHost(systemd_available=True)
+    host.systemd_units["deizzen-collector.timer"] = "active"
+    with database.session() as connection:
+        run_id = scheduler.start_run(connection, scheduler.JOB_USAGE, utcnow(), source="manual")
+        scheduler.finish_run(connection, run_id, scheduler.RUN_SUCCESS, "measured", utcnow())
+    check = diagnostics.check_sampling_schedule(
+        schedule_config(config, tmp_path), database, ServiceProbe(host)
+    )
+    assert check.status is diagnostics.CheckStatus.WARN
+    assert "no successful run" in check.detail

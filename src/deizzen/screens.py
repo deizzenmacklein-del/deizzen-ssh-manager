@@ -15,13 +15,15 @@ from __future__ import annotations
 import os
 import sys
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
-from . import __version__, console, dashboard, quotas, reports, usage
+from . import __version__, console, dashboard, quotas, reports, scheduler, usage
 from .accounts import AccountRepository
 from .audit import AuditLog, OperationLog
 from .commands import (
     AppContext,
+    automation_report,
     dashboard_data,
     database_info,
     managed_accounts,
@@ -658,9 +660,83 @@ def welcome_screen(
 def maintenance_screen(
     context: AppContext, theme: Theme | None = None, width: int | None = None
 ) -> str:
-    """What the daily maintenance would do, before anything is done."""
+    """Scheduled automation, the expiry queue and the last recorded runs.
+
+    This is the same content as :func:`automation_screen`; the old name is kept
+    because the More Actions menu has always opened it.
+    """
+    return automation_screen(context, theme, width)
+
+
+def automation_screen(
+    context: AppContext, theme: Theme | None = None, width: int | None = None
+) -> str:
+    """Automatic sampling and expiry: configuration, timers and real run records."""
     stream = _theme(theme)
-    context.migrate()
+    report = automation_report(context)
+    schedule = report.schedule
+    collector_state = schedule.collector_timer.state.value
+    expiry_state = schedule.expiry_timer.state.value
+    next_sampling = schedule.collector_clock.next_run or "not scheduled"
+    last_trigger = schedule.collector_clock.last_trigger or "never"
+    next_expiry = schedule.expiry_clock.next_run or "not scheduled"
+    last_expiry_trigger = schedule.expiry_clock.last_trigger or "never"
+
+    sampling_rows = [
+        (
+            "Automatic sampling",
+            stream.value("enabled" if context.config.sampling_enabled else "disabled"),
+        ),
+        ("Interval", scheduler.interval_label(context.config.sampling_interval_seconds)),
+        ("Unit directory", str(schedule.unit_dir)),
+        (
+            "Launcher",
+            f"{schedule.executable} "
+            f"({'present' if Path(schedule.executable).is_file() else 'missing'})",
+        ),
+        (
+            "Unit files",
+            "installed" if schedule.collector_files else "not installed",
+        ),
+        (
+            "Service",
+            f"{schedule.collector_service.state.value} "
+            f"({_first_line(schedule.collector_service.detail)})",
+        ),
+        ("Timer", collector_state),
+        ("Next run", next_sampling),
+        ("Timer last triggered", last_trigger),
+        ("Last successful sample", _moment(report.last_usage_success, context)),
+        ("Last failed sample", _moment(report.last_usage_failure, context)),
+        ("Last ledger sample", _moment(report.last_usage_sample, context)),
+        ("Samples recorded", str(report.usage_sample_count)),
+    ]
+    expiry_rows = [
+        (
+            "Daily sweep time",
+            f"{context.config.maintenance_time} host local time "
+            f"(expiry boundary uses {context.config.timezone})",
+        ),
+        (
+            "Unit files",
+            "installed" if schedule.expiry_files else "not installed",
+        ),
+        (
+            "Service",
+            f"{schedule.expiry_service.state.value} "
+            f"({_first_line(schedule.expiry_service.detail)})",
+        ),
+        ("Timer", expiry_state),
+        ("Next run", next_expiry),
+        ("Timer last triggered", last_expiry_trigger),
+        ("Last successful sweep", _moment(report.last_expiry_success, context)),
+        ("Last failed sweep", _moment(report.last_expiry_failure, context)),
+    ]
+    blocks = [
+        "\n".join(console.panel("AUTOMATIC SAMPLING", sampling_rows, stream, _width(width))),
+        "\n".join(console.panel("SCHEDULED EXPIRY", expiry_rows, stream, _width(width))),
+    ]
+
     accounts = managed_accounts(context)
     due = [
         account
@@ -677,29 +753,15 @@ def maintenance_screen(
         ),
         key=lambda account: account.expires_on or today,
     )[:5]
-    rows = [[account.username, account.status.value, _expiry_text(account)] for account in due]
-    upcoming = [[account.username, account.status.value, _expiry_text(account)] for account in soon]
-    blocks = [
-        "\n".join(
-            console.panel(
-                "EXPIRY SCHEDULER",
-                [
-                    ("Accounts examined", stream.value(str(len(accounts)))),
-                    ("Expired but still active", stream.value(str(len(due)))),
-                    ("Scheduled timer", "not installed in this release"),
-                    ("Safe to repeat", "yes - a second run changes nothing"),
-                ],
-                stream,
-                _width(width),
-            )
-        )
-    ]
-    if rows:
+    if due:
         blocks.append(
             "\n".join(
                 console.table(
                     ["Account", "Status", "Expired on"],
-                    rows,
+                    [
+                        [account.username, account.status.value, _expiry_text(account)]
+                        for account in due
+                    ],
                     stream,
                     _width(width),
                     title="DUE FOR REVOCATION NOW",
@@ -717,27 +779,78 @@ def maintenance_screen(
                 )
             )
         )
-    if upcoming:
+    if soon:
         blocks.append(
             "\n".join(
                 console.table(
                     ["Account", "Status", "Expires on"],
-                    upcoming,
+                    [
+                        [account.username, account.status.value, _expiry_text(account)]
+                        for account in soon
+                    ],
                     stream,
                     _width(width),
                     title="NEXT EXPIRIES",
                 )
             )
         )
+
+    runs = sorted(
+        (*report.usage_runs, *report.expiry_runs),
+        key=lambda run: (run.started_at, run.id),
+        reverse=True,
+    )[:12]
+    blocks.append(
+        "\n".join(
+            console.table(
+                ["Started", "Job", "Source", "Result", "Detail"],
+                [
+                    [
+                        format_local(run.started_at, context.config.tz),
+                        run.job,
+                        run.source,
+                        run.outcome,
+                        run.detail.replace("\n", " ")[:80],
+                    ]
+                    for run in runs
+                ],
+                stream,
+                _width(width),
+                title="RECENT SCHEDULED RUNS",
+                notes=[
+                    stream.dim(
+                        "One row per maintenance run. A run with no measurement is recorded "
+                        "as failed or skipped instead of being shown as a zero."
+                    )
+                ],
+            )
+        )
+    )
     blocks.append(
         "\n".join(
             console.boxed(
-                "SCHEDULING",
+                "SCHEDULING CONTROLS",
                 [
-                    "The daily timer is part of a later phase. Until then, run the sweep "
-                    "with 'deizzen expire', or answer yes to the prompt after this screen.",
+                    "Install or refresh the timers : More Actions -> SCHEDULED MAINTENANCE -> "
+                    "INSTALL / UPDATE TIMERS, or 'deizzen schedule install'.",
+                    "Enable or disable sampling    : 'deizzen schedule enable' / 'disable'.",
+                    "Change the interval           : 'deizzen schedule interval 5m'.",
+                    "Run a sample now              : 'deizzen usage sample'.",
+                    "Run the expiry sweep now      : 'deizzen expire'.",
+                    "",
                     stream.dim(
-                        "The sweep revokes access on the host and is verified account by account."
+                        "Persistent=true means a missed calendar run is caught up after the "
+                        "host was off. A replayed sample adds nothing because the byte "
+                        "baselines are stored; an interrupted run is marked failed on the "
+                        "next start."
+                    ),
+                    stream.dim(
+                        "The service is a oneshot, so 'stopped' between runs is normal; the "
+                        "timer is the component that must be running."
+                    ),
+                    stream.dim(
+                        "The timer is the only automatic scheduler DEIZZEN installs. Do not "
+                        "also add a cron entry for the same command."
                     ),
                 ],
                 stream,
@@ -746,6 +859,69 @@ def maintenance_screen(
         )
     )
     return "\n\n".join(blocks)
+
+
+def sampling_history_screen(
+    context: AppContext, theme: Theme | None = None, width: int | None = None
+) -> str:
+    """Recorded sampling runs, including runs that measured nothing."""
+    stream = _theme(theme)
+    report = automation_report(context)
+    rows = [
+        [
+            format_local(run.started_at, context.config.tz),
+            run.source,
+            run.outcome,
+            run.detail.replace("\n", " ")[:120],
+        ]
+        for run in report.usage_runs
+    ]
+    blocks = [
+        "\n".join(
+            console.panel(
+                "SAMPLING HISTORY",
+                [
+                    ("Runs retained", str(len(report.usage_runs))),
+                    ("Last successful sample", _moment(report.last_usage_success, context)),
+                    ("Last failed sample", _moment(report.last_usage_failure, context)),
+                    ("Last ledger sample", _moment(report.last_usage_sample, context)),
+                    ("Ledger samples recorded", str(report.usage_sample_count)),
+                    (
+                        "Interval",
+                        scheduler.interval_label(context.config.sampling_interval_seconds),
+                    ),
+                ],
+                stream,
+                _width(width),
+            )
+        )
+    ]
+    blocks.append(
+        "\n".join(
+            console.table(
+                ["Started", "Source", "Result", "Detail"],
+                rows,
+                stream,
+                _width(width),
+                title="RECENT USAGE SAMPLING RUNS",
+                notes=[
+                    stream.dim(
+                        "A timer run has source 'timer'; a menu or command run has 'manual'. "
+                        "The detail keeps the measurement or failure reason."
+                    )
+                ],
+            )
+        )
+    )
+    return "\n\n".join(blocks)
+
+
+def _first_line(value: str) -> str:
+    return value.splitlines()[0] if value.strip() else "no detail"
+
+
+def _moment(value: datetime | None, context: AppContext) -> str:
+    return format_local(value, context.config.tz) if value else "never"
 
 
 def database_screen(
@@ -907,7 +1083,7 @@ def version_screen(
                 ("DEIZZEN ORBIT", stream.value(__version__)),
                 (
                     "Release phase",
-                    "Phase 5 - SSH-WS accounting, quota enforcement and proxy sessions",
+                    "Phase 6 - automatic sampling, systemd timers and recovery",
                 ),
                 (
                     "Python",

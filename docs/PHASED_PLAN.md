@@ -93,7 +93,7 @@ view by phase.
 | ORB-003 | Exact quota cutoff investigation and measurement | 5, measured; still partial |
 | ORB-008 | Welcome message management | 5 |
 | ORB-013 | Proxy session monitoring, forced disconnect and connection limits | 5, partial: monitoring/disconnect done, limits unsupported |
-| ORB-004 | Automatic sampling timer | 6 |
+| ORB-004 | Automatic sampling timer | 6, units implemented; booted timer check in 7 |
 | ORB-005 | Reboot recovery verification | 6, rechecked in 7 |
 | ORB-009 | DNS check after a domain change | 6 |
 | ORB-010 | Installer, OS preflight, dependency checks and the domain prompt | 6 |
@@ -102,7 +102,7 @@ view by phase.
 | ORB-016 | Port conflict detection and safe port changes | 6 |
 | ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | 6, blocked on definition |
 | ORB-018 | Update management | 6 |
-| ORB-019 | Scheduled expiry and health runs | 6 |
+| ORB-019 | Scheduled expiry and health runs | 6, expiry timer implemented; health run open |
 
 The duplicate relay row and stale phase numbers from the previous version are
 gone; every open row above has an ID.
@@ -237,12 +237,24 @@ ORB-013 observes and disconnects real proxy sessions without touching unrelated
 accounts; its per-account connection limit remains unsupported. ORB-008
 (welcome-message management) was not part of this delivery and stays open.
 
-### Phase 6 - Automation and administration
+### Phase 6 - Automation and administration (delivered in part)
 
 Scope: the automatic sampler and scheduled expiry/health runs, reboot recovery,
 the installer with OS preflight and domain prompt, the DNS check after a domain
 change, backup and restore, administrator authentication and permissions, safe
 port changes, update management, and the optional integrations.
+
+Delivered in this change: the generated collector and expiry units, the safe
+installer, the sampling lock, `maintenance_runs`, schedule status and diagnostics,
+and the daily expiry timer. `systemd-analyze verify`/`calendar` pass on the
+target systemd 249 and 255; the 724-test suite passes on Python 3.10 and 3.12,
+including real Ubuntu 22.04.5 and 24.04.5 userspaces.
+
+Still open: observing the timer fire and catch up a missed run on a booted host
+(ORB-004), the reboot matrix (ORB-005), a scheduled health command, the installer
+with the domain prompt (ORB-010), backup/restore (ORB-011), administrator
+authentication (ORB-012), DNS verification (ORB-009), safe port changes
+(ORB-016), updates (ORB-018) and the optional integrations (ORB-017).
 
 Exit criteria: automatic sampling runs on a timer and catches up a missed run
 (ORB-004); the timer fires after reboot and the reboot matrix passes on Ubuntu

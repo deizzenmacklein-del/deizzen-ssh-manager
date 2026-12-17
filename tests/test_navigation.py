@@ -25,7 +25,7 @@ def test_more_actions_is_a_letter_shortcut_included_in_the_main_menu() -> None:
 
 
 def test_back_is_a_letter_and_never_numbered() -> None:
-    for menu in (navigation.SSH_MENU, navigation.MORE_ACTIONS_MENU):
+    for menu in (navigation.SSH_MENU, navigation.MORE_ACTIONS_MENU, navigation.MAINTENANCE_MENU):
         back = menu[-1]
         assert back.action == "back"
         assert back.numbered is False
@@ -34,14 +34,24 @@ def test_back_is_a_letter_and_never_numbered() -> None:
 
 
 def test_no_menu_spends_a_number_on_navigation() -> None:
-    for menu in (navigation.MAIN_MENU, navigation.SSH_MENU, navigation.MORE_ACTIONS_MENU):
+    for menu in (
+        navigation.MAIN_MENU,
+        navigation.SSH_MENU,
+        navigation.MORE_ACTIONS_MENU,
+        navigation.MAINTENANCE_MENU,
+    ):
         for option in menu:
             if option.numbered:
                 assert option.action != "back"
 
 
 def test_keys_are_unique_inside_each_menu() -> None:
-    for menu in (navigation.MAIN_MENU, navigation.SSH_MENU, navigation.MORE_ACTIONS_MENU):
+    for menu in (
+        navigation.MAIN_MENU,
+        navigation.SSH_MENU,
+        navigation.MORE_ACTIONS_MENU,
+        navigation.MAINTENANCE_MENU,
+    ):
         keys = [option.key for option in menu]
         assert len(keys) == len(set(keys))
 
@@ -76,6 +86,21 @@ def test_more_actions_covers_the_additional_administration_topics() -> None:
         "backup",
         "diagnostics",
         "version",
+    } <= actions
+
+
+def test_maintenance_menu_covers_the_automation_controls() -> None:
+    actions = {option.action for option in navigation.MAINTENANCE_MENU}
+    assert {
+        "automation.status",
+        "automation.enable",
+        "automation.disable",
+        "automation.interval",
+        "automation.sample",
+        "automation.history",
+        "automation.install",
+        "automation.remove",
+        "automation.expire",
     } <= actions
 
 

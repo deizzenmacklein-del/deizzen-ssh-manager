@@ -7,12 +7,12 @@ themselves with real provisioning against a fake machine, so behaviour such as
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
-from deizzen import commands, migrations
+from deizzen import commands, migrations, scheduler
 from deizzen.config import Config
 from deizzen.models import AccountStatus
 from deizzen.paths import Paths
@@ -301,6 +301,93 @@ def test_collect_usage_records_the_attributed_traffic(
     assert original.get_account("alice").used_bytes == 2500
 
 
+def test_collect_usage_records_a_successful_run(context: commands.AppContext) -> None:
+    commands.create_ssh_account(context, "alice", PASSWORD, "30d", "10G")
+    commands.collect_usage(context, enforce=False)
+    with context.database.session() as connection:
+        run = scheduler.last_run(connection, scheduler.JOB_USAGE, scheduler.RUN_SUCCESS)
+    assert run is not None
+    assert run.source == "manual"
+
+
+def test_collect_usage_records_a_failed_run(
+    context: commands.AppContext, fake_host: FakeHost
+) -> None:
+    fake_host.ss_missing = True
+    commands.collect_usage(context, enforce=False)
+    with context.database.session() as connection:
+        run = scheduler.last_run(connection, scheduler.JOB_USAGE, scheduler.RUN_FAILED)
+    assert run is not None
+    assert "ss: not found" in run.detail
+
+
+def test_a_concurrent_sampler_is_skipped_not_double_counted(
+    context: commands.AppContext,
+) -> None:
+    lock = scheduler.SamplingLock(context.config.paths.state_dir)
+    with lock.hold() as acquired:
+        assert acquired
+        run = commands.collect_usage(context, enforce=False)
+    assert run.busy is True
+    assert "already in progress" in run.detail
+    with context.database.session() as connection:
+        skipped = scheduler.last_run(connection, scheduler.JOB_USAGE, scheduler.RUN_SKIPPED)
+    assert skipped is not None
+
+
+def test_schedule_install_enable_interval_and_disable(
+    context: commands.AppContext, fake_host: FakeHost, tmp_path: Path
+) -> None:
+    from dataclasses import replace
+
+    fake_host.systemd_available = True
+    context.config = replace(
+        context.config,
+        paths=replace(context.config.paths, systemd_dir=tmp_path / "systemd"),
+    )
+    text = commands.schedule_install(context)
+    assert "Installed unit files" in text
+    assert (tmp_path / "systemd" / scheduler.COLLECTOR_TIMER).is_file()
+
+    configured = context.config
+    assert configured.sampling_enabled is True
+
+    text = commands.schedule_set_interval(context, "5m")
+    assert "5 minutes" in text
+    assert context.config.sampling_interval_seconds == 300
+    timer_text = (tmp_path / "systemd" / scheduler.COLLECTOR_TIMER).read_text(encoding="utf-8")
+    assert "OnCalendar=*-*-* *:0/5:00" in timer_text
+
+    text = commands.schedule_set_enabled(context, False)
+    assert "disabled" in text
+    assert context.config.sampling_enabled is False
+    assert fake_host.systemd_units[scheduler.COLLECTOR_TIMER] == "inactive"
+
+    text = commands.schedule_set_enabled(context, True)
+    assert "enabled" in text
+    assert context.config.sampling_enabled is True
+    assert fake_host.systemd_units[scheduler.COLLECTOR_TIMER] == "active"
+
+
+def test_removing_the_timers_keeps_the_database(
+    context: commands.AppContext, fake_host: FakeHost, tmp_path: Path
+) -> None:
+    from dataclasses import replace
+
+    fake_host.systemd_available = True
+    context.config = replace(
+        context.config,
+        paths=replace(context.config.paths, systemd_dir=tmp_path / "systemd"),
+    )
+    context.migrate()
+    commands.schedule_install(context)
+    database_path = context.database.path
+    commands.schedule_remove(context)
+    assert not (tmp_path / "systemd" / scheduler.COLLECTOR_TIMER).exists()
+    assert database_path.is_file()
+    assert context.database.quick_check() == "ok"
+
+
 def test_collect_usage_reports_a_missing_measurement_source(
     context: commands.AppContext, fake_host: FakeHost
 ) -> None:
@@ -457,3 +544,70 @@ def test_collect_usage_migrates_a_fresh_database_before_reading_the_ledger(
     run = commands.collect_usage(context, enforce=False)
     assert run.sample is not None
     assert context.database.version() == migrations.latest_version()
+
+
+def test_expiry_sweep_records_a_scheduled_run(context: commands.AppContext) -> None:
+    commands.run_expiry_sweep(context, trigger="timer")
+    with context.database.session() as connection:
+        run = scheduler.last_run(connection, scheduler.JOB_EXPIRY, scheduler.RUN_SUCCESS)
+    assert run is not None
+    assert run.source == "timer"
+
+
+def test_a_dry_run_schedule_change_writes_no_config(
+    context: commands.AppContext, tmp_path: Path
+) -> None:
+    from dataclasses import replace
+
+    context.config = replace(
+        context.config,
+        paths=replace(context.config.paths, systemd_dir=tmp_path / "systemd"),
+    )
+    config_path = context.config.paths.config_file
+    before = config_path.read_text(encoding="utf-8")
+    context.dry_run_override = True
+    commands.schedule_set_enabled(context, False)
+    commands.schedule_set_interval(context, "5m")
+    assert config_path.read_text(encoding="utf-8") == before
+    assert not (tmp_path / "systemd").exists()
+
+
+def test_collect_usage_records_a_measurement_gap(context: commands.AppContext) -> None:
+    from deizzen.timeutil import format_timestamp
+
+    context.migrate()
+    previous = NOW - timedelta(days=1)
+    with context.database.session() as connection:
+        connection.execute(
+            "INSERT INTO usage_samples (sample_key, sampled_at, source) VALUES (?, ?, 'ss')",
+            ("old-sample", format_timestamp(previous)),
+        )
+    run = commands.collect_usage(context, enforce=False)
+    assert "measurement gap" in run.summary()
+    with context.database.session() as connection:
+        record = scheduler.last_run(connection, scheduler.JOB_USAGE)
+    assert record is not None
+    assert "measurement gap" in record.detail
+
+
+def test_changing_the_interval_does_not_reactivate_disabled_sampling(
+    context: commands.AppContext, fake_host: FakeHost, tmp_path: Path
+) -> None:
+    from dataclasses import replace
+
+    fake_host.systemd_available = True
+    context.config = replace(
+        context.config,
+        sampling_enabled=False,
+        paths=replace(context.config.paths, systemd_dir=tmp_path / "systemd"),
+    )
+    commands.schedule_install(context)
+    assert fake_host.systemd_units[scheduler.COLLECTOR_TIMER] == "inactive"
+
+    message = commands.schedule_set_interval(context, "5m")
+
+    assert "remains disabled" in message
+    assert context.config.sampling_enabled is False
+    assert fake_host.systemd_units[scheduler.COLLECTOR_TIMER] == "inactive"
+    timer_text = (tmp_path / "systemd" / scheduler.COLLECTOR_TIMER).read_text(encoding="utf-8")
+    assert "OnCalendar=*-*-* *:0/5:00" in timer_text

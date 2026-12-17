@@ -10,11 +10,11 @@ import getpass
 import os
 import sys
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from functools import partial
 from pathlib import Path
 
-from . import console, migrations, protocols, quotas, usage
+from . import console, migrations, protocols, quotas, scheduler, usage
 from .accounts import XrayAccountMapRepository
 from .audit import AuditLog, OperationLog
 from .config import Config
@@ -29,6 +29,7 @@ from .diagnostics import (
 )
 from .errors import DeizzenError, PrivilegeError, ValidationError
 from .expiry import expire_due, expire_proxy_due, merge_reports
+from .logsetup import get_logger
 from .models import Account, AccountStatus, Protocol
 from .protocols import PortReading, ProtocolKey, ProtocolStatus
 from .provisioning import SshAccountService
@@ -57,7 +58,7 @@ from .system_monitor import (
     external_interfaces,
     primary_ip,
 )
-from .timeutil import format_local, parse_timestamp, utcnow
+from .timeutil import format_local, human_duration, parse_timestamp, utcnow
 from .traffic import TrafficSummary, record_sample
 from .traffic import summarise as summarise_traffic
 from .usage import SampleOutcome, UsageOverview
@@ -70,6 +71,8 @@ from .validation import (
     validate_domain,
 )
 from .xray import PROXY_PROTOCOLS, XrayEngine, XrayStatus
+
+log = get_logger("commands")
 
 
 def resolve_actor() -> str:
@@ -794,24 +797,63 @@ def set_connection_limit(context: AppContext, username: str, limit: str | int | 
     return account
 
 
-def run_expiry_sweep(context: AppContext) -> str:
+def run_expiry_sweep(context: AppContext, trigger: str = "manual") -> str:
+    """Revoke every due account and record the run, including a failure.
+
+    The sweep itself is idempotent; this wrapper only adds the run record that
+    lets the schedule screen distinguish a successful daily run from one that
+    never reported a result.
+    """
     context.require_privileges()
     context.migrate()
-    report = expire_due(context.service(), now=context.now, tz=context.config.tz)
-    report = merge_reports(
-        report,
-        expire_proxy_due(context.proxy_service(), now=context.now, tz=context.config.tz),
-    )
-    if context.dry_run:
-        # Nothing was changed on the host, so the report must not claim it was.
-        lines = [f"Expiry sweep (dry run, nothing changed): {report.summary()}"]
-        lines.extend(f"  would revoke {username}" for username in report.expired)
-    else:
-        lines = [f"Expiry sweep: {report.summary()}"]
-        lines.extend(f"  revoked {username}" for username in report.expired)
-    for failure in report.failures:
-        lines.append(f"  FAILED {failure.username}: {failure.reason}")
-    return "\n".join(lines)
+    run_id = None
+    if not context.dry_run:
+        with context.database.session() as connection:
+            run_id = scheduler.start_run(
+                connection, scheduler.JOB_EXPIRY, context.now, source=trigger
+            )
+    try:
+        report = expire_due(context.service(), now=context.now, tz=context.config.tz)
+        report = merge_reports(
+            report,
+            expire_proxy_due(context.proxy_service(), now=context.now, tz=context.config.tz),
+        )
+        if context.dry_run:
+            # Nothing was changed on the host, so the report must not claim it was.
+            lines = [f"Expiry sweep (dry run, nothing changed): {report.summary()}"]
+            lines.extend(f"  would revoke {username}" for username in report.expired)
+        else:
+            lines = [f"Expiry sweep: {report.summary()}"]
+            lines.extend(f"  revoked {username}" for username in report.expired)
+        for failure in report.failures:
+            lines.append(f"  FAILED {failure.username}: {failure.reason}")
+        text = "\n".join(lines)
+        if run_id is not None:
+            detail = report.summary()
+            if report.failures:
+                detail += " | " + "; ".join(
+                    f"{failure.username}: {failure.reason}" for failure in report.failures
+                )
+            with context.database.session() as connection:
+                scheduler.finish_run(
+                    connection,
+                    run_id,
+                    scheduler.RUN_SUCCESS if report.ok else scheduler.RUN_FAILED,
+                    detail,
+                    context.now,
+                )
+        return text
+    except Exception as exc:
+        if run_id is not None:
+            with context.database.session() as connection:
+                scheduler.finish_run(
+                    connection,
+                    run_id,
+                    scheduler.RUN_FAILED,
+                    f"expiry sweep failed: {exc}",
+                    context.now,
+                )
+        raise
 
 
 # --------------------------------------------------------------------------- #
@@ -834,11 +876,18 @@ class UsageRun:
     quotas: quotas.QuotaReport | None = None
     #: A dry run measures and records, but no account is changed.
     dry_run: bool = False
+    #: Another sampler held the process lock, so this run recorded nothing.
+    busy: bool = False
+    #: A gap in the run history that this run cannot reconstruct.
+    gap: str = ""
 
     def summary(self) -> str:
         if not self.available and (self.xray is None or not self.xray.available):
-            return f"Usage sampling unavailable: {self.detail}"
+            text = f"Usage sampling unavailable: {self.detail}"
+            return f"{text}\n  {self.gap}" if self.gap else text
         lines: list[str] = []
+        if self.gap:
+            lines.append(f"  {self.gap}")
         if not self.available:
             lines.append(f"SSH usage unavailable: {self.detail}")
         elif self.sample is None:
@@ -946,7 +995,27 @@ def sample_proxy_usage(context: AppContext) -> XrayUsageOutcome:
 
 
 def sample_all_usage(context: AppContext) -> UsageRun:
-    """Measure SSH and Xray in one run, keeping each failure separate."""
+    """Measure SSH and Xray in one run, keeping each failure separate.
+
+    A process lock serialises this against another DEIZZEN process. systemd will
+    not start a second copy of an active oneshot service, but the dashboard and
+    a manual command can overlap the timer; without the lock both could read the
+    same baseline and count the same bytes twice.
+    """
+    lock = scheduler.SamplingLock(context.config.paths.state_dir)
+    with lock.hold() as acquired:
+        if not acquired:
+            return UsageRun(
+                sampled_at=context.now,
+                available=False,
+                busy=True,
+                detail="another usage sampling run is already in progress; nothing was recorded",
+                dry_run=context.dry_run,
+            )
+        return _sample_all_usage(context)
+
+
+def _sample_all_usage(context: AppContext) -> UsageRun:
     run = sample_usage(context)
     return replace(run, xray=sample_proxy_usage(context))
 
@@ -989,36 +1058,284 @@ def usage_overview(
         )
 
 
-def collect_usage(context: AppContext, enforce: bool = True) -> UsageRun:
+def collect_usage(context: AppContext, enforce: bool = True, trigger: str = "manual") -> UsageRun:
     """Measure per-account traffic, record it, then enforce quotas.
 
     Safe to repeat: the byte baselines make a second run add nothing that was
     already counted, and an account that is already locked for its quota is
-    reported rather than touched again.
+    reported rather than touched again. Each non-dry run is also recorded in
+    ``maintenance_runs`` so the schedule screen can show a real last success and
+    last failure, including a run that could not measure anything.
     """
     if enforce:
         context.require_privileges()
     context.migrate()
+    run_id = None
+    if not context.dry_run:
+        with context.database.session() as connection:
+            run_id = scheduler.start_run(
+                connection, scheduler.JOB_USAGE, context.now, source=trigger
+            )
+    try:
+        with context.database.session() as connection:
+            previous_sample = usage.last_sample(connection)
+        gap = ""
+        if previous_sample is not None:
+            elapsed = context.now - previous_sample
+            threshold = timedelta(seconds=context.config.sampling_interval_seconds * 2 + 60)
+            if elapsed > threshold:
+                gap = (
+                    f"measurement gap of {human_duration(elapsed)} since the last recorded "
+                    "sample; traffic from closed connections in that gap cannot be reconstructed"
+                )
+        run = sample_all_usage(context)
+        if gap:
+            run = replace(run, gap=gap)
+        if run.busy:
+            _finish_usage_run(context, run_id, scheduler.RUN_SKIPPED, run.summary())
+            return run
+        measured = run.available or (run.xray is not None and run.xray.available)
+        if not measured or not enforce:
+            _finish_usage_run(
+                context,
+                run_id,
+                scheduler.RUN_SUCCESS if measured else scheduler.RUN_FAILED,
+                run.summary(),
+            )
+            return run
+        # The accounts are read *after* the sample: the quota reading has to include
+        # the traffic this run just recorded, or enforcement would lag a whole cycle.
+        accounts = managed_accounts(context)
+        overview = usage_overview(context, record=False, accounts=accounts)
+        report = quotas.enforce(
+            accounts,
+            overview,
+            _AccountQuotaEnforcer(context),
+            warn_percent=context.config.quota_warn_percent,
+            alert_percent=context.config.quota_alert_percent,
+            enabled=context.config.quota_enforcement,
+            sampled_at=run.sampled_at,
+            previous_sample_at=previous_sample,
+        )
+        result = replace(run, quotas=report)
+        _finish_usage_run(context, run_id, _usage_outcome(context, result), result.summary())
+        return result
+    except Exception as exc:
+        _finish_usage_run(context, run_id, scheduler.RUN_FAILED, f"usage sample failed: {exc}")
+        raise
+
+
+def _usage_outcome(context: AppContext, run: UsageRun) -> str:
+    """Whether this run measured every deployed source.
+
+    A missing Xray configuration means the proxy engine is not deployed, not that
+    a running engine failed. When a configuration exists but its API cannot be
+    read, the run is a failure so the next diagnostic does not hide it.
+    """
+    proxy_expected = context.config.xray_config.exists()
+    proxy_failed = proxy_expected and run.xray is not None and not run.xray.available
+    if not run.available or proxy_failed:
+        return scheduler.RUN_FAILED
+    if run.quotas is not None and run.quotas.failures:
+        return scheduler.RUN_FAILED
+    return scheduler.RUN_SUCCESS
+
+
+def _finish_usage_run(context: AppContext, run_id: int | None, outcome: str, detail: str) -> None:
+    if run_id is None or context.dry_run:
+        return
     with context.database.session() as connection:
-        previous_sample = usage.last_sample(connection)
-    run = sample_all_usage(context)
-    if not (run.available or (run.xray is not None and run.xray.available)) or not enforce:
-        return run
-    # The accounts are read *after* the sample: the quota reading has to include
-    # the traffic this run just recorded, or enforcement would lag a whole cycle.
-    accounts = managed_accounts(context)
-    overview = usage_overview(context, record=False, accounts=accounts)
-    report = quotas.enforce(
-        accounts,
-        overview,
-        _AccountQuotaEnforcer(context),
-        warn_percent=context.config.quota_warn_percent,
-        alert_percent=context.config.quota_alert_percent,
-        enabled=context.config.quota_enforcement,
-        sampled_at=run.sampled_at,
-        previous_sample_at=previous_sample,
+        scheduler.finish_run(connection, run_id, outcome, detail, context.now)
+
+
+@dataclass(frozen=True)
+class AutomationReport:
+    """Live schedule state plus the recorded runs behind it."""
+
+    schedule: scheduler.ScheduleStatus
+    usage_runs: tuple[scheduler.ScheduleRun, ...] = ()
+    expiry_runs: tuple[scheduler.ScheduleRun, ...] = ()
+    last_usage_success: datetime | None = None
+    last_usage_failure: datetime | None = None
+    last_expiry_success: datetime | None = None
+    last_expiry_failure: datetime | None = None
+    last_usage_sample: datetime | None = None
+    usage_sample_count: int = 0
+
+
+def automation_report(context: AppContext) -> AutomationReport:
+    """Everything the automation screen needs, without changing the host."""
+    context.migrate()
+    installer = scheduler.ScheduleInstaller(context.config, context.runner)
+    status = installer.status()
+    with context.database.session() as connection:
+        usage_runs = scheduler.recent_runs(connection, scheduler.JOB_USAGE, 10)
+        expiry_runs = scheduler.recent_runs(connection, scheduler.JOB_EXPIRY, 10)
+        usage_success = scheduler.last_run(connection, scheduler.JOB_USAGE, scheduler.RUN_SUCCESS)
+        usage_failure = scheduler.last_run(connection, scheduler.JOB_USAGE, scheduler.RUN_FAILED)
+        expiry_success = scheduler.last_run(connection, scheduler.JOB_EXPIRY, scheduler.RUN_SUCCESS)
+        expiry_failure = scheduler.last_run(connection, scheduler.JOB_EXPIRY, scheduler.RUN_FAILED)
+        last_sample = usage.last_sample(connection)
+        sample_count = int(
+            connection.execute("SELECT COUNT(*) AS total FROM usage_samples").fetchone()["total"]
+        )
+    return AutomationReport(
+        schedule=status,
+        usage_runs=usage_runs,
+        expiry_runs=expiry_runs,
+        last_usage_success=usage_success.started_at if usage_success else None,
+        last_usage_failure=usage_failure.started_at if usage_failure else None,
+        last_expiry_success=expiry_success.started_at if expiry_success else None,
+        last_expiry_failure=expiry_failure.started_at if expiry_failure else None,
+        last_usage_sample=last_sample,
+        usage_sample_count=sample_count,
     )
-    return replace(run, quotas=report)
+
+
+def _schedule_installer(context: AppContext) -> scheduler.ScheduleInstaller:
+    return scheduler.ScheduleInstaller(
+        context.config,
+        context.runner,
+        dry_run=context.dry_run,
+    )
+
+
+def _record_schedule_audit(
+    context: AppContext, action: str, target: str, outcome: str, detail: str
+) -> None:
+    with context.database.session() as connection:
+        AuditLog(connection, context.config.environment).record(
+            actor=context.actor,
+            action=action,
+            target=target,
+            outcome=outcome,
+            detail=detail,
+            when=context.now,
+        )
+
+
+def schedule_install(context: AppContext) -> str:
+    """Write the DEIZZEN-owned units and enable the configured timers."""
+    context.require_privileges()
+    context.migrate()
+    try:
+        result = _schedule_installer(context).install()
+    except DeizzenError as exc:
+        _record_schedule_audit(context, "schedule.install", "systemd", "failed", str(exc))
+        raise
+    _record_schedule_audit(context, "schedule.install", "systemd", "success", result.summary())
+    return result.summary()
+
+
+def schedule_remove(context: AppContext) -> str:
+    """Stop and remove only DEIZZEN's units; the database and accounts stay."""
+    context.require_privileges()
+    context.migrate()
+    try:
+        result = _schedule_installer(context).remove()
+    except DeizzenError as exc:
+        _record_schedule_audit(context, "schedule.remove", "systemd", "failed", str(exc))
+        raise
+    _record_schedule_audit(context, "schedule.remove", "systemd", "success", result.summary())
+    return result.summary()
+
+
+def schedule_set_enabled(context: AppContext, enabled: bool) -> str:
+    """Enable or stop automatic sampling, keeping configuration and timer aligned."""
+    context.require_privileges()
+    context.migrate()
+    previous = context.config.sampling_enabled
+    changed = previous != enabled
+    try:
+        if changed:
+            if not context.dry_run:
+                write_setting(context.config, "sampling_enabled", enabled)
+            context.config = replace(context.config, sampling_enabled=enabled)
+        installer = _schedule_installer(context)
+        result = installer.set_sampling_enabled(enabled)
+    except DeizzenError as exc:
+        if changed and not context.dry_run:
+            try:
+                write_setting(context.config, "sampling_enabled", previous)
+                context.config = replace(context.config, sampling_enabled=previous)
+            except DeizzenError as revert_exc:
+                log.error("could not restore sampling_enabled=%s: %s", previous, revert_exc)
+        _record_schedule_audit(
+            context,
+            "schedule.enable" if enabled else "schedule.disable",
+            scheduler.COLLECTOR_TIMER,
+            "failed",
+            str(exc),
+        )
+        raise
+    _record_schedule_audit(
+        context,
+        "schedule.enable" if enabled else "schedule.disable",
+        scheduler.COLLECTOR_TIMER,
+        "success",
+        result.summary() or ("enabled" if enabled else "disabled"),
+    )
+    state = "enabled" if enabled else "disabled"
+    lines = [f"Automatic sampling is {state}."]
+    if result.summary():
+        lines.append(result.summary())
+    if enabled and not _schedule_installer(context).path_for(scheduler.COLLECTOR_TIMER).is_file():
+        lines.append("The timer is not installed yet; run 'deizzen schedule install'.")
+    return "\n".join(lines)
+
+
+def schedule_set_interval(context: AppContext, value: str | int) -> str:
+    """Change the sampling interval and refresh an installed timer."""
+    context.require_privileges()
+    context.migrate()
+    interval = scheduler.parse_interval(value)
+    previous = context.config.sampling_interval_seconds
+    changed = previous != interval
+    try:
+        if changed:
+            if not context.dry_run:
+                write_setting(context.config, "sampling_interval_seconds", interval)
+            context.config = replace(context.config, sampling_interval_seconds=interval)
+        installer = _schedule_installer(context)
+        installed = installer.path_for(scheduler.COLLECTOR_TIMER).is_file()
+        result = scheduler.InstallResult()
+        if installed:
+            result = installer.install(restart=True)
+    except DeizzenError as exc:
+        if changed and not context.dry_run:
+            try:
+                write_setting(context.config, "sampling_interval_seconds", previous)
+                context.config = replace(context.config, sampling_interval_seconds=previous)
+            except DeizzenError as revert_exc:
+                log.error(
+                    "could not restore sampling_interval_seconds=%s: %s", previous, revert_exc
+                )
+        _record_schedule_audit(
+            context,
+            "schedule.interval",
+            scheduler.COLLECTOR_TIMER,
+            "failed",
+            str(exc),
+        )
+        raise
+    _record_schedule_audit(
+        context,
+        "schedule.interval",
+        scheduler.COLLECTOR_TIMER,
+        "success",
+        f"interval changed from {previous} to {interval} seconds",
+    )
+    lines = [f"Sampling interval is {scheduler.interval_label(interval)}."]
+    if installed:
+        if context.config.sampling_enabled:
+            lines.append("The installed timer was updated and restarted.")
+        else:
+            lines.append("The installed timer was updated; automatic sampling remains disabled.")
+        if result.summary():
+            lines.append(result.summary())
+    else:
+        lines.append("The timer is not installed; run 'deizzen schedule install' to activate it.")
+    return "\n".join(lines)
 
 
 class _AccountQuotaEnforcer:

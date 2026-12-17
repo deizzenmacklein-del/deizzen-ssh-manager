@@ -44,6 +44,10 @@ from .commands import (
     renew_ssh_account,
     reset_account_usage,
     run_expiry_sweep,
+    schedule_install,
+    schedule_remove,
+    schedule_set_enabled,
+    schedule_set_interval,
     set_account_quota,
     set_connection_limit,
     suspend_proxy_account,
@@ -172,7 +176,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     delete.add_argument("--yes", action="store_true", help="do not ask for confirmation")
 
-    subparsers.add_parser("expire", help="revoke access for expired accounts (safe to repeat)")
+    expire = subparsers.add_parser(
+        "expire", help="revoke access for expired accounts (safe to repeat)"
+    )
+    expire.add_argument(
+        "--scheduled",
+        action="store_true",
+        help="record this run as timer-triggered (used by the systemd unit)",
+    )
 
     limits = subparsers.add_parser(
         "limits", help="show or change per-account simultaneous login limits"
@@ -214,6 +225,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="only record the measurement; do not lock accounts over quota",
     )
+    usage_sample.add_argument(
+        "--scheduled",
+        action="store_true",
+        help="record this run as timer-triggered (used by the systemd unit)",
+    )
     usage_set = usage_subparsers.add_parser("set", help="change one account's bandwidth quota")
     usage_set.add_argument("username")
     usage_set.add_argument("quota", help="quota such as 50G, or 'unlimited'")
@@ -226,6 +242,28 @@ def build_parser() -> argparse.ArgumentParser:
     usage_reset.add_argument(
         "--protocol", choices=["ssh", "trojan", "vless", "vmess"], default="ssh"
     )
+
+    schedule = subparsers.add_parser(
+        "schedule", help="inspect, install or change automatic sampling and expiry timers"
+    )
+    schedule_subparsers = schedule.add_subparsers(dest="action", required=True)
+    schedule_subparsers.add_parser("status", help="show timers, settings and recent runs")
+    schedule_subparsers.add_parser(
+        "install", help="write the DEIZZEN systemd units and enable the timers"
+    )
+    schedule_remove_parser = schedule_subparsers.add_parser(
+        "remove", help="stop and remove the DEIZZEN timers, keeping all data"
+    )
+    schedule_remove_parser.add_argument("--yes", action="store_true", help="do not ask")
+    schedule_disable_parser = schedule_subparsers.add_parser(
+        "disable", help="stop automatic sampling"
+    )
+    schedule_disable_parser.add_argument("--yes", action="store_true", help="do not ask")
+    schedule_subparsers.add_parser("enable", help="start automatic sampling")
+    schedule_interval = schedule_subparsers.add_parser(
+        "interval", help="change the sampling interval (15s, 30s, 1m, 5m, 1h)"
+    )
+    schedule_interval.add_argument("interval", help="for example 60, 60s, 5m or 1h")
 
     xray = subparsers.add_parser("xray", help="inspect or set up the Xray engine")
     xray_subparsers = xray.add_subparsers(dest="action", required=True)
@@ -302,7 +340,13 @@ def _dispatch_usage(args: argparse.Namespace, context: AppContext) -> int:
             print(bandwidth_screen(context, width=console.terminal_width()))
         return EXIT_OK
     if action == "sample":
-        print(collect_usage(context, enforce=not args.no_enforce).summary())
+        print(
+            collect_usage(
+                context,
+                enforce=not args.no_enforce,
+                trigger="timer" if getattr(args, "scheduled", False) else "manual",
+            ).summary()
+        )
         if context.dry_run:
             _print_dry_run_notice(context)
         return EXIT_OK
@@ -333,6 +377,45 @@ def _dispatch_usage(args: argparse.Namespace, context: AppContext) -> int:
             print("The account is still suspended; run 'deizzen activate' to restore login.")
         return EXIT_OK
     raise ValidationError(f"unknown usage action {action!r}")
+
+
+def _dispatch_schedule(args: argparse.Namespace, context: AppContext) -> int:
+    from .screens import maintenance_screen
+
+    action = args.action
+    if action == "status":
+        print(maintenance_screen(context, width=console.terminal_width()))
+        return EXIT_OK
+    if action == "install":
+        print(schedule_install(context))
+        return EXIT_OK
+    if action in {"remove", "disable"} and not context.dry_run and not args.yes:
+        question = (
+            "Remove the DEIZZEN timers? Accounts and usage history are kept. [y/N] "
+            if action == "remove"
+            else "Disable automatic sampling? Stored usage is kept. [y/N] "
+        )
+        try:
+            answer = input(question)
+        except EOFError:
+            print("deizzen: no confirmation available; re-run with --yes", file=sys.stderr)
+            return EXIT_ERROR
+        if answer.strip().lower() not in {"y", "yes"}:
+            print("cancelled")
+            return EXIT_ERROR
+    if action == "remove":
+        print(schedule_remove(context))
+        return EXIT_OK
+    if action == "enable":
+        print(schedule_set_enabled(context, True))
+        return EXIT_OK
+    if action == "disable":
+        print(schedule_set_enabled(context, False))
+        return EXIT_OK
+    if action == "interval":
+        print(schedule_set_interval(context, args.interval))
+        return EXIT_OK
+    raise ValidationError(f"unknown schedule action {action!r}")
 
 
 def _dispatch(
@@ -513,10 +596,17 @@ def _dispatch(
         return EXIT_OK
 
     if args.command == "expire":
-        print(run_expiry_sweep(context))
+        print(
+            run_expiry_sweep(
+                context, trigger="timer" if getattr(args, "scheduled", False) else "manual"
+            )
+        )
         if context.dry_run:
             _print_dry_run_notice(context)
         return EXIT_OK
+
+    if args.command == "schedule":
+        return _dispatch_schedule(args, context)
 
     if args.command == "limits":
         if args.username is None:

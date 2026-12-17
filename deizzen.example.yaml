@@ -59,6 +59,18 @@
 # host and its open sessions are ended. Set to false to measure without locking.
 # quota_enforcement: true
 
+# Automatic bandwidth sampling. `deizzen schedule install` writes the systemd
+# timer; these settings decide whether the collector timer is enabled and how
+# often it fires. Allowed intervals: 15, 30, 60, 120, 300, 600, 900, 1800, 3600
+# seconds (15s, 30s, 1m, 2m, 5m, 10m, 15m, 30m, 1h).
+# sampling_enabled: true
+# sampling_interval_seconds: 60
+
+# Host-local time for the daily expiry sweep timer. Keep the host timezone
+# aligned with the `timezone` setting above; the sweep uses that setting for
+# the expiry boundary.
+# maintenance_time: "00:15"
+
 # Xray integration. DEIZZEN does not install Xray; it manages accounts in an
 # engine that is already installed. The API address must stay on loopback.
 # xray_binary: /usr/local/bin/xray

@@ -7,9 +7,9 @@ simultaneous login limits through PAM, measures each account's bandwidth, and
 enforces bandwidth quotas.
 
 The project is built in phases and this document only describes what exists.
-**Phase 5 (SSH-WS transport accounting, quota enforcement and Xray session
-termination) is implemented.** The SSH-WebSocket relay itself, welcome messages,
-the installer, backups and administrator authentication are **not implemented**.
+**Phase 6 (automatic sampling, systemd timers and run recovery) is
+implemented.** The SSH-WebSocket relay itself, welcome messages, the installer,
+backups and administrator authentication are **not implemented**.
 [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) classifies every
 requirement of the master specification, and
 [`docs/OUTSTANDING_REQUIREMENTS.md`](docs/OUTSTANDING_REQUIREMENTS.md) tracks the
@@ -95,6 +95,29 @@ open work by ID so it cannot disappear between phases.
 * [`docs/BANDWIDTH_ACCOUNTING.md`](docs/BANDWIDTH_ACCOUNTING.md) documents the
   sources, attribution, restart handling and known limits.
 
+**Scheduled automation**
+
+* `deizzen schedule install` writes four DEIZZEN-owned systemd units: a collector
+  service/timer that runs `usage sample --scheduled` on a fixed interval, and an
+  expiry service/timer that runs `expire --scheduled` daily. Both use
+  `Persistent=true`, so a run missed while the host was off is caught up.
+* The units pin the application environment, run as root only because account
+  and engine changes require it, and carry `PrivateTmp`, `NoNewPrivileges` and
+  kernel/control-group protections.
+* Only intervals with an exact systemd calendar expression are accepted: 15s,
+  30s, 1m, 2m, 5m, 10m, 15m, 30m and 1h. The default is 1 minute.
+* A non-blocking process lock stops a manual run or dashboard render from
+  overlapping the timer and counting the same bytes twice. The second process
+  records a `skipped` run and leaves the baselines alone.
+* Migration 7 records every manual and timer run in `maintenance_runs` with
+  `success`, `failed`, `skipped` or `running`. A run interrupted for more than
+  15 minutes is marked failed on the next start. `schedule status` shows the
+  timers, last success/failure and recent runs.
+* `deizzen diagnose` warns when sampling is disabled, the timer is missing or
+  stalled, or the last run failed.
+* `deizzen schedule enable|disable|interval|remove` manages the timer without
+  deleting the database or account history.
+
 **Reporting**
 
 * Server-wide traffic is measured from interface counters and stored in a
@@ -106,7 +129,8 @@ open work by ID so it cannot disappear between phases.
 * Protocol status distinguishes `ACTIVE`, `INACTIVE` and `UNKNOWN`, and never
   treats a configuration file as proof that a service runs.
 * `deizzen diagnose` runs the read-only health checks with `ok`, `warn`, `fail`
-  and `unknown` results.
+  and `unknown` results, including whether automatic sampling is installed,
+  active and recording runs.
 * Every administrative action writes an audit row and a JSON audit log line.
 
 ## Requirements
@@ -117,7 +141,9 @@ open work by ID so it cannot disappear between phases.
   into the system interpreter).
 * Timezone data (`tzdata`). `zoneinfo` reads it; a minimal image without it
   cannot resolve the `timezone` setting.
-* Root privileges for account, login-limit and Xray configuration changes.
+* Root privileges for account, login-limit, Xray configuration and timer changes.
+* systemd for automatic sampling and expiry timers. The manual commands work
+  without it; the timer units are only installed by `deizzen schedule install`.
 * For proxy protocols: an Xray binary and an existing configuration. DEIZZEN
   does **not** install Xray, enable a service, or open a firewall port. The
   engine must have a loopback API inbound with `StatsService` and
@@ -127,7 +153,7 @@ open work by ID so it cannot disappear between phases.
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest` (660 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5), 3.10.22 and 3.12.16 |
+| Tests, lint, format, strict typing | `pytest` (724 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5), 3.10.22 and 3.12.16 |
 | Real Linux account lifecycle | create, renew, suspend, activate, password change, connection limit, expiry revocation (twice, second run a no-op), delete with home directory, verified with `getent`, `chage --list` and `getent shadow` on Amazon Linux 2023, and again inside a real Ubuntu 22.04.5 root filesystem |
 | Ubuntu 22.04 LTS | 22.04.5 userspace from the official Ubuntu base image: full test suite green on its Python 3.10.12, `diagnose` reports OS/Python/database/PAM/commands `ok`, account lifecycle run, real SSH login stopped by a limit |
 | Ubuntu 24.04 LTS | 24.04.5 userspace from the official Ubuntu base image: full test suite green on its Python 3.12.3, same `diagnose` result, real SSH login stopped by a limit, limit removal lets the login through |
@@ -139,14 +165,15 @@ open work by ID so it cannot disappear between phases.
 | Proxy quota enforcement | Removing the VLESS client made the next VLESS connection fail; a VMess client on the same engine still connected. An established VLESS session is now closed by targeted `ss -K` when its address is unique to that identity; a shared address is skipped and reported |
 | Real HTTP Custom client | **not tested**: the field shape is documented by independent guides, but no Android client was driven and no SSH-WebSocket relay exists yet (ORB-007) |
 | SSH-WS bandwidth separately | **implemented, not verified through a relay**: a real sshd on a second listener produced separate direct (`1,421,349 B`) and WebSocket (`2,835,321 B`) rows, a replay added zero, and both count against the same account. The relay that would create the WebSocket side is still absent (ORB-002, ORB-007) |
-| Automatic sampling and reboot recovery | **not implemented or verified**: sampling is manual and no booted Ubuntu host was available (ORB-004, ORB-005) |
+| Automatic sampling units | **implemented, not fired**: `schedule install` writes the units; `systemd-analyze verify` accepts every unit and `systemd-analyze calendar` accepts every interval on Ubuntu 22.04.5 (systemd 249) and 24.04.5 (systemd 255). Timer firing, `Persistent` catch-up, service failure recovery and a real reboot still need booted hosts (ORB-004, ORB-005) |
 | Third-party proxy clients | **not tested**: an Xray client is a real protocol client, but no Android/desktop VPN application was driven |
 | Proxy sessions and forced disconnect | **implemented and exercised on a real engine**: session counts and source addresses from the online map, targeted disconnect of one identity; shared addresses are refused. A per-account simultaneous-connection limit remains unsupported (ORB-013) |
 
 DEIZZEN has therefore proven Linux account automation, PAM limits, measured SSH
-bandwidth, and a real Xray lifecycle with measured proxy bandwidth, credential
-revocation and targeted session termination. It has not proven a booted Ubuntu
-host, automatic scheduling, a real SSH-WebSocket relay test, or third-party phone
+bandwidth, a real Xray lifecycle with measured proxy bandwidth and targeted
+session termination, and the syntax and calendar expressions of its systemd
+units on both target Ubuntu releases. It has not proven a booted Ubuntu host,
+timer firing after boot, a real SSH-WebSocket relay test, or third-party phone
 clients.
 Test one real client before handing accounts to customers;
 `docs/CLIENT_COMPATIBILITY.md` states exactly which format is verified and which
@@ -232,6 +259,12 @@ sudo deizzen xray status
 sudo deizzen xray setup vless --restart
 sudo deizzen usage                               # server traffic and every account
 sudo deizzen usage sample                        # measure now, lock over-quota accounts
+sudo deizzen schedule status                    # timers, last runs and next run
+sudo deizzen schedule install                   # install DEIZZEN's systemd units
+sudo deizzen schedule interval 5m               # change the sampling period
+sudo deizzen schedule disable --yes             # stop automatic sampling
+sudo deizzen schedule enable                    # start it again
+sudo deizzen schedule remove --yes              # stop and remove only DEIZZEN's units
 sudo deizzen usage set alice 50G --protocol vless
 sudo deizzen usage reset alice --yes --protocol vless
 sudo deizzen diagnose
@@ -323,6 +356,11 @@ and a `COLLECTION PROBLEMS` panel lists whatever that run could not read.
   `userdel`, so a suspended session's child process cannot block the delete.
 * `usage reset` clears the counters that count against the quota, never the daily
   usage history.
+* Timer installs are idempotent and roll back the previous unit files if systemd
+  rejects a step. Removal stops and deletes only DEIZZEN's four units; account
+  records, usage history and secrets stay.
+* The sampling lock is a non-blocking `flock`; a second sampler records
+  `skipped` and never touches the byte baselines.
 
 ## Development
 
@@ -343,6 +381,8 @@ Documentation:
   operations, failure handling, login limits, Xray integration, bandwidth.
 * [`docs/BANDWIDTH_ACCOUNTING.md`](docs/BANDWIDTH_ACCOUNTING.md) - how traffic is
   measured and attributed, how quotas are enforced, and the known limits.
+* [`docs/AUTOMATION.md`](docs/AUTOMATION.md) - systemd units, intervals, run
+  records, missed-run recovery and reboot behaviour.
 * [`docs/XRAY_INTEGRATION.md`](docs/XRAY_INTEGRATION.md) - engine setup, API,
   identity mapping, config staging and rollback.
 * [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) - every requirement of

@@ -109,13 +109,31 @@ MORE_ACTIONS_MENU: tuple[MenuOption, ...] = (
     MenuOption("3", "SERVER INFORMATION & CONFIGURATION", "more.server", "Host details and state"),
     MenuOption("4", "PROTOCOL & PORT CONFIGURATION", "more.protocols", "Engines and service ports"),
     MenuOption(
-        "5", "SCHEDULED MAINTENANCE & EXPIRY", "more.maintenance", "Daily checks and revocations"
+        "5",
+        "SCHEDULED MAINTENANCE & AUTOMATION",
+        "more.maintenance",
+        "Sampling timer, expiry schedule and run history",
     ),
     MenuOption("6", "SYSTEM & AUDIT LOGS", "more.logs", "Application log and audit trail"),
     MenuOption("7", "DATABASE MANAGEMENT", "more.database", "Schema status and integrity"),
     MenuOption("8", "BACKUP & RESTORE", "backup", "Protect and restore DEIZZEN data"),
     MenuOption("9", "APPLICATION DIAGNOSTICS", "diagnostics", "Read-only health checks"),
     MenuOption("10", "VERSION INFORMATION", "version", "Version, runtime and updates"),
+    BACK,
+)
+
+#: Automation controls live below More Actions so the daily dashboard stays a
+#: dashboard. Every entry calls the same command as the CLI.
+MAINTENANCE_MENU: tuple[MenuOption, ...] = (
+    MenuOption("1", "AUTOMATION STATUS", "automation.status", "Timers, last runs and expiry queue"),
+    MenuOption("2", "ENABLE AUTOMATIC SAMPLING", "automation.enable"),
+    MenuOption("3", "DISABLE AUTOMATIC SAMPLING", "automation.disable", "Stops the sampler timer"),
+    MenuOption("4", "CHANGE SAMPLING INTERVAL", "automation.interval"),
+    MenuOption("5", "RUN SAMPLING NOW", "automation.sample", "Measure and enforce quotas"),
+    MenuOption("6", "VIEW SAMPLING HISTORY", "automation.history"),
+    MenuOption("7", "INSTALL / UPDATE TIMERS", "automation.install"),
+    MenuOption("8", "REMOVE TIMERS", "automation.remove", "Keeps the database and accounts"),
+    MenuOption("9", "RUN EXPIRY SWEEP NOW", "automation.expire"),
     BACK,
 )
 
