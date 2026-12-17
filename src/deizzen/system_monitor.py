@@ -382,6 +382,39 @@ def primary_ip(runner: CommandRunner) -> TextReading:
     return TextReading.unavailable("ip route", "no source address in default route")
 
 
+def primary_ipv6(runner: CommandRunner) -> TextReading:
+    """The first global IPv6 address the host has bound, if any.
+
+    Read from the host's own addressing, not from an external service, so it is
+    the address this machine believes it owns. ``fe80::`` link-local addresses
+    are skipped because they are not reachable from the internet.
+    """
+    try:
+        result = runner.run(
+            Command.of(
+                "ip",
+                "-6",
+                "addr",
+                "show",
+                "scope",
+                "global",
+                description="resolve IPv6 address",
+            )
+        )
+    except BackendError as exc:
+        return TextReading.unavailable("ip -6 addr", str(exc))
+    if not result.ok:
+        return TextReading.unavailable("ip -6 addr", result.output() or "ip -6 addr failed")
+    for raw in result.stdout.splitlines():
+        line = raw.strip()
+        if not line.startswith("inet6 "):
+            continue
+        candidate = line.split()[1].split("/")[0]
+        if candidate and not candidate.lower().startswith("fe80"):
+            return TextReading.of(candidate, "ip -6 addr")
+    return TextReading.unavailable("ip -6 addr", "no global IPv6 address configured")
+
+
 def virtualization(runner: CommandRunner) -> TextReading:
     if shutil.which("systemd-detect-virt") is None:
         return TextReading.unavailable("systemd-detect-virt", "not installed")
@@ -413,6 +446,9 @@ class SystemSnapshot:
     )
     virtualization: TextReading = field(
         default_factory=lambda: TextReading.unavailable("systemd-detect-virt", "skipped")
+    )
+    ipv6: TextReading = field(
+        default_factory=lambda: TextReading.unavailable("ip -6 addr", "skipped")
     )
     interfaces: tuple[InterfaceCounters, ...] = ()
 
@@ -452,6 +488,11 @@ def collect_snapshot(
         if include_host_commands
         else TextReading.unavailable("systemd-detect-virt", "skipped in this mode")
     )
+    ipv6 = (
+        primary_ipv6(runner)
+        if include_host_commands
+        else TextReading.unavailable("ip -6 addr", "skipped in this mode")
+    )
     return SystemSnapshot(
         host=read_host_info(),
         cpu_usage=read_cpu_usage(interval=cpu_interval),
@@ -461,5 +502,6 @@ def collect_snapshot(
         load_average=read_load_average(),
         addresses=addresses,
         virtualization=virt,
+        ipv6=ipv6,
         interfaces=tuple(external_interfaces()),
     )

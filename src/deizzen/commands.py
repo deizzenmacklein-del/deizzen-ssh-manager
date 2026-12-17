@@ -9,11 +9,11 @@ from __future__ import annotations
 import getpass
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
 
-from . import migrations
+from . import console, migrations, protocols
 from .audit import AuditLog, OperationLog
 from .config import Config
 from .config_writer import write_setting
@@ -28,17 +28,23 @@ from .diagnostics import (
 from .errors import PrivilegeError, ValidationError
 from .expiry import expire_due
 from .models import Account, AccountStatus, Protocol
+from .protocols import ProtocolKey, ProtocolStatus
 from .provisioning import SshAccountService
 from .receipt import ReceiptContext, account_lines, build_ssh_receipt
 from .run import CommandRunner, SubprocessRunner
-from .services import ServiceProbe, ServiceSpec
+from .services import ServiceProbe
+from .sessions import SessionReading, read_sessions
 from .ssh_manager import LookupFn, passwd_lookup, resolve_ssh_port
-from .system_monitor import collect_snapshot, primary_ip
+from .system_monitor import (
+    SystemSnapshot,
+    collect_snapshot,
+    external_interfaces,
+    primary_ip,
+)
 from .timeutil import format_local, parse_timestamp, utcnow
+from .traffic import TrafficSummary, record_sample
+from .traffic import summarise as summarise_traffic
 from .validation import AccountRequest, parse_expiry, validate_domain
-
-#: Services shown on the dashboard in this phase.
-DASHBOARD_SERVICES = (ServiceSpec("ssh", "SSH server"),)
 
 
 def resolve_actor() -> str:
@@ -64,7 +70,10 @@ class AppContext:
     now: datetime
     lookup: LookupFn = passwd_lookup
     dry_run_override: bool = False
-    _service: SshAccountService | None = None
+    #: True when the caller supplied a fixed clock, which tests do and the menu
+    #: does not: the interactive dashboard must show the real time.
+    fixed_time: bool = False
+    _service: SshAccountService | None = field(default=None, repr=False)
 
     @classmethod
     def build(
@@ -86,11 +95,18 @@ class AppContext:
             now=clock or utcnow(),
             lookup=lookup,
             dry_run_override=dry_run,
+            fixed_time=clock is not None,
         )
 
     @property
     def dry_run(self) -> bool:
         return self.dry_run_override or self.config.dry_run
+
+    def refresh_time(self) -> datetime:
+        """Move ``now`` to the real current time unless a test pinned it."""
+        if not self.fixed_time:
+            self.now = utcnow()
+        return self.now
 
     def service(self) -> SshAccountService:
         """One service per context, so the commands of the last operation stay readable."""
@@ -142,19 +158,111 @@ def database_info(context: AppContext) -> DatabaseInfo:
     )
 
 
-def dashboard_text(context: AppContext) -> str:
+def dashboard_data(context: AppContext) -> DashboardData:
+    """Collect every input the dashboard and the report screens need."""
     context.migrate()
     snapshot = collect_snapshot(context.runner)
-    counts = context.service().counts()
-    services = context.probe().statuses(DASHBOARD_SERVICES)
-    data = DashboardData(
+    sessions = scan_sessions(context)
+    return DashboardData(
         snapshot=snapshot,
-        counts=counts,
-        services=tuple(services),
+        protocols=protocol_statuses(context, sessions),
+        sessions=sessions,
+        traffic=traffic_summary(context, snapshot=snapshot),
         database=database_info(context),
         now=context.now,
     )
-    return render_dashboard(data, context.config)
+
+
+def dashboard_text(
+    context: AppContext,
+    theme: console.Theme | None = None,
+    width: int | None = None,
+) -> str:
+    """Collect everything the dashboard shows, then render it."""
+    data = dashboard_data(context)
+    return render_dashboard(
+        data,
+        context.config,
+        theme or console.PLAIN,
+        width or console.DEFAULT_WIDTH,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Collection helpers shared by the dashboard, the menu and the reports
+# --------------------------------------------------------------------------- #
+
+
+def resolved_ssh_port(context: AppContext) -> tuple[int | None, str]:
+    """The SSH port sshd uses, and where the number came from."""
+    if context.config.ssh_port is not None:
+        return context.config.ssh_port, "deizzen.yaml"
+    reading = resolve_ssh_port(context.config.paths.sshd_config)
+    return reading.port, (reading.source if reading.port else "")
+
+
+def scan_sessions(context: AppContext) -> SessionReading:
+    """Ask the host who is logged in. Read-only."""
+    return read_sessions(context.runner, context.config.tz)
+
+
+def traffic_summary(
+    context: AppContext,
+    snapshot: SystemSnapshot | None = None,
+    record: bool = True,
+) -> TrafficSummary:
+    """Sample the interface counters and read the persistent ledger.
+
+    Recording a sample is a database write, not a host change: it is how the
+    ledger learns how much traffic moved since the previous sample.
+    """
+    context.migrate()
+    interfaces = snapshot.interfaces if snapshot is not None else tuple(external_interfaces())
+    with context.database.session() as connection:
+        if record and interfaces:
+            record_sample(connection, interfaces, context.now, context.config.tz)
+        return summarise_traffic(connection, context.now, context.config.tz)
+
+
+def protocol_statuses(
+    context: AppContext,
+    sessions: SessionReading | None = None,
+) -> tuple[ProtocolStatus, ...]:
+    """Probe each protocol row and attach the online counts that are measurable."""
+    service = context.service()
+    by_protocol = service.counts_by_protocol()
+    reading = scan_sessions(context) if sessions is None else sessions
+    accounts = by_protocol.get(Protocol.SSH, 0)
+    counts = {
+        ProtocolKey.SSH: accounts,
+        # SSH-WS authenticates against the same Linux users, so it reports the
+        # same account list instead of inventing a second one.
+        ProtocolKey.SSH_WS: accounts,
+        ProtocolKey.TROJAN: by_protocol.get(Protocol.TROJAN, 0),
+        ProtocolKey.VLESS: by_protocol.get(Protocol.VLESS, 0),
+        ProtocolKey.VMESS: by_protocol.get(Protocol.VMESS, 0),
+    }
+    port, source = resolved_ssh_port(context)
+    statuses = protocols.probe_protocols(
+        context.config,
+        context.probe(),
+        accounts=counts,
+        ssh_port=port,
+        ssh_port_source=source,
+    )
+    online = _online_accounts(context, reading) if reading.available else None
+    return tuple(
+        replace(status, sessions=online)
+        if status.spec.key is ProtocolKey.SSH and online is not None
+        else status
+        for status in statuses
+    )
+
+
+def _online_accounts(context: AppContext, sessions: SessionReading) -> int:
+    """Sessions that belong to a managed SSH account."""
+    known = {account.username for account in context.service().managed_accounts()}
+    return sum(1 for session in sessions.sessions if session.user in known)
 
 
 def diagnostics_report(context: AppContext) -> tuple[str, bool]:
@@ -170,8 +278,7 @@ def diagnostics_report(context: AppContext) -> tuple[str, bool]:
 
 
 def receipt_context(context: AppContext) -> ReceiptContext:
-    reading = resolve_ssh_port(context.config.paths.sshd_config)
-    port = context.config.ssh_port or reading.port
+    port, source = resolved_ssh_port(context)
     address = primary_ip(context.runner)
     return ReceiptContext(
         host=context.config.receipt_host,
@@ -179,7 +286,8 @@ def receipt_context(context: AppContext) -> ReceiptContext:
         ssh_port=port,
         ssh_ws_port=context.config.ssh_ws_port,
         payload_host=context.config.effective_payload_host,
-        ssh_port_source=reading.source if port == reading.port and port else "",
+        # Only sshd_config is a detection; a port set in deizzen.yaml needs no label.
+        ssh_port_source="" if context.config.ssh_port is not None else source,
     )
 
 
@@ -407,9 +515,13 @@ def read_password_from_stdin() -> str:
 
 
 def prompt_password(username: str, confirm: bool = True) -> str:
-    password = getpass.getpass(f"Password for {username}: ")
-    if confirm:
-        again = getpass.getpass("Repeat password: ")
-        if password != again:
-            raise ValidationError("the passwords do not match")
+    try:
+        password = getpass.getpass(f"Password for {username}: ")
+        if confirm:
+            again = getpass.getpass("Repeat password: ")
+            if password != again:
+                raise ValidationError("the passwords do not match")
+    except EOFError:
+        # Same rule as the menu prompts: end of input leaves without guessing.
+        raise SystemExit("end of input, no password was entered") from None
     return password

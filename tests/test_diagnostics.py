@@ -1,0 +1,104 @@
+"""Compatibility checks.
+
+The supported target is Ubuntu Server 22.04 LTS and 24.04 LTS. Any other host is
+reported as a warning rather than a failure, because DEIZZEN refuses to claim
+support it has not tested. These tests pin that list, so the documented promise
+and the code cannot drift apart.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+from deizzen import diagnostics
+from deizzen.system_monitor import (
+    DiskInfo,
+    HostInfo,
+    InterfaceCounters,
+    MemoryInfo,
+    Reading,
+    SystemSnapshot,
+    TextReading,
+)
+
+
+def make_snapshot(os_id: str = "ubuntu", os_version: str = "24.04") -> SystemSnapshot:
+    return SystemSnapshot(
+        host=HostInfo(
+            os_name=f"Ubuntu {os_version} LTS",
+            os_version=os_version,
+            os_id=os_id,
+            kernel="6.8.0-45-generic",
+            architecture="x86_64",
+            hostname="vps1",
+            cpu_model="unknown",
+            cpu_cores=2,
+        ),
+        cpu_usage=Reading.of(5.0, "/proc/stat"),
+        memory=MemoryInfo(total_kib=1024, available_kib=512),
+        disk=DiskInfo(mount="/", total_bytes=100, used_bytes=10, free_bytes=90),
+        uptime_seconds=60.0,
+        load_average=(0.0, 0.0, 0.0),
+        addresses=TextReading.of("203.0.113.10", "ip route"),
+        virtualization=TextReading.of("kvm", "systemd-detect-virt"),
+        ipv6=TextReading.unavailable("ip -6 addr", "none"),
+        interfaces=(InterfaceCounters("eth0", 1, 1),),
+    )
+
+
+def test_the_supported_releases_are_the_two_lts_targets() -> None:
+    assert diagnostics.SUPPORTED_UBUNTU_RELEASES == ("22.04", "24.04")
+
+
+def test_both_target_releases_are_accepted() -> None:
+    for release in ("22.04", "24.04"):
+        check = diagnostics.check_operating_system(make_snapshot(os_version=release))
+        assert check.status is diagnostics.CheckStatus.OK
+        assert release in check.detail
+
+
+def test_another_ubuntu_release_is_a_warning_with_the_supported_list() -> None:
+    check = diagnostics.check_operating_system(make_snapshot(os_version="26.04"))
+    assert check.status is diagnostics.CheckStatus.WARN
+    assert "22.04 / 24.04" in check.detail
+
+
+def test_another_operating_system_is_a_warning_not_a_pass() -> None:
+    check = diagnostics.check_operating_system(make_snapshot(os_id="amzn", os_version="2023"))
+    assert check.status is diagnostics.CheckStatus.WARN
+    assert "unverified" in check.detail
+
+
+def test_python_floor_matches_the_ubuntu_22_04_interpreter() -> None:
+    # Ubuntu 22.04 ships Python 3.10, so that is the floor the code supports.
+    assert diagnostics.MINIMUM_PYTHON == (3, 10)
+    assert diagnostics.check_python_version().status is diagnostics.CheckStatus.OK
+
+
+def test_disk_space_warns_below_ten_percent() -> None:
+    tight = replace(
+        make_snapshot(),
+        disk=DiskInfo(mount="/", total_bytes=100, used_bytes=99, free_bytes=1),
+    )
+    assert diagnostics.check_disk_space(tight).status is diagnostics.CheckStatus.WARN
+    assert diagnostics.check_disk_space(make_snapshot()).status is diagnostics.CheckStatus.OK
+
+
+def test_disk_space_is_unknown_when_the_filesystem_cannot_be_read() -> None:
+    missing = replace(make_snapshot(), disk=None)
+    assert diagnostics.check_disk_space(missing).status is diagnostics.CheckStatus.UNKNOWN
+
+
+def test_summary_counts_each_status() -> None:
+    checks = [
+        diagnostics.Check("a", diagnostics.CheckStatus.OK, ""),
+        diagnostics.Check("b", diagnostics.CheckStatus.WARN, ""),
+        diagnostics.Check("c", diagnostics.CheckStatus.UNKNOWN, ""),
+    ]
+    summary = diagnostics.summarise(checks)
+    assert "1 ok" in summary
+    assert "1 warn" in summary
+    assert "1 unknown" in summary
+    assert diagnostics.has_failures(checks) is False
+    checks.append(diagnostics.Check("d", diagnostics.CheckStatus.FAIL, ""))
+    assert diagnostics.has_failures(checks) is True

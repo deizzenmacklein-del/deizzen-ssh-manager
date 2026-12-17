@@ -1,0 +1,630 @@
+"""Read-only screens behind the menu.
+
+Each screen answers one question and never changes the host. Operations that do
+change something live in :mod:`deizzen.commands`; the menu calls both, so a
+screen can never hide a mutation and an operation can never be mistaken for a
+report.
+
+Where this release has no implementation for a topic, the screen says so in
+plain words and shows whatever real facts it can gather, instead of presenting a
+placeholder that looks finished.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+from . import __version__, console, dashboard, reports
+from .accounts import AccountRepository
+from .audit import AuditLog, OperationLog
+from .commands import (
+    AppContext,
+    dashboard_data,
+    database_info,
+    migration_status,
+    resolved_ssh_port,
+    scan_sessions,
+    traffic_summary,
+)
+from .console import PLAIN, Theme
+from .errors import ValidationError
+from .models import Account, AccountStatus
+from .protocols import ProtocolKey
+from .timeutil import format_local, parse_timestamp
+from .validation import format_bytes
+
+WIDTH = console.DEFAULT_WIDTH
+
+#: Where an installed DEIZZEN keeps the message of the day. Nothing here is
+#: written by this release; the paths are only inspected.
+MOTD_FILES = (Path("/etc/motd"), Path("/etc/issue"), Path("/etc/issue.net"))
+
+
+def _theme(theme: Theme | None) -> Theme:
+    return theme or PLAIN
+
+
+def _width(width: int | None) -> int:
+    return width or WIDTH
+
+
+def _expiry_text(account: Account) -> str:
+    return account.expires_on.isoformat() if account.expires_on else "never"
+
+
+def _files_present(paths: tuple[Path, ...]) -> str:
+    present = [str(path) for path in paths if path.exists()]
+    return ", ".join(present) if present else "none of " + ", ".join(str(p) for p in paths)
+
+
+# --------------------------------------------------------------------------- #
+# Account and connection screens
+# --------------------------------------------------------------------------- #
+
+
+def engagement_screen(
+    context: AppContext, theme: Theme | None = None, width: int | None = None
+) -> str:
+    """Totals, distribution and activity from the account records."""
+    context.migrate()
+    sessions = scan_sessions(context)
+    accounts = context.service().managed_accounts()
+    with context.database.session() as connection:
+        engagement = reports.engagement_summary(
+            connection, accounts, sessions, context.now, context.config.tz
+        )
+    return reports.render_engagement(engagement, _theme(theme), _width(width))
+
+
+def sessions_screen(
+    context: AppContext, theme: Theme | None = None, width: int | None = None
+) -> str:
+    """Who is logged in right now, from the host login records."""
+    context.migrate()
+    sessions = scan_sessions(context)
+    accounts = context.service().managed_accounts()
+    return reports.render_sessions(
+        sessions, accounts, context.config.tz, _theme(theme), _width(width)
+    )
+
+
+def bandwidth_screen(
+    context: AppContext, theme: Theme | None = None, width: int | None = None
+) -> str:
+    """Server traffic from the ledger and the stored account quotas."""
+    context.migrate()
+    traffic = traffic_summary(context)
+    accounts = context.service().managed_accounts()
+    return reports.render_bandwidth(
+        traffic, accounts, context.config.tz, _theme(theme), _width(width)
+    )
+
+
+def protocol_screen(
+    context: AppContext,
+    key: str,
+    theme: Theme | None = None,
+    width: int | None = None,
+) -> str:
+    """Status of one protocol, and what this release can do with it."""
+    try:
+        wanted = ProtocolKey(key)
+    except ValueError as exc:
+        raise ValidationError(f"unknown protocol {key!r}") from exc
+    for status in dashboard_data(context).protocols:
+        if status.spec.key is wanted:
+            return reports.render_protocol_detail(status, _theme(theme), _width(width))
+    raise ValidationError(f"protocol {key!r} is not reported by this installation")
+
+
+def account_list_screen(
+    context: AppContext,
+    statuses: list[AccountStatus] | None = None,
+    theme: Theme | None = None,
+    width: int | None = None,
+) -> str:
+    """The SSH account list with the columns the specification asks for."""
+    stream = _theme(theme)
+    accounts = context.service().managed_accounts()
+    if statuses is not None:
+        wanted = set(statuses)
+        accounts = [account for account in accounts if account.status in wanted]
+    if not accounts:
+        return "\n".join(
+            console.boxed(
+                "ACCOUNT LIST",
+                [stream.dim("No account matches this listing.")],
+                stream,
+                _width(width),
+            )
+        )
+    sessions = scan_sessions(context)
+    rows = [
+        [
+            account.username,
+            format_local(account.created_at, context.config.tz),
+            account.expires_on.isoformat() if account.expires_on else "never",
+            account.status.value,
+            account.quota_label,
+            "not measured",
+            "online" if sessions.for_user(account.username) else "offline",
+        ]
+        for account in accounts
+    ]
+    return "\n".join(
+        console.table(
+            [
+                "Username",
+                "Created",
+                "Expires",
+                "Status",
+                "Quota",
+                "Used",
+                "Online",
+            ],
+            rows,
+            stream,
+            _width(width),
+            title="ACCOUNT LIST",
+            notes=[
+                stream.dim(
+                    "Used: per-account traffic is not measured in this release, so it is "
+                    "never estimated."
+                ),
+                stream.dim(
+                    "Online: a logged-in session for that user right now, not a device count."
+                ),
+            ],
+        )
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Server and configuration screens
+# --------------------------------------------------------------------------- #
+
+
+def server_screen(context: AppContext, theme: Theme | None = None, width: int | None = None) -> str:
+    """Host details, performance and service state in one place."""
+    stream = _theme(theme)
+    wide = _width(width)
+    data = dashboard_data(context)
+    blocks = [
+        "\n".join(dashboard.server_panel(data, context.config, stream, wide)),
+        "\n".join(dashboard.performance_panel(data, stream, wide)),
+        "\n".join(dashboard.network_panel(data, stream, wide)),
+        "\n".join(dashboard.protocol_table(data, stream, wide)),
+    ]
+    port, source = resolved_ssh_port(context)
+    database = database_info(context)
+    blocks.append(
+        "\n".join(
+            console.panel(
+                "APPLICATION STATE",
+                [
+                    ("SSH port", f"{port}" if port else "unknown"),
+                    ("Port source", source or "not detected"),
+                    ("Database", str(database.path)),
+                    ("Database schema", database.label()),
+                    ("Timezone", context.config.timezone),
+                    ("Environment", context.config.environment),
+                ],
+                stream,
+                wide,
+            )
+        )
+    )
+    return "\n\n".join(blocks)
+
+
+def settings_screen(
+    context: AppContext, theme: Theme | None = None, width: int | None = None
+) -> str:
+    """The stored configuration, without any secret."""
+    stream = _theme(theme)
+    config = context.config
+    rows = [
+        (key, str(value) if value is not None else "not set")
+        for key, value in config.to_mapping().items()
+    ]
+    blocks = [
+        "\n".join(
+            console.panel(
+                "SETTINGS",
+                [(key, stream.value(value)) for key, value in rows],
+                stream,
+                _width(width),
+            )
+        ),
+        "\n".join(
+            console.boxed(
+                "HOW TO CHANGE A SETTING",
+                [
+                    "Primary domain : use [01] CHANGE SERVER DOMAIN in More Actions, or",
+                    "                 'deizzen domain set <domain>'.",
+                    f"Other settings  : edit {config.paths.config_file} and re-run the command;",
+                    "                  DEIZZEN validates the file and refuses unknown keys.",
+                    "",
+                    stream.dim(
+                        "deizzen.yaml is written with owner-only permissions and never "
+                        "contains credentials."
+                    ),
+                ],
+                stream,
+                _width(width),
+            )
+        ),
+    ]
+    if config.warnings:
+        blocks.append(
+            "\n".join(console.boxed("WARNINGS", list(config.warnings), stream, _width(width)))
+        )
+    return "\n\n".join(blocks)
+
+
+def protocol_config_screen(
+    context: AppContext, theme: Theme | None = None, width: int | None = None
+) -> str:
+    """Which protocol engine is installed and which port each protocol uses."""
+    stream = _theme(theme)
+    data = dashboard_data(context)
+    rows = [
+        [
+            status.title,
+            status.state_label,
+            status.port.label(),
+            status.spec.session_source,
+            "yes" if status.spec.manages_accounts else "no",
+        ]
+        for status in data.protocols
+    ]
+    blocks = [
+        "\n".join(
+            console.table(
+                ["Protocol", "Status", "Port", "Session source", "Managed"],
+                rows,
+                stream,
+                _width(width),
+                title="PROTOCOL & PORT CONFIGURATION",
+                notes=[
+                    stream.dim(
+                        "Ports come from sshd_config for SSH and from deizzen.yaml for "
+                        "SSH-WS. 'default' means nothing is configured yet."
+                    ),
+                    stream.dim(
+                        "DEIZZEN does not install protocol services on its own; a protocol "
+                        "engine must be installed and running before it can be managed."
+                    ),
+                ],
+            )
+        ),
+        "\n".join(
+            console.boxed(
+                "PORT CHANGES",
+                [
+                    "Changing the SSH or relay port is not implemented in this release.",
+                    stream.dim(
+                        "It is a later phase because a mistaken change can lock the "
+                        "administrator out of the server."
+                    ),
+                ],
+                stream,
+                _width(width),
+            )
+        ),
+    ]
+    return "\n\n".join(blocks)
+
+
+def welcome_screen(
+    context: AppContext, theme: Theme | None = None, width: int | None = None
+) -> str:
+    """What this host prints at login, as far as DEIZZEN can see."""
+    stream = _theme(theme)
+    return "\n".join(
+        console.boxed(
+            "WELCOME MESSAGE MANAGEMENT",
+            [
+                "Status   : not configured by DEIZZEN",
+                f"Files    : {_files_present(MOTD_FILES)}",
+                "",
+                stream.yellow(
+                    "Editing and applying a welcome message is not implemented in this "
+                    "release (Phase 3)."
+                ),
+                "",
+                stream.dim(
+                    "DEIZZEN has not modified /etc/motd, /etc/issue or sshd_config. When "
+                    "this arrives, a login banner and a proxy protocol message will be "
+                    "separate mechanisms: a client that ignores the SSH banner cannot be "
+                    "made to show one."
+                ),
+            ],
+            stream,
+            _width(width),
+        )
+    )
+
+
+def maintenance_screen(
+    context: AppContext, theme: Theme | None = None, width: int | None = None
+) -> str:
+    """What the daily maintenance would do, before anything is done."""
+    stream = _theme(theme)
+    context.migrate()
+    accounts = context.service().managed_accounts()
+    due = [
+        account
+        for account in accounts
+        if account.is_expired(context.now, context.config.tz)
+        and account.status in {AccountStatus.ACTIVE, AccountStatus.SUSPENDED}
+    ]
+    today = context.now.astimezone(context.config.tz).date()
+    soon = sorted(
+        (
+            account
+            for account in accounts
+            if account.expires_on is not None and account.expires_on >= today
+        ),
+        key=lambda account: account.expires_on or today,
+    )[:5]
+    rows = [[account.username, account.status.value, _expiry_text(account)] for account in due]
+    upcoming = [[account.username, account.status.value, _expiry_text(account)] for account in soon]
+    blocks = [
+        "\n".join(
+            console.panel(
+                "EXPIRY SCHEDULER",
+                [
+                    ("Accounts examined", stream.value(str(len(accounts)))),
+                    ("Expired but still active", stream.value(str(len(due)))),
+                    ("Scheduled timer", "not installed in this release"),
+                    ("Safe to repeat", "yes - a second run changes nothing"),
+                ],
+                stream,
+                _width(width),
+            )
+        )
+    ]
+    if rows:
+        blocks.append(
+            "\n".join(
+                console.table(
+                    ["Account", "Status", "Expired on"],
+                    rows,
+                    stream,
+                    _width(width),
+                    title="DUE FOR REVOCATION NOW",
+                )
+            )
+        )
+    else:
+        blocks.append(
+            "\n".join(
+                console.boxed(
+                    "DUE FOR REVOCATION NOW",
+                    [stream.green("Nothing is due; every expired account is already revoked.")],
+                    stream,
+                    _width(width),
+                )
+            )
+        )
+    if upcoming:
+        blocks.append(
+            "\n".join(
+                console.table(
+                    ["Account", "Status", "Expires on"],
+                    upcoming,
+                    stream,
+                    _width(width),
+                    title="NEXT EXPIRIES",
+                )
+            )
+        )
+    blocks.append(
+        "\n".join(
+            console.boxed(
+                "SCHEDULING",
+                [
+                    "The daily timer is part of a later phase. Until then, run the sweep "
+                    "with 'deizzen expire', or answer yes to the prompt after this screen.",
+                    stream.dim(
+                        "The sweep revokes access on the host and is verified account by account."
+                    ),
+                ],
+                stream,
+                _width(width),
+            )
+        )
+    )
+    return "\n\n".join(blocks)
+
+
+def database_screen(
+    context: AppContext, theme: Theme | None = None, width: int | None = None
+) -> str:
+    """Database location, schema version and integrity."""
+    stream = _theme(theme)
+    info = database_info(context)
+    with context.database.session() as connection:
+        counts = dict.fromkeys(AccountStatus, 0)
+        counts.update(AccountRepository(connection).count_by_status())
+    return "\n".join(
+        console.panel(
+            "DATABASE MANAGEMENT",
+            [
+                ("Path", str(info.path)),
+                ("Size", format_bytes(context.database.size_bytes())),
+                ("Schema", f"{info.schema_version} of {info.latest_version}"),
+                ("Integrity", "ok" if info.healthy else "problem reported"),
+                ("Accounts, active", stream.value(str(counts[AccountStatus.ACTIVE]))),
+                ("Accounts, suspended", stream.value(str(counts[AccountStatus.SUSPENDED]))),
+                ("Accounts, expired", stream.value(str(counts[AccountStatus.EXPIRED]))),
+                ("Accounts, deleted", str(counts[AccountStatus.DELETED])),
+                ("Migration", migration_status(context)),
+            ],
+            stream,
+            _width(width),
+        )
+    )
+
+
+def backup_screen(context: AppContext, theme: Theme | None = None, width: int | None = None) -> str:
+    """Backup and restore state, stated honestly."""
+    stream = _theme(theme)
+    info = database_info(context)
+    state_dir = context.config.paths.state_dir
+    backup_dir = state_dir / "backups"
+    return "\n".join(
+        console.boxed(
+            "BACKUP & RESTORE",
+            [
+                f"Database : {info.path}",
+                f"Size     : {format_bytes(context.database.size_bytes())}",
+                f"Integrity: {'ok' if info.healthy else 'problem reported'}",
+                f"Backups  : {backup_dir} "
+                f"({'directory exists' if backup_dir.is_dir() else 'not created yet'})",
+                "",
+                stream.yellow(
+                    "Creating, verifying and restoring a backup is not implemented in this "
+                    "release (Phase 6). No backup has been taken by DEIZZEN."
+                ),
+                "",
+                "Until then, a consistent copy of a SQLite database can be taken with:",
+                f"  sqlite3 {info.path} \".backup '{backup_dir / 'deizzen.db'}'\"",
+                stream.dim(
+                    "Restoring replaces live data: stop the application, keep a copy of the "
+                    "current file, restore, then run 'deizzen db migrate' and 'deizzen diagnose'."
+                ),
+            ],
+            stream,
+            _width(width),
+        )
+    )
+
+
+def audit_rows(context: AppContext, limit: int = 10) -> list[list[str]]:
+    """Audit events in table form, from the same records `deizzen audit` prints."""
+    with context.database.session() as connection:
+        events = AuditLog(connection, context.config.environment).recent(limit)
+    return [
+        [
+            format_local(event.occurred_at, context.config.tz),
+            event.actor,
+            event.action,
+            event.target or "-",
+            event.outcome,
+        ]
+        for event in events
+    ]
+
+
+def operation_rows(context: AppContext, limit: int = 10) -> list[list[str]]:
+    """Account operations in table form, including the dry-run marker."""
+    with context.database.session() as connection:
+        rows = OperationLog(connection).recent(limit)
+    table: list[list[str]] = []
+    for row in rows:
+        started = parse_timestamp(str(row["started_at"]))
+        marker = " (dry-run)" if row["dry_run"] else ""
+        table.append(
+            [
+                format_local(started, context.config.tz),
+                str(row["username"]),
+                str(row["action"]),
+                str(row["result"]),
+                f"{marker}{row['detail']}".strip() or "-",
+            ]
+        )
+    return table
+
+
+def logs_screen(context: AppContext, theme: Theme | None = None, width: int | None = None) -> str:
+    """Where the logs are, and the most recent audit and operation rows."""
+    stream = _theme(theme)
+    paths = context.config.paths
+    blocks = [
+        "\n".join(
+            console.panel(
+                "LOG FILES",
+                [
+                    ("Application log", str(paths.application_log)),
+                    ("Audit log", str(paths.audit_log)),
+                    (
+                        "Application log present",
+                        "yes" if paths.application_log.exists() else "not written yet",
+                    ),
+                    (
+                        "Audit log present",
+                        "yes" if paths.audit_log.exists() else "not written yet",
+                    ),
+                ],
+                stream,
+                _width(width),
+            )
+        ),
+        "\n".join(
+            console.table(
+                ["When", "Actor", "Action", "Target", "Result"],
+                audit_rows(context),
+                stream,
+                _width(width),
+                title="RECENT AUDIT EVENTS",
+                notes=[stream.dim("Every administrative action, newest first.")],
+            )
+        ),
+        "\n".join(
+            console.table(
+                ["When", "Account", "Action", "Result", "Detail"],
+                operation_rows(context),
+                stream,
+                _width(width),
+                title="RECENT ACCOUNT OPERATIONS",
+                notes=[stream.dim("One row per attempt, including dry runs and failures.")],
+            )
+        ),
+    ]
+    return "\n\n".join(blocks)
+
+
+def version_screen(
+    context: AppContext, theme: Theme | None = None, width: int | None = None
+) -> str:
+    """Version, interpreter and update state."""
+    stream = _theme(theme)
+    return "\n".join(
+        console.panel(
+            "VERSION INFORMATION",
+            [
+                ("DEIZZEN ORBIT", stream.value(__version__)),
+                ("Release phase", "Phase 1 - foundation, dashboard and SSH accounts"),
+                (
+                    "Python",
+                    f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+                ),
+                ("Interpreter", sys.executable),
+                ("Package", str(Path(__file__).resolve().parent)),
+                ("Platform", f"{os.uname().sysname} {os.uname().release}"),
+                ("Update management", "not implemented in this release"),
+            ],
+            stream,
+            _width(width),
+        )
+        + [""]
+        + console.boxed(
+            "UPDATES",
+            [
+                "DEIZZEN does not download or install updates. An update is a deliberate "
+                "operator action:",
+                "  1. install the new version into the virtual environment,",
+                "  2. run 'deizzen db migrate',",
+                "  3. run 'deizzen diagnose' and check the dashboard.",
+                stream.dim(
+                    "No update is applied automatically and none is downloaded in the background."
+                ),
+            ],
+            stream,
+            _width(width),
+        )
+    )

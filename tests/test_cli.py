@@ -367,7 +367,8 @@ def test_status_renders_the_dashboard(
     code, out, _ = run(capsys, "status")
     assert code == 0
     assert "SERVER INFORMATION" in out
-    assert "ACCOUNT OVERVIEW" in out
+    assert "PROTOCOL & SERVICE STATUS" in out
+    assert "MAIN MENU" in out
     assert "panel.example.com" in out
 
 

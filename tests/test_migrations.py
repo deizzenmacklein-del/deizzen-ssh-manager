@@ -16,7 +16,7 @@ from deizzen.models import AccountStatus, Protocol
 def test_migrate_creates_the_schema(tmp_path: Path) -> None:
     database = Database(tmp_path / "deizzen.db")
     report = database.migrate()
-    assert report.applied == (1,)
+    assert report.applied == (1, 2)
     assert report.version == migrations.latest_version()
     assert database.quick_check() == "ok"
 
@@ -44,6 +44,8 @@ def test_expected_tables_exist(tmp_path: Path) -> None:
         "ssh_account_map",
         "operations",
         "audit_events",
+        "traffic_daily",
+        "traffic_counters",
         "schema_migrations",
     } <= names
 

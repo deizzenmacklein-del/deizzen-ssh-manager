@@ -18,9 +18,18 @@ from .validation import format_bytes
 
 
 class Protocol(str, Enum):
-    """Account families. Phase 1 implements SSH only."""
+    """Account families.
+
+    Only SSH accounts can be created in this release. The proxy families are
+    declared so that account rows, references and reports have a single
+    vocabulary; no Trojan, VLESS or VMess account can be stored until its
+    integration exists.
+    """
 
     SSH = "ssh"
+    TROJAN = "trojan"
+    VLESS = "vless"
+    VMESS = "vmess"
 
     @property
     def label(self) -> str:

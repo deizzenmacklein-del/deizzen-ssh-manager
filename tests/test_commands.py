@@ -16,6 +16,7 @@ from deizzen import commands
 from deizzen.config import Config
 from deizzen.models import AccountStatus
 from deizzen.paths import Paths
+from deizzen.protocols import ProtocolKey
 from deizzen.system_monitor import TextReading
 from tests.conftest import FakeHost
 
@@ -144,9 +145,13 @@ def test_database_info_reports_the_migrated_schema(context: commands.AppContext)
 
 def test_dashboard_renders_for_the_context(context: commands.AppContext) -> None:
     create(context)
+    data = commands.dashboard_data(context)
+    ssh = next(status for status in data.protocols if status.spec.key is ProtocolKey.SSH)
+    assert ssh.accounts == 1
+    assert ssh.port.port == 22
     text = commands.dashboard_text(context)
-    assert "ACCOUNT OVERVIEW" in text
-    assert "1 active" in text
+    assert "PROTOCOL & SERVICE STATUS" in text
+    assert "MAIN MENU" in text
 
 
 def test_diagnostics_return_a_summary(context: commands.AppContext) -> None:

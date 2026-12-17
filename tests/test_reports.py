@@ -1,0 +1,216 @@
+"""Report screens: aggregates that come from records, never from guesses."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from deizzen import reports
+from deizzen.accounts import AccountRepository
+from deizzen.audit import OperationLog, OperationResult
+from deizzen.console import PLAIN
+from deizzen.database import Database
+from deizzen.models import Account, AccountStatus, Protocol
+from deizzen.protocols import REGISTRY, PortReading, ProtocolStatus
+from deizzen.services import ServiceState, ServiceStatus
+from deizzen.sessions import LoginSession, SessionReading
+from deizzen.traffic import TrafficSummary, TrafficTotals
+
+
+def flat_text(text: str) -> str:
+    """Collapse a framed report into one line so a wrapped phrase can be found."""
+    return " ".join(text.replace("|", " ").split())
+
+
+UTC = ZoneInfo("UTC")
+NOW = datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc)
+WIDTH = 78
+
+
+def make_accounts(database: Database) -> list[Account]:
+    with database.session() as connection:
+        repository = AccountRepository(connection)
+        repository.add("alice", NOW - timedelta(days=2), expires_on=NOW.date() + timedelta(days=3))
+        repository.add("bob", NOW - timedelta(days=40), expires_on=NOW.date() + timedelta(days=90))
+        suspended = repository.add("carol", NOW - timedelta(days=10))
+        repository.set_status(suspended.id, AccountStatus.SUSPENDED)
+        gone = repository.add("dave", NOW - timedelta(days=60))
+        repository.set_status(gone.id, AccountStatus.DELETED)
+        return [
+            account for account in repository.list() if account.status is not AccountStatus.DELETED
+        ]
+
+
+def test_engagement_counts_records_and_sessions(database: Database) -> None:
+    accounts = make_accounts(database)
+    sessions = SessionReading(
+        sessions=(LoginSession(user="alice", terminal="pts/0"),), available=True
+    )
+    with database.session() as connection:
+        engagement = reports.engagement_summary(connection, accounts, sessions, NOW, UTC)
+    assert engagement.managed == 3
+    assert engagement.active == 2
+    assert engagement.suspended == 1
+    assert engagement.online_accounts == 1
+    assert engagement.created_7d == 1  # only alice was created recently
+    assert engagement.created_30d == 2  # alice and carol
+    assert engagement.by_protocol[Protocol.SSH] == 3
+
+
+def test_engagement_counts_renewals_from_operations(database: Database) -> None:
+    accounts = make_accounts(database)
+    with database.session() as connection:
+        log = OperationLog(connection)
+        first = log.start("alice", "renew", when=NOW - timedelta(days=3))
+        log.finish(first, OperationResult.SUCCEEDED, when=NOW - timedelta(days=3))
+        failed = log.start("bob", "renew", when=NOW - timedelta(days=2))
+        log.finish(failed, OperationResult.FAILED, when=NOW - timedelta(days=2))
+        old = log.start("bob", "renew", when=NOW - timedelta(days=90))
+        log.finish(old, OperationResult.SUCCEEDED, when=NOW - timedelta(days=90))
+        engagement = reports.engagement_summary(connection, accounts, SessionReading(), NOW, UTC)
+    assert engagement.renewals_30d == 1
+
+
+def test_engagement_counts_accounts_expiring_soon(database: Database) -> None:
+    accounts = make_accounts(database)
+    with database.session() as connection:
+        engagement = reports.engagement_summary(connection, accounts, SessionReading(), NOW, UTC)
+    assert engagement.expiring_7d == 1  # alice expires in three days
+
+
+def test_engagement_without_a_session_source_counts_nothing_online(database: Database) -> None:
+    accounts = make_accounts(database)
+    with database.session() as connection:
+        engagement = reports.engagement_summary(connection, accounts, SessionReading(), NOW, UTC)
+    assert engagement.online_accounts == 0
+
+
+def test_render_engagement_shows_every_section(database: Database) -> None:
+    accounts = make_accounts(database)
+    with database.session() as connection:
+        engagement = reports.engagement_summary(connection, accounts, SessionReading(), NOW, UTC)
+    text = reports.render_engagement(engagement, PLAIN, WIDTH)
+    assert "ACCOUNT ENGAGEMENT SUMMARY" in text
+    assert "PROTOCOL DISTRIBUTION" in text
+    assert "ACTIVITY (FROM STORED RECORDS)" in text
+    assert "Managed accounts          : 3" in text
+    assert "not a count of physical devices" in text
+    for line in text.splitlines():
+        assert len(line) <= WIDTH
+
+
+def test_render_sessions_explains_an_unavailable_source() -> None:
+    text = reports.render_sessions(
+        SessionReading(available=False, detail="who is not installed"), [], UTC, PLAIN, WIDTH
+    )
+    assert "could not be read" in text
+    assert "who is not installed" in text
+
+
+def test_render_sessions_marks_accounts_and_other_users() -> None:
+    accounts = [
+        Account(
+            id=1,
+            username="alice",
+            protocol=Protocol.SSH,
+            status=AccountStatus.ACTIVE,
+            created_at=NOW,
+        )
+    ]
+    reading = SessionReading(
+        sessions=(
+            LoginSession(user="alice", terminal="pts/0", source="203.0.113.10"),
+            LoginSession(user="root", terminal="pts/1"),
+        ),
+        available=True,
+    )
+    text = reports.render_sessions(reading, accounts, UTC, PLAIN, WIDTH)
+    assert "managed" in text
+    assert "not a managed account" in text
+    assert "203.0.113.10" in text
+
+
+def test_render_bandwidth_never_invents_per_account_usage() -> None:
+    accounts = [
+        Account(
+            id=1,
+            username="alice",
+            protocol=Protocol.SSH,
+            status=AccountStatus.ACTIVE,
+            created_at=NOW,
+            quota_bytes=10 * 1024**3,
+        )
+    ]
+    empty = TrafficSummary(
+        today=TrafficTotals(), month=TrafficTotals(), lifetime=TrafficTotals(), available=False
+    )
+    text = reports.render_bandwidth(empty, accounts, UTC, PLAIN, WIDTH)
+    assert "not measured yet" in text
+    assert "10.0 GiB" in text
+    assert "not measured" in text  # the Used column
+    assert "not divided between accounts" in flat_text(text)
+
+
+def test_render_bandwidth_shows_measured_totals() -> None:
+    traffic = TrafficSummary(
+        today=TrafficTotals(down_bytes=1024**3, up_bytes=1024**2),
+        month=TrafficTotals(down_bytes=2 * 1024**3, up_bytes=1024**2),
+        lifetime=TrafficTotals(down_bytes=3 * 1024**3, up_bytes=1024**2),
+        interfaces=("eth0",),
+        last_sample=NOW,
+        available=True,
+    )
+    text = reports.render_bandwidth(traffic, [], UTC, PLAIN, WIDTH)
+    assert "1.0 GiB" in text
+    assert "3.0 GiB" in text
+    assert "eth0" in text
+    assert "not measured yet" not in text
+
+
+def test_protocol_detail_states_the_capability_honestly() -> None:
+    spec = REGISTRY[0]
+    status = ProtocolStatus(
+        spec=spec,
+        service=ServiceStatus("ssh", "SSH", ServiceState.RUNNING, "active"),
+        accounts=2,
+        port=PortReading(port=22, source="sshd_config"),
+        active=True,
+        sessions=1,
+    )
+    text = reports.render_protocol_detail(status, PLAIN, WIDTH)
+    flat = flat_text(text)
+    assert "SSH MANAGEMENT" in text
+    assert "Create, renew, suspend" in flat
+    assert "ACTIVE" in text
+
+
+def test_protocol_detail_uses_the_dashboard_vocabulary() -> None:
+    spec = REGISTRY[3]
+    unknown = ProtocolStatus(
+        spec=spec,
+        service=ServiceStatus("xray", "VLESS", ServiceState.UNKNOWN, "systemctl is missing"),
+        accounts=0,
+        port=PortReading(port=443, source="default"),
+        active=False,
+    )
+    text = reports.render_protocol_detail(unknown, PLAIN, WIDTH)
+    # "could not be read" must not be printed as "not running".
+    assert "UNKNOWN" in text
+    assert "INACTIVE" not in text
+    assert "systemctl is missing" in text
+
+
+def test_protocol_detail_says_a_proxy_protocol_is_not_implemented() -> None:
+    spec = REGISTRY[2]
+    status = ProtocolStatus(
+        spec=spec,
+        service=ServiceStatus("xray", "Trojan", ServiceState.NOT_INSTALLED, "no unit file"),
+        accounts=0,
+        port=PortReading(port=443, source="default"),
+        active=False,
+    )
+    text = reports.render_protocol_detail(status, PLAIN, WIDTH)
+    flat = flat_text(text)
+    assert "INACTIVE" in text
+    assert "NOT implemented in this release" in flat
+    assert "no unit file" in text

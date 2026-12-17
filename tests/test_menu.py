@@ -1,0 +1,210 @@
+"""The interactive menu.
+
+Two kinds of test live here. The coverage tests prove that every option in the
+menu definition has a handler, which is how a dead menu entry is made
+impossible. The journey tests drive the menu with typed input and check that the
+navigation rules (numbers select, B returns, 12 exits) really behave that way.
+"""
+
+from __future__ import annotations
+
+import io
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from deizzen import commands, navigation
+from deizzen.config import Config
+from deizzen.database import Database
+from deizzen.menu import InteractiveMenu
+from deizzen.paths import Paths
+from tests.conftest import FakeHost
+
+NOW = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_host: FakeHost
+) -> commands.AppContext:
+    config_file = tmp_path / "deizzen.yaml"
+    config_file.write_text(
+        "primary_domain: panel.example.com\nssh_port: 22\ntimezone: UTC\nenvironment: lab\n",
+        encoding="utf-8",
+    )
+    paths = Paths(config_file=config_file, state_dir=tmp_path / "state", log_dir=tmp_path / "log")
+    configured = Config(
+        paths=paths,
+        primary_domain="panel.example.com",
+        ssh_port=22,
+        timezone="UTC",
+        environment="lab",
+    )
+    monkeypatch.setattr("os.geteuid", lambda: 0, raising=False)
+    return commands.AppContext(
+        config=configured,
+        database=Database(configured.db_file),
+        runner=fake_host,
+        actor="tester",
+        now=NOW,
+        lookup=fake_host.lookup,
+        fixed_time=True,
+    )
+
+
+def drive(
+    context: commands.AppContext,
+    monkeypatch: pytest.MonkeyPatch,
+    keys: list[str],
+) -> tuple[int, str]:
+    """Run the menu with ``keys`` typed in and return the exit code and output."""
+    pending = iter(keys)
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(pending))
+    stream = io.StringIO()
+    code = InteractiveMenu(context, width=78, stream=stream).run()
+    return code, stream.getvalue()
+
+
+def test_every_main_option_has_a_handler(context: commands.AppContext) -> None:
+    menu = InteractiveMenu(context)
+    handlers = menu.main_actions()
+    assert set(handlers) == {option.action for option in navigation.MAIN_MENU}
+    assert all(callable(handler) for handler in handlers.values())
+
+
+def test_every_ssh_option_has_a_handler(context: commands.AppContext) -> None:
+    menu = InteractiveMenu(context)
+    handlers = menu.ssh_actions()
+    expected = {option.action for option in navigation.SSH_MENU if option.action != "back"}
+    assert set(handlers) == expected
+    assert all(callable(handler) for handler in handlers.values())
+
+
+def test_every_more_action_has_a_handler(context: commands.AppContext) -> None:
+    menu = InteractiveMenu(context)
+    handlers = menu.more_actions()
+    expected = {option.action for option in navigation.MORE_ACTIONS_MENU if option.action != "back"}
+    assert set(handlers) == expected
+    assert all(callable(handler) for handler in handlers.values())
+
+
+def test_exit_option_closes_the_menu(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = drive(context, monkeypatch, ["12"])
+    assert code == 0
+    assert "Goodbye." in out
+
+
+def test_dashboard_is_shown_first_and_after_each_action(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = drive(context, monkeypatch, ["9", "12"])
+    assert code == 0
+    assert out.count("VPS MANAGEMENT CONSOLE") == 2
+    assert "CHECK" in out  # the diagnostics table
+
+
+def test_unknown_option_is_reported_and_the_menu_continues(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = drive(context, monkeypatch, ["zz", "12"])
+    assert code == 0
+    assert "Unknown option 'zz'" in out
+
+
+def test_a_blank_line_is_ignored(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = drive(context, monkeypatch, ["", "12"])
+    assert code == 0
+    assert "Unknown option" not in out
+
+
+def test_b_returns_from_the_ssh_menu(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = drive(context, monkeypatch, ["1", "B", "12"])
+    assert code == 0
+    assert "SSH ACCOUNT MANAGEMENT" in out
+    # Dashboard, SSH menu, dashboard again.
+    assert out.count("VPS MANAGEMENT CONSOLE") == 2
+
+
+def test_ssh_account_list_runs_from_the_menu(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = drive(context, monkeypatch, ["1", "6", "", "B", "12"])
+    assert code == 0
+    assert "ACCOUNT LIST" in out
+    assert "No account matches this listing" in out
+
+
+def test_expired_listing_runs_from_the_menu(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = drive(context, monkeypatch, ["1", "8", "B", "12"])
+    assert code == 0
+    assert "ACCOUNT LIST" in out
+
+
+def test_connection_limits_screen_states_the_gap(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = drive(context, monkeypatch, ["1", "10", "B", "12"])
+    assert code == 0
+    assert "not implemented in this release" in " ".join(out.replace("|", " ").split())
+
+
+def test_more_actions_menu_opens_and_returns(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = drive(context, monkeypatch, ["L", "B", "12"])
+    assert code == 0
+    assert out.count("MORE ACTIONS") >= 1
+    assert "CHANGE SERVER DOMAIN" in out
+
+
+def test_version_information_runs_from_more_actions(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = drive(context, monkeypatch, ["L", "10", "B", "12"])
+    assert code == 0
+    assert "VERSION INFORMATION" in out
+    assert "not implemented in this release" in " ".join(out.replace("|", " ").split())
+
+
+def test_an_invalid_username_is_rejected_before_the_password_prompt(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def must_not_prompt(username: str = "", confirm: bool = True) -> str:
+        raise AssertionError("the password must not be requested for an invalid username")
+
+    monkeypatch.setattr("deizzen.menu.prompt_password", must_not_prompt)
+    code, out = drive(context, monkeypatch, ["1", "1", "ROOT", "B", "12"])
+    assert code == 0
+    assert "must be lowercase" in out
+
+    code, out = drive(context, monkeypatch, ["1", "1", "root", "B", "12"])
+    assert code == 0
+    assert "reserved by the operating system" in out
+
+
+def test_end_of_input_leaves_the_menu(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def raise_eof(prompt: str = "") -> str:
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", raise_eof)
+    with pytest.raises(SystemExit):
+        InteractiveMenu(context, width=78, stream=io.StringIO()).run()
+
+
+def test_menu_prints_no_colour_by_default(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = drive(context, monkeypatch, ["12"])
+    assert code == 0
+    assert "\x1b[" not in out

@@ -97,6 +97,35 @@ MIGRATIONS: tuple[Migration, ...] = (
             "CREATE INDEX audit_events_occurred_idx ON audit_events (occurred_at)",
         ),
     ),
+    Migration(
+        version=2,
+        name="server_traffic_ledger",
+        statements=(
+            # One row per local calendar day and interface. The dashboard reads
+            # this table, so a restart never loses a measurement.
+            """
+            CREATE TABLE traffic_daily (
+                day TEXT NOT NULL,
+                interface TEXT NOT NULL,
+                rx_bytes INTEGER NOT NULL DEFAULT 0
+                    CHECK (rx_bytes >= 0),
+                tx_bytes INTEGER NOT NULL DEFAULT 0
+                    CHECK (tx_bytes >= 0),
+                PRIMARY KEY (day, interface)
+            )
+            """,
+            # Last counter reading per interface, used to compute the delta of
+            # the next sample.
+            """
+            CREATE TABLE traffic_counters (
+                interface TEXT PRIMARY KEY,
+                rx_bytes INTEGER NOT NULL CHECK (rx_bytes >= 0),
+                tx_bytes INTEGER NOT NULL CHECK (tx_bytes >= 0),
+                sampled_at TEXT NOT NULL
+            )
+            """,
+        ),
+    ),
 )
 
 

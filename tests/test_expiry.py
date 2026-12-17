@@ -6,7 +6,6 @@ from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
-from tests.conftest import FakeHost
 
 from deizzen.config import Config
 from deizzen.database import Database
@@ -16,6 +15,7 @@ from deizzen.provisioning import SshAccountService
 from deizzen.run import CommandResult
 from deizzen.timeutil import expiry_moment
 from deizzen.validation import AccountRequest
+from tests.conftest import FakeHost
 
 PASSWORD = "correct-horse-battery"
 START = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)

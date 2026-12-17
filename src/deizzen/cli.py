@@ -15,7 +15,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from . import __version__
+from . import __version__, console
 from .commands import (
     AppContext,
     account_detail,
@@ -178,10 +178,10 @@ def _dispatch(
     if args.command == "menu":
         from .menu import run_menu
 
-        return run_menu(context)
+        return run_menu(context, console.stream_theme(), console.terminal_width())
 
     if args.command == "status":
-        print(dashboard_text(context))
+        print(dashboard_text(context, console.stream_theme(), console.terminal_width()))
         return EXIT_OK
 
     if args.command == "diagnose":

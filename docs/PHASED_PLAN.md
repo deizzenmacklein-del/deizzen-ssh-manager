@@ -1,128 +1,151 @@
-# DEIZZEN phased plan
+# DEIZZEN ORBIT phased plan
 
-The specification asks for the project to be built in controlled phases, with
-each feature classified before implementation. This document is that
-classification and the roadmap that follows from it.
+The specification asks for the project to be built in controlled phases and for
+every feature to be classified before implementation. This document holds the
+phase plan and the exit criteria; the requirement-by-requirement status is in
+[`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md).
 
-Status legend: **implemented** (in `src/deizzen`, covered by tests) ·
-**not implemented** (no code exists).
+Status legend: **implemented and verified** (code exists and the named check was
+run) · **partial** (part of the requirement works) · **not implemented**.
 
 ## Feature classification
 
-### Foundation requirements (implemented in phase 1)
+### Foundation (Phase 1, done)
 
 | Feature | Status |
 | --- | --- |
-| Python package, launcher script, `venv` installation | implemented |
-| Strict YAML configuration with domain, ports, timezone, environment | implemented |
-| Structured application log and audit log (JSON lines) | implemented |
-| SQLite schema with migrations and foreign keys | implemented |
-| Account model with status machine and audit trail | implemented |
-| Real SSH account create / renew / suspend / activate / delete | implemented |
-| Password change with secrets on stdin only | implemented |
-| Account expiry detection and verified revocation | implemented |
-| Idempotent expiry sweep (`deizzen expire`) | implemented |
-| Read-only host monitoring (CPU, memory, disk, network identity, uptime, load) | implemented |
-| systemd service inspection with an explicit "unknown" state | implemented |
-| `deizzen diagnose` health checks | implemented |
-| Terminal dashboard built from measured values | implemented |
-| Interactive menu calling the same operations as the CLI | implemented |
-| Primary domain stored once and reused on receipts | implemented |
-| HTTP Custom payload generation | implemented |
-| Unit tests, lint, type check, CI on Python 3.10 and 3.12 | implemented |
+| Python package, launcher script, `venv` installation | implemented and verified |
+| Strict YAML configuration with domain, ports, timezone, environment | implemented and verified |
+| Structured application log and audit log (JSON lines) | implemented and verified |
+| SQLite schema with migrations and foreign keys | implemented and verified |
+| Account model with status machine and audit trail | implemented and verified |
+| Real SSH account create / renew / suspend / activate / delete | implemented and verified (real host) |
+| Password change with secrets on stdin only | implemented and verified (real host) |
+| Account expiry detection and verified revocation | implemented and verified (real host, twice) |
+| Idempotent expiry sweep (`deizzen expire`) | implemented and verified |
+| Read-only host monitoring (CPU, memory, disk, addresses, uptime, load) | implemented and verified |
+| systemd service inspection with an explicit "unknown" state | implemented and verified |
+| Protocol status probe for SSH, SSH-WS, Trojan, VLESS, VMess | implemented and verified |
+| Authenticated session reporting (`who`) | implemented and verified |
+| Persistent server-wide traffic ledger (daily / monthly / lifetime) | implemented and verified |
+| ORBIT dashboard: five panels, ASCII frames, opt-in colour, wrapping | implemented and verified |
+| Main menu with twelve functions, `[L] MORE ACTIONS`, `B` to go back | implemented and verified |
+| No menu option without a handler (enforced by a test) | implemented and verified |
+| Account engagement summary from stored records | implemented and verified |
+| `deizzen diagnose` health checks | implemented and verified |
+| Primary domain stored once and reused on receipts | implemented and verified |
+| HTTP Custom payload generation | implemented and verified |
+| Tests, lint, type check, CI on Python 3.10 and 3.12 | implemented and verified |
+| Ubuntu 22.04 / 24.04 compatibility | **not verified** - no machine available |
 
-### Not implemented (planned)
+### Not implemented
 
 | Feature | Phase |
 | --- | --- |
-| Installer: OS detection, pre-install report, dependency installation | 2 |
-| systemd units and timers, scheduled expiry and health runs | 2 |
-| Backup, restore, integrity checks and rollback | 2 |
+| Quick connection string, Nginx `CONNECT` payload, client compatibility matrix | 2 |
+| Per-account connection limits (stored and enforced) | 2 |
+| Busybox-free installer: OS detection, pre-install report, dependency install | 2 |
+| systemd units and timers, scheduled expiry and health runs | 6 |
+| Welcome message management (SSH banner and per-protocol message) | 3 |
 | SSH-over-HTTP relay and SSH-WebSocket endpoint | 3 |
-| Nginx integration, virtual hosts and reverse proxy | 3 |
+| Nginx integration, virtual hosts, reverse proxy | 3 |
 | TLS certificate lifecycle (issue, renew, verify, roll back) | 3 |
+| Port conflict detection and safe port changes | 3 |
 | Xray installation, managed configuration, staged activation | 4 |
 | VLESS, VMess, Trojan account families and client configuration | 4 |
-| Per-account traffic collection, aggregation and quota reporting | 5 |
-| Online session monitoring and forced disconnect | 5 |
-| DNS diagnostics and resolver management | 5 |
-| Primary-domain DNS check (resolve the domain, compare with the server address) | 5 |
-| DNS plugin and UMS account families | 6 |
-| Administrator accounts, roles and permissions | 6 |
-| Multi-server profiles | 6 |
-| Shadowsocks | 6 |
+| Per-account traffic collection, aggregation, quota enforcement | 5 |
+| Proxy protocol session monitoring and forced disconnect | 5 |
+| Administrator accounts, roles, permissions | 6 |
+| Backup, restore, integrity checks, rollback | 6 |
+| DNS resolution check after a domain change, resolver diagnostics | 6 |
+| DNS plugin, UMS, Shadowsocks, multi-server profiles | 6 |
 
-### Needs clarification before implementation
+### Needs a decision before implementation
 
 | Topic | Why it blocks design |
 | --- | --- |
-| Traffic accounting source for SSH | A plain login provides no per-account byte counters; the mechanism (`iptables`/`nftables` accounting, `pam_exec`, relay logging) and its accuracy must be chosen before quotas are advertised |
-| Quota enforcement | Sampling can never give a hard byte limit; the enforcement mechanism and its documented accuracy must be decided |
+| Traffic accounting source per protocol | SSH logins carry no per-account byte counters; `iptables`/`nftables` accounting, `pam_exec` or relay logging must be chosen, and its accuracy documented, before quotas are advertised or enforced |
+| Quota enforcement | Sampling can never give a hard byte limit; the mechanism and its documented accuracy must be decided |
 | "DNS plugin" and "UMS" | Both are names without a defined protocol, authentication method or server component |
-| Shadowsocks | Not named in the primary specification; scope needs confirmation |
-| Multi-server management | Requires authentication between servers and a credential store; a design decision |
-| Firewall management | Needs a decision on `ufw` versus `nftables`, and a lockout-prevention policy |
-| Licence | Not yet chosen; the repository currently carries no licence file |
+| Shadowsocks and multi-server profiles | Not in the primary specification; scope and credential storage need confirmation |
+| Client connection formats | The quick-connect string and payloads must be verified against a real HTTP Custom / HTTP Injector client before being offered |
+| Licence | Not yet chosen; the repository carries no licence file |
 
 ## Phases
 
 Each phase is frozen once its exit criteria are met: no rewrite of working code,
-no removal of working features, regression tests run before every change.
+no removal of working features, regression tests before every change.
 
-### Phase 1 — Foundation and SSH accounts (complete)
+### Phase 1 - Foundation, console and SSH accounts (complete)
 
-Scope: everything listed as implemented above.
+Scope: the implemented rows above.
 
-Exit criteria:
+Exit criteria, all met except the Ubuntu item:
 
-* `deizzen create ssh`, `list`, `show`, `renew`, `suspend`, `activate`,
-  `passwd`, `delete` and `expire` work against the Linux user database.
-* Every mutation is verified on the host and recorded in `operations` and
-  `audit_events`.
+* `create ssh`, `list`, `show`, `renew`, `suspend`, `activate`, `passwd`,
+  `delete` and `expire` work against the Linux user database, verified with
+  `getent`, `chage --list` and `getent shadow`.
+* Every mutation is recorded in `operations` and `audit_events`.
 * Dry-run mode makes no host change and still records the plan.
 * Repeating the expiry sweep changes nothing.
+* The dashboard shows measured values only, and marks anything it cannot read.
+* Every menu option opens a real screen; a test fails if one does not.
 * Tests, lint and type checks pass on Python 3.10 and 3.12.
 
-Verified in this phase: unit and integration tests against a simulated host, and
-a manual end-to-end run of the CLI. **Not verified yet:** execution on a real
-Ubuntu 22.04 or 24.04 machine, because no VPS was touched.
+Verified on the development machine (Amazon Linux 2023). **Ubuntu 22.04 and
+24.04 remain unverified**, which is the first open item for the next phase.
 
-### Phase 2 — Installer and scheduling
+### Phase 2 - SSH account experience
 
-Scope: installer with OS detection and a pre-installation report, systemd units
-and timers for the expiry sweep, backups with checksum verification and restore
-rehearsal.
+Scope: the creation form, connection output for real clients, connection limits,
+account list paging.
 
-Exit criteria: install, upgrade and restore rehearsed on disposable Ubuntu 22.04
-and 24.04 machines; timer fires after a reboot; restore proven.
+Exit criteria: a real HTTP Custom client connects with a generated quick-connect
+string and payload; a documented compatibility matrix states which formats were
+tested and which were not; connection limits are enforced by the mechanism the
+protocol actually supports, or are not offered; `deizzen diagnose` and one full
+lifecycle run on disposable Ubuntu 22.04 and 24.04 machines.
 
-### Phase 3 — Transport
+### Phase 3 - Domain and welcome messages
 
-Scope: SSH-over-HTTP relay, SSH-WebSocket endpoint, Nginx site management, TLS
-certificate lifecycle with versioned deployment and rollback.
+Scope: welcome-message management with preview and apply, per-protocol delivery
+research, DNS resolution check after a domain change.
 
-Exit criteria: a real HTTP Custom client connects through the relay; the public
-certificate validates; reload happens only after `nginx -t`.
+Exit criteria: the applied message is verifiable on a real SSH login; the
+documentation lists which clients cannot display a server message; a domain
+change reports whether the domain actually resolves to this server.
 
-### Phase 4 — Protocol engine
+### Phase 4 - Protocol integrations
 
-Scope: Xray service, staged configuration with validation and rollback, VLESS,
-VMess and Trojan account families, client configuration output.
+Scope: Xray service management, staged configuration with validation and
+rollback, VLESS, VMess and Trojan account families, client configuration output.
 
 Exit criteria: a real client authenticates and transfers traffic for each
-protocol; a bad configuration never reaches the running engine.
+protocol; a bad configuration never reaches the running engine; each account has
+its own records, expiry and audit trail.
 
-### Phase 5 — Measurement
+### Phase 5 - Measurement
 
-Scope: per-account traffic collection for each protocol, aggregation, online
-sessions, quota reporting and the documented limits of both.
+Scope: per-account traffic collection and aggregation, quota reporting and
+enforcement, proxy session monitoring.
 
 Exit criteria: counters survive collector downtime without double counting;
-reported numbers match an independent measurement.
+reported numbers match an independent measurement; quota enforcement is
+documented with its real accuracy.
 
-### Phase 6 — Administration
+### Phase 6 - Automation and administration
 
-Scope: administrator accounts and permissions, DNS diagnostics, DNS plugin and
-UMS integrations once defined, multi-server profiles, Shadowsocks if confirmed.
+Scope: installer, systemd timers, administrator authentication and permissions,
+backups with restore rehearsal, DNS diagnostics, the remaining integrations.
 
-Exit criteria: permission checks enforced in the backend, not only in the menu.
+Exit criteria: install, upgrade and restore rehearsed on disposable Ubuntu
+machines; the timer fires after a reboot; permission checks are enforced in the
+backend, not only in the menu.
+
+### Phase 7 - Final verification
+
+Scope: full regression, Ubuntu compatibility on both targets, security review,
+documentation review.
+
+Exit criteria: every row of `REQUIREMENTS_MAP.md` is either verified or
+explicitly out of scope, with the evidence recorded.

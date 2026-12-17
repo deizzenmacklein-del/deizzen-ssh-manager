@@ -103,6 +103,16 @@ class SshAccountService:
         with self._database.session() as connection:
             return AccountRepository(connection).count_by_status()
 
+    def counts_by_protocol(self) -> dict[Protocol, int]:
+        with self._database.session() as connection:
+            return AccountRepository(connection).count_by_protocol()
+
+    def managed_accounts(self) -> list[Account]:
+        """Every account that is not a deleted tombstone."""
+        return self.list_accounts(
+            [status for status in AccountStatus if status is not AccountStatus.DELETED]
+        )
+
     # -- writes ------------------------------------------------------------ #
 
     def create(self, request: AccountRequest) -> ProvisioningResult:

@@ -1,8 +1,13 @@
-"""Terminal dashboard.
+"""The DEIZZEN ORBIT terminal dashboard.
 
-The renderer is a pure function over collected data, so the layout can be tested
-without a host. It prints only values that were measured, and marks anything it
-does not collect as "not collected in this phase" rather than showing zero.
+The reference concept is a dark navy console with cyan frames and green live
+values, organised into rectangular panels: server information, system
+performance, network performance, protocol and service status, and the main
+menu.
+
+Every panel is built from measured data. A collector that cannot read its
+source produces ``unavailable`` (with the reason), never a zero, and the
+dashboard states plainly what this release does not measure.
 """
 
 from __future__ import annotations
@@ -12,16 +17,18 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from . import console, navigation
 from .config import Config
-from .models import AccountStatus
-from .services import ServiceStatus
+from .console import PLAIN, Theme
+from .protocols import ProtocolStatus
+from .sessions import SessionReading
 from .system_monitor import SystemSnapshot
 from .timeutil import format_local, human_duration
+from .traffic import TrafficSummary
 from .validation import format_bytes
 
-BAR_WIDTH = 22
-PANEL_GAP = "\n\n"
 UNAVAILABLE = "unavailable"
+NOT_MEASURED = "not measured yet"
 
 
 @dataclass(frozen=True)
@@ -43,27 +50,18 @@ class DatabaseInfo:
 
 @dataclass(frozen=True)
 class DashboardData:
+    """Everything the dashboard shows, collected before rendering."""
+
     snapshot: SystemSnapshot
-    counts: dict[AccountStatus, int]
-    services: tuple[ServiceStatus, ...]
+    protocols: tuple[ProtocolStatus, ...]
+    sessions: SessionReading
+    traffic: TrafficSummary
     database: DatabaseInfo
     now: datetime
 
 
-def usage_bar(ratio: float | None, width: int = BAR_WIDTH) -> str:
-    """ASCII progress bar; safe in any terminal and any font."""
-    if ratio is None:
-        return "[" + "-" * width + "]"
-    clamped = max(0.0, min(1.0, ratio))
-    filled = int(round(clamped * width))
-    return "[" + "=" * filled + "-" * (width - filled) + "]"
-
-
-def _panel(title: str, rows: list[tuple[str, str]]) -> str:
-    width = max((len(label) for label, _ in rows), default=0)
-    lines = [title]
-    lines.extend(f"  {label:<{width}}  {value}" for label, value in rows)
-    return "\n".join(lines)
+def _percent(ratio: float | None) -> str:
+    return "0%" if ratio is None else f"{ratio * 100:.0f}%"
 
 
 def _uptime(seconds: float | None) -> str:
@@ -78,113 +76,262 @@ def _load(load: tuple[float, float, float] | None) -> str:
     return "  ".join(f"{value:.2f}" for value in load)
 
 
-def render_dashboard(data: DashboardData, config: Config) -> str:
+def _sessions_text(sessions: SessionReading) -> str:
+    if not sessions.available:
+        return f"{UNAVAILABLE} ({sessions.detail or 'no login records'})"
+    if sessions.count == 0:
+        return "0 session(s) - nobody is logged in"
+    return f"{sessions.count} session(s) online"
+
+
+def _measured(value: str | None, theme: Theme, fallback: str = UNAVAILABLE) -> str:
+    """Green for a value that was measured, dim for a value that was not.
+
+    Green means "live value", so it must never be used for a gap.
+    """
+    return theme.value(value) if value else theme.dim(fallback)
+
+
+def _server_rows(data: DashboardData, config: Config, theme: Theme) -> list[tuple[str, str]]:
     snapshot = data.snapshot
     host = snapshot.host
+    return [
+        ("OS", host.os_release_name),
+        ("Kernel", host.kernel),
+        ("CPU Model", host.cpu_model),
+        ("CPU Cores", theme.value(f"{host.cpu_cores} core(s)")),
+        ("Domain", _measured(config.primary_domain, theme, "not configured")),
+        ("IPv4 Address", _measured(snapshot.primary_address(), theme)),
+        ("IPv6 Address", _measured(snapshot.ipv6.value, theme, "not available")),
+        ("Uptime", theme.value(_uptime(snapshot.uptime_seconds))),
+        ("Load Average", _load(snapshot.load_average)),
+        ("Virtualisation", snapshot.virtualization.value or UNAVAILABLE),
+    ]
+
+
+def _performance_rows(data: DashboardData, theme: Theme) -> list[tuple[str, str]]:
+    snapshot = data.snapshot
+    cores = snapshot.host.cpu_cores or 1
+    cpu = snapshot.cpu_usage
+    if cpu.available and cpu.value is not None:
+        used_cores = cpu.value / 100.0 * cores
+        cpu_cell = (
+            f"{console.coloured_bar(theme, cpu.value / 100.0)} "
+            f"{theme.value(f'{cpu.value:.0f}%')} ({used_cores:.1f} / {cores} Cores)"
+        )
+    else:
+        cpu_cell = f"{console.coloured_bar(theme, None)} unavailable ({cpu.detail})"
+
+    memory = snapshot.memory
+    if memory is not None:
+        memory_cell = (
+            f"{console.coloured_bar(theme, memory.used_ratio)} "
+            f"{theme.value(_percent(memory.used_ratio))} "
+            f"({format_bytes(memory.used_kib * 1024)} / {format_bytes(memory.total_kib * 1024)})"
+        )
+    else:
+        memory_cell = f"{console.coloured_bar(theme, None)} unavailable"
+
+    disk = snapshot.disk
+    if disk is not None:
+        disk_cell = (
+            f"{console.coloured_bar(theme, disk.used_ratio)} "
+            f"{theme.value(_percent(disk.used_ratio))} "
+            f"({format_bytes(disk.used_bytes)} / {format_bytes(disk.total_bytes)})"
+        )
+    else:
+        disk_cell = f"{console.coloured_bar(theme, None)} unavailable"
+
+    sessions = data.sessions
+    devices = (
+        theme.value(_sessions_text(sessions))
+        if sessions.available
+        else theme.yellow(_sessions_text(sessions))
+    )
+    return [
+        ("CPU", cpu_cell),
+        ("RAM", memory_cell),
+        ("STORAGE", disk_cell),
+        ("ACTIVE DEVICES", devices),
+    ]
+
+
+def _network_rows(data: DashboardData, theme: Theme) -> list[tuple[str, str]]:
+    traffic = data.traffic
+    if not traffic.available:
+        return [
+            ("Daily Download", NOT_MEASURED),
+            ("Daily Upload", NOT_MEASURED),
+            ("Daily Total", NOT_MEASURED),
+            ("Monthly Total", NOT_MEASURED),
+            ("Lifetime Total", NOT_MEASURED),
+            ("Interface", f"{UNAVAILABLE} ({traffic.detail or 'no sample taken yet'})"),
+        ]
+    interface = ", ".join(traffic.interfaces) if traffic.interfaces else "baseline only"
+    return [
+        ("Daily Download", theme.value(format_bytes(traffic.today.down_bytes))),
+        ("Daily Upload", theme.value(format_bytes(traffic.today.up_bytes))),
+        ("Daily Total", theme.value(format_bytes(traffic.today.total_bytes))),
+        ("Monthly Total", theme.value(format_bytes(traffic.month.total_bytes))),
+        ("Lifetime Total", theme.value(format_bytes(traffic.lifetime.total_bytes))),
+        ("Interface", theme.value(interface)),
+    ]
+
+
+def _protocol_rows(data: DashboardData, theme: Theme) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for status in data.protocols:
+        state = status.state_label
+        if status.active:
+            coloured = theme.green(state)
+        elif state == "UNKNOWN":
+            coloured = theme.yellow(state)
+        else:
+            coloured = theme.red(state)
+        online = "-" if status.sessions is None else str(status.sessions)
+        rows.append(
+            [
+                status.title,
+                coloured,
+                str(status.accounts),
+                status.port.label(),
+                online,
+            ]
+        )
+    return rows
+
+
+def _protocol_notes(data: DashboardData) -> list[str]:
+    notes: list[str] = []
+    if any(status.spec.account_protocol is None for status in data.protocols):
+        notes.append(
+            "SSH-WS shares the SSH account list: it is a second transport for the "
+            "same Linux credentials, not a separate account."
+        )
+    unavailable = [status for status in data.protocols if status.sessions is None]
+    if unavailable:
+        notes.append(
+            "Online: authenticated logins per account. '-' means this release has no "
+            "session source for that protocol."
+        )
+    inactive = [status for status in data.protocols if not status.active]
+    if inactive:
+        notes.append(
+            "INACTIVE means the service is not running on this host, not that the "
+            "protocol is unavailable in DEIZZEN; UNKNOWN means the service state "
+            "could not be read and is not a claim either way."
+        )
+    return notes
+
+
+def server_panel(
+    data: DashboardData, config: Config, theme: Theme = PLAIN, width: int = console.DEFAULT_WIDTH
+) -> list[str]:
+    return console.panel("SERVER INFORMATION", _server_rows(data, config, theme), theme, width)
+
+
+def performance_panel(
+    data: DashboardData, theme: Theme = PLAIN, width: int = console.DEFAULT_WIDTH
+) -> list[str]:
+    return console.panel("SYSTEM PERFORMANCE", _performance_rows(data, theme), theme, width)
+
+
+def network_panel(
+    data: DashboardData, theme: Theme = PLAIN, width: int = console.DEFAULT_WIDTH
+) -> list[str]:
+    return console.panel("NETWORK PERFORMANCE", _network_rows(data, theme), theme, width)
+
+
+def protocol_table(
+    data: DashboardData, theme: Theme = PLAIN, width: int = console.DEFAULT_WIDTH
+) -> list[str]:
+    return console.table(
+        ["Protocol", "Status", "Accounts", "Port", "Online"],
+        _protocol_rows(data, theme),
+        theme,
+        width,
+        title="PROTOCOL & SERVICE STATUS",
+        notes=[theme.dim(note) for note in _protocol_notes(data)],
+    )
+
+
+def menu_panel(theme: Theme = PLAIN, width: int = console.DEFAULT_WIDTH) -> list[str]:
+    lines = console.columns(
+        navigation.labels(navigation.MAIN_MENU), theme=theme, width=width - 4, count=2
+    )
+    lines.append("")
+    lines.append(theme.cyan(navigation.MORE_ACTIONS.render()))
+    return console.boxed("MAIN MENU", lines, theme, width)
+
+
+def _status_bar(
+    data: DashboardData, config: Config, theme: Theme, width: int = console.DEFAULT_WIDTH
+) -> str:
+    parts = [format_local(data.now, config.tz), config.environment]
+    if config.dry_run:
+        parts.append("DRY RUN - no host change will be made")
+    parts.append(data.database.label())
+    return "\n".join(console.boxed("", [theme.dim("  |  ".join(parts))], theme, width))
+
+
+def _problems(data: DashboardData) -> list[str]:
+    issues = list(data.snapshot.problems())
+    if not data.sessions.available:
+        issues.append(f"login sessions unavailable ({data.sessions.detail or 'unknown reason'})")
+    if not data.traffic.available:
+        issues.append("traffic ledger has no sample yet")
+    if not data.database.healthy:
+        issues.append(f"database integrity check reported {data.database.label()}")
+    return issues
+
+
+def render_dashboard(
+    data: DashboardData,
+    config: Config,
+    theme: Theme = PLAIN,
+    width: int = console.DEFAULT_WIDTH,
+) -> str:
+    """Render the whole dashboard as text, ready to print."""
     blocks: list[str] = []
 
-    header = f"DEIZZEN VPS MANAGEMENT   {config.environment}   {format_local(data.now, config.tz)}"
-    if config.dry_run:
-        header += "   [DRY RUN]"
-    blocks.append(header)
-
     blocks.append(
-        _panel(
-            "SERVER INFORMATION",
-            [
-                ("Operating system", host.os_release_name),
-                ("Kernel", host.kernel),
-                ("Architecture", host.architecture),
-                ("Hostname", host.hostname),
-                ("Primary domain", config.primary_domain or "not configured"),
-                ("Primary address", snapshot.primary_address() or UNAVAILABLE),
-                ("Virtualisation", snapshot.virtualization.value or UNAVAILABLE),
-                ("Uptime", _uptime(snapshot.uptime_seconds)),
-                ("Load average", _load(snapshot.load_average)),
-            ],
-        )
+        "\n".join(console.banner("DEIZZEN ORBIT", "VPS MANAGEMENT CONSOLE", "Online", theme, width))
     )
+    blocks.append(_status_bar(data, config, theme, width))
 
-    cpu_usage = snapshot.cpu_usage
-    cpu_value = (
-        f"{usage_bar(cpu_usage.value / 100.0)} {cpu_usage.value:5.1f}%   {cpu_usage.detail}"
-        if cpu_usage.available and cpu_usage.value is not None
-        else f"{usage_bar(None)} {UNAVAILABLE}   {cpu_usage.detail}"
-    )
-    memory = snapshot.memory
-    memory_value = (
-        f"{usage_bar(memory.used_ratio)} "
-        f"{format_bytes(memory.used_kib * 1024)} / {format_bytes(memory.total_kib * 1024)}"
-        if memory is not None
-        else f"{usage_bar(None)} {UNAVAILABLE}"
-    )
-    disk = snapshot.disk
-    disk_value = (
-        f"{usage_bar(disk.used_ratio)} {format_bytes(disk.used_bytes)} / "
-        f"{format_bytes(disk.total_bytes)} on {disk.mount}"
-        if disk is not None
-        else f"{usage_bar(None)} {UNAVAILABLE}"
-    )
-    blocks.append(
-        _panel(
-            "SYSTEM PERFORMANCE",
-            [
-                ("CPU", f"{host.cpu_model} ({host.cpu_cores} core(s))"),
-                ("CPU usage", cpu_value),
-                ("Memory", memory_value),
-                ("Storage", disk_value),
-            ],
-        )
-    )
+    blocks.append("\n".join(server_panel(data, config, theme, width)))
+    blocks.append("\n".join(performance_panel(data, theme, width)))
+    blocks.append("\n".join(network_panel(data, theme, width)))
+    blocks.append("\n".join(protocol_table(data, theme, width)))
 
-    if snapshot.interfaces:
-        interface_rows = [
-            (
-                entry.name,
-                f"RX {format_bytes(entry.rx_bytes)}   TX {format_bytes(entry.tx_bytes)}",
-            )
-            for entry in snapshot.interfaces
-        ]
-    else:
-        interface_rows = [("interfaces", UNAVAILABLE)]
-    blocks.append(_panel("NETWORK INTERFACES (totals since boot)", interface_rows))
-
-    counts = data.counts
-    account_rows = [
-        (
-            "SSH",
-            "   ".join(
-                f"{counts.get(status, 0)} {status.value}"
-                for status in (
-                    AccountStatus.ACTIVE,
-                    AccountStatus.SUSPENDED,
-                    AccountStatus.EXPIRED,
-                )
-            ),
-        )
-    ]
-    deleted = counts.get(AccountStatus.DELETED, 0)
-    if deleted:
-        account_rows.append(("Records", f"{deleted} deleted (kept for history)"))
-    blocks.append(_panel("ACCOUNT OVERVIEW", account_rows))
-
-    service_rows = [
-        (
-            status.display_name,
-            f"{status.state.value}" + (f"  ({status.detail})" if status.detail else ""),
-        )
-        for status in data.services
-    ]
-    service_rows.append(("Database", data.database.label()))
-    blocks.append(_panel("SERVICE STATUS", service_rows))
-
-    problems = snapshot.problems()
+    problems = _problems(data)
     if problems:
-        blocks.append(_panel("COLLECTION PROBLEMS", [("warning", p) for p in problems]))
+        blocks.append(
+            "\n".join(
+                console.boxed(
+                    "COLLECTION PROBLEMS",
+                    [theme.yellow(f"- {issue}") for issue in problems],
+                    theme,
+                    width,
+                )
+            )
+        )
 
+    blocks.append("\n".join(menu_panel(theme, width)))
     blocks.append(
-        "Not collected in this phase: per-account traffic, online sessions, "
-        "tunnel and proxy protocols (HTTP Custom, VLESS, VMess, Trojan).\n"
-        "Run 'deizzen diagnose' for detailed checks."
+        "\n".join(
+            console.boxed("", [theme.dim("DEIZZEN ORBIT  |  powered by Deizzen")], theme, width)
+        )
     )
-    return PANEL_GAP.join(blocks)
+    blocks.append(
+        "\n".join(
+            console.wrap(
+                theme.dim(
+                    "Account traffic per protocol is not measured in this release; "
+                    "'deizzen diagnose' runs the detailed checks."
+                ),
+                width,
+            )
+        )
+    )
+    return "\n\n".join(blocks)

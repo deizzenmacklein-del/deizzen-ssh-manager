@@ -145,6 +145,14 @@ class AccountRepository:
         ).fetchall()
         return {AccountStatus(row["status"]): int(row["total"]) for row in rows}
 
+    def count_by_protocol(self) -> dict[Protocol, int]:
+        """Managed accounts per family; tombstones of deleted accounts are history."""
+        rows = self._connection.execute(
+            "SELECT protocol, COUNT(*) AS total FROM accounts WHERE status != ? GROUP BY protocol",
+            (AccountStatus.DELETED.value,),
+        ).fetchall()
+        return {Protocol(row["protocol"]): int(row["total"]) for row in rows}
+
     def _current_status(self, account_id: int) -> AccountStatus:
         row = self._connection.execute(
             "SELECT status FROM accounts WHERE id = ?", (account_id,)

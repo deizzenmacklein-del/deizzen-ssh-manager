@@ -30,7 +30,7 @@ Do not include passwords, keys or host details in a public report.
 * Usernames are validated against a strict lowercase pattern, a reserved-name
   list and the 32 character `useradd` limit before any command runs.
 * Only a fixed set of commands is used: `useradd`, `usermod`, `userdel`,
-  `chage`, `chpasswd`, plus read-only `ip` and `systemctl`.
+  `chage`, `chpasswd`, plus read-only `ip`, `systemctl` and `who`.
 * `deizzen.run.SubprocessRunner` is the only place that starts a process.
 
 ## Privileges
@@ -42,13 +42,30 @@ Do not include passwords, keys or host details in a public report.
 * Services DEIZZEN manages in this phase are read through systemd; nothing is
   started, stopped or restarted yet.
 
+## What the console reads
+
+The dashboard and the report screens are read-only, and every source is named:
+
+* `/proc/stat`, `/proc/meminfo`, `/proc/uptime`, `/proc/loadavg`,
+  `/proc/net/dev`, `/proc/cpuinfo`, `/etc/os-release` for host measurements;
+* `ip` for the host's own addresses - no external service is contacted, so no
+  address, hostname or identifier ever leaves the machine;
+* `systemctl is-active` / `is-failed` / `list-unit-files` for service state;
+* `who` for authenticated logins.
+
+The only write a dashboard render performs is a traffic sample: the interface
+counters are stored in `traffic_counters` and the increase is added to
+`traffic_daily`. It contains byte counts per interface and day, never traffic
+content, addresses or users. Per-account traffic is not measured, so no
+per-account figure can leak.
+
 ## Data protection
 
 * The database lives in a directory created with mode 0750; the configuration
   file can be written with mode 0600. Installing with the documented permissions
   keeps both out of reach of ordinary accounts.
 * No secrets are stored in the database. It holds usernames, statuses, quotas,
-  expiry dates and audit history.
+  expiry dates, server traffic totals and audit history.
 * Audit events record the actor, action, target, outcome and environment, but
   never credentials.
 
@@ -62,9 +79,10 @@ not erase the record of what happened.
 
 These are real and must be closed before the affected feature is advertised:
 
-1. **A real Ubuntu host has not been used yet.** All testing ran against a
-   simulated host. Account creation, expiry and deletion must be re-verified on
-   Ubuntu 22.04 and 24.04 before the first production use.
+1. **Ubuntu 22.04 and 24.04 are still unverified.** The Linux account
+   lifecycle has been exercised on a real host, but that host was not Ubuntu
+   (see `docs/REQUIREMENTS_MAP.md`). Account creation, expiry and deletion must
+   be re-verified on both target releases before the first production use.
 2. **No authentication.** The interface is a local terminal command wrapped in
    `sudo`. There is no administrator login, role or permission model, so anyone
    able to run `deizzen` with `sudo` can manage accounts. Access control is
@@ -76,7 +94,11 @@ These are real and must be closed before the affected feature is advertised:
    account and the `sudoers` rule are documented, not enforced by tooling.
 5. **No rate limiting or lockout protection** for repeated failed commands; this
    becomes relevant when the interface stops being a local CLI.
-6. **Quotas are stored, not enforced.** No traffic accounting exists, so a quota
-   is metadata today, not a limit.
-7. **The audit log is not tamper-evident.** It is append-only by convention, not
+6. **Quotas are stored, not enforced.** Only server-wide traffic is measured, so
+   a per-account quota is metadata today, not a limit, and the UI says so.
+7. **Status screens are not operations.** Screens for features that are not
+   implemented (welcome message, connection limits, backup, updates) state that
+   plainly and show only facts they can verify. They never change anything, and
+   none of them logs the operator in, elevates privileges or writes to disk.
+8. **The audit log is not tamper-evident.** It is append-only by convention, not
    cryptographically chained.

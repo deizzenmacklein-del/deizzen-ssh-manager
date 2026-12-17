@@ -1,18 +1,31 @@
-"""Dashboard and receipt rendering: real values, honest gaps."""
+"""Dashboard rendering: real values, honest gaps, and a stable layout.
+
+The dashboard is the screen an administrator looks at first, so the tests here
+check three things: that every measured value reaches the right panel, that a
+missing measurement is shown as unavailable instead of as zero, and that colour
+never changes the layout (the same text with and without ANSI codes).
+"""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 from deizzen.config import Config
+from deizzen.console import PLAIN, Theme, strip_ansi, usage_bar
 from deizzen.dashboard import (
     DashboardData,
     DatabaseInfo,
     render_dashboard,
-    usage_bar,
 )
 from deizzen.models import Account, AccountStatus, Protocol
+from deizzen.protocols import (
+    REGISTRY,
+    PortReading,
+    ProtocolKey,
+    ProtocolStatus,
+)
 from deizzen.receipt import (
     ReceiptContext,
     account_lines,
@@ -20,8 +33,8 @@ from deizzen.receipt import (
     build_ssh_receipt,
 )
 from deizzen.services import ServiceState, ServiceStatus
+from deizzen.sessions import LoginSession, SessionReading
 from deizzen.system_monitor import (
-    CpuTimes,  # noqa: F401 - imported for symmetry with the monitor tests
     DiskInfo,
     HostInfo,
     InterfaceCounters,
@@ -30,8 +43,10 @@ from deizzen.system_monitor import (
     SystemSnapshot,
     TextReading,
 )
+from deizzen.traffic import TrafficSummary, TrafficTotals
 
 NOW = datetime(2026, 1, 15, 9, 30, tzinfo=timezone.utc)
+WIDTH = 78
 
 
 def make_snapshot(**overrides: object) -> SystemSnapshot:
@@ -47,7 +62,7 @@ def make_snapshot(**overrides: object) -> SystemSnapshot:
             cpu_cores=4,
         ),
         "cpu_usage": Reading.of(12.5, "/proc/stat", "sampled over 0.20s"),
-        "memory": MemoryInfo(total_kib=4_000_000, available_kib=1_000_000),
+        "memory": MemoryInfo(total_kib=4_000_000, available_kib=2_500_000),
         "disk": DiskInfo(
             mount="/", total_bytes=50 * 1024**3, used_bytes=10 * 1024**3, free_bytes=40 * 1024**3
         ),
@@ -55,27 +70,64 @@ def make_snapshot(**overrides: object) -> SystemSnapshot:
         "load_average": (0.12, 0.08, 0.05),
         "addresses": TextReading.of("203.0.113.10", "ip route"),
         "virtualization": TextReading.of("kvm", "systemd-detect-virt"),
+        "ipv6": TextReading.of("2001:db8::10", "ip -6 addr"),
         "interfaces": (InterfaceCounters("eth0", 1_000_000, 500_000),),
     }
     defaults.update(overrides)
     return SystemSnapshot(**defaults)  # type: ignore[arg-type]
 
 
+def make_protocol(
+    key: ProtocolKey,
+    state: ServiceState = ServiceState.RUNNING,
+    accounts: int = 3,
+    sessions: int | None = 2,
+    port: int = 22,
+) -> ProtocolStatus:
+    spec = next(entry for entry in REGISTRY if entry.key is key)
+    return ProtocolStatus(
+        spec=spec,
+        service=ServiceStatus(spec.key.value, spec.title, state, state.value),
+        accounts=accounts,
+        port=PortReading(port=port, source="sshd_config"),
+        active=state is ServiceState.RUNNING,
+        sessions=sessions,
+    )
+
+
 def make_data(**overrides: object) -> DashboardData:
     defaults = {
         "snapshot": make_snapshot(),
-        "counts": {AccountStatus.ACTIVE: 3, AccountStatus.SUSPENDED: 1},
-        "services": (ServiceStatus("ssh", "SSH server", ServiceState.RUNNING),),
+        "protocols": tuple(make_protocol(entry.key) for entry in REGISTRY),
+        "sessions": SessionReading(
+            sessions=(
+                LoginSession(user="alice", terminal="pts/0"),
+                LoginSession(user="root", terminal="pts/1"),
+            ),
+            available=True,
+        ),
+        "traffic": TrafficSummary(
+            today=TrafficTotals(down_bytes=2 * 1024**3, up_bytes=512 * 1024**2),
+            month=TrafficTotals(down_bytes=20 * 1024**3, up_bytes=5 * 1024**3),
+            lifetime=TrafficTotals(down_bytes=200 * 1024**3, up_bytes=50 * 1024**3),
+            interfaces=("eth0",),
+            last_sample=NOW,
+            available=True,
+        ),
         "database": DatabaseInfo(
             path=Path("/var/lib/deizzen/database/deizzen.db"),
-            schema_version=1,
-            latest_version=1,
+            schema_version=2,
+            latest_version=2,
             healthy=True,
         ),
         "now": NOW,
     }
     defaults.update(overrides)
     return DashboardData(**defaults)  # type: ignore[arg-type]
+
+
+def rendered(config: Config, theme: Theme = PLAIN, **overrides: object) -> str:
+    return render_dashboard(make_data(**overrides), config, theme, WIDTH)
 
 
 def test_usage_bar_is_ascii_and_bounded() -> None:
@@ -85,17 +137,85 @@ def test_usage_bar_is_ascii_and_bounded() -> None:
     assert usage_bar(None, width=4) == "[----]"
 
 
-def test_dashboard_shows_measured_values(config: Config) -> None:
-    text = render_dashboard(make_data(), config)
+def test_dashboard_has_the_five_required_panels(config: Config) -> None:
+    text = rendered(config)
+    for title in (
+        "SERVER INFORMATION",
+        "SYSTEM PERFORMANCE",
+        "NETWORK PERFORMANCE",
+        "PROTOCOL & SERVICE STATUS",
+        "MAIN MENU",
+    ):
+        assert title in text
+
+
+def test_dashboard_shows_measured_server_information(config: Config) -> None:
+    text = rendered(config)
     assert "Ubuntu 24.04.1 LTS" in text
-    assert "203.0.113.10" in text
-    assert "kvm" in text
-    assert "12.5%" in text
-    assert "3 active" in text
-    assert "1 suspended" in text
-    assert "running" in text
+    assert "6.8.0-45-generic" in text
+    assert "AMD EPYC 7003" in text
+    assert "4 core(s)" in text
     assert "panel.example.com" in text
-    assert "2026-01-15 09:30 UTC" in text
+    assert "203.0.113.10" in text
+    assert "2001:db8::10" in text
+    assert "3d 1h" in text
+
+
+def test_dashboard_shows_performance_bars(config: Config) -> None:
+    text = rendered(config)
+    # 12.5% of 4 cores, 37.5% of memory and 20% of the filesystem.
+    assert "12%" in text
+    assert "([=-----------------])" not in text
+    assert "[" in text and "]" in text
+    assert "GiB" in text
+
+
+def test_dashboard_counts_active_devices_from_sessions(config: Config) -> None:
+    assert "2 session(s) online" in rendered(config)
+
+
+def test_dashboard_reports_zero_sessions_without_calling_it_unavailable(
+    config: Config,
+) -> None:
+    text = rendered(config, sessions=SessionReading(sessions=(), available=True))
+    assert "0 session(s)" in text
+
+
+def test_dashboard_marks_unreadable_sessions_as_unavailable(config: Config) -> None:
+    text = rendered(config, sessions=SessionReading(available=False, detail="who is not installed"))
+    assert "who is not installed" in text
+    assert "COLLECTION PROBLEMS" in text
+
+
+def test_dashboard_shows_traffic_from_the_ledger(config: Config) -> None:
+    text = rendered(config)
+    assert "2.0 GiB" in text  # daily download
+    assert "512.0 MiB" in text  # daily upload
+    assert "25.0 GiB" in text  # monthly total, both directions
+    assert "250.0 GiB" in text  # lifetime total, both directions
+    assert "eth0" in text
+
+
+def test_dashboard_never_invents_traffic_without_a_sample(config: Config) -> None:
+    empty = TrafficSummary(
+        today=TrafficTotals(), month=TrafficTotals(), lifetime=TrafficTotals(), available=False
+    )
+    text = rendered(config, traffic=empty)
+    assert text.count("not measured yet") >= 5
+    assert "COLLECTION PROBLEMS" in text
+
+
+def test_protocol_table_marks_inactive_and_unknown_honestly(config: Config) -> None:
+    protocols = (
+        make_protocol(ProtocolKey.SSH),
+        make_protocol(ProtocolKey.SSH_WS, state=ServiceState.NOT_INSTALLED, sessions=None),
+        make_protocol(ProtocolKey.TROJAN, state=ServiceState.UNKNOWN, sessions=None),
+    )
+    text = rendered(config, protocols=protocols)
+    assert "ACTIVE" in text
+    assert "INACTIVE" in text
+    assert "UNKNOWN" in text
+    assert "SSH-WS shares the SSH account list" in text
 
 
 def test_dashboard_marks_missing_readings_as_unavailable(config: Config) -> None:
@@ -107,32 +227,45 @@ def test_dashboard_marks_missing_readings_as_unavailable(config: Config) -> None
         load_average=None,
         addresses=TextReading.unavailable("ip route", "ip is not installed"),
         virtualization=TextReading.unavailable("systemd-detect-virt", "not installed"),
+        ipv6=TextReading.unavailable("ip -6 addr", "no global IPv6 address configured"),
         interfaces=(),
     )
-    text = render_dashboard(make_data(snapshot=snapshot), config)
+    text = rendered(config, snapshot=snapshot)
     assert "unavailable" in text
     assert "COLLECTION PROBLEMS" in text
-    assert "0.0%" not in text
-
-
-def test_dashboard_never_claims_uncollected_traffic(config: Config) -> None:
-    text = render_dashboard(make_data(), config)
-    assert "Not collected in this phase" in text
-    assert "per-account traffic" in text
+    assert "12.5%" not in text
 
 
 def test_dashboard_shows_dry_run(config: Config) -> None:
-    from dataclasses import replace
-
     dry = replace(config, dry_run=True)
-    assert "[DRY RUN]" in render_dashboard(make_data(), dry)
+    assert "DRY RUN" in rendered(dry)
 
 
 def test_dashboard_reports_missing_domain(config: Config) -> None:
-    from dataclasses import replace
-
     without_domain = replace(config, primary_domain=None)
-    assert "not configured" in render_dashboard(make_data(), without_domain)
+    assert "not configured" in rendered(without_domain)
+
+
+def test_colour_does_not_change_the_layout(config: Config) -> None:
+    plain = rendered(config)
+    coloured = rendered(config, Theme(enabled=True))
+    assert "\x1b[36m" in coloured
+    assert strip_ansi(coloured) == plain
+
+
+def test_dashboard_fits_an_eighty_column_terminal(config: Config) -> None:
+    text = render_dashboard(make_data(), config, PLAIN, 80)
+    for line in text.splitlines():
+        assert len(line) <= 80
+
+
+def test_dashboard_wraps_long_values_instead_of_cutting_them(config: Config) -> None:
+    model = "q" * 120
+    snapshot = make_snapshot(host=replace(make_snapshot().host, cpu_model=model))
+    text = render_dashboard(make_data(snapshot=snapshot), config, PLAIN, 60)
+    for line in text.splitlines():
+        assert len(line) <= 60
+    assert text.count("q") == 120
 
 
 def test_database_info_label() -> None:

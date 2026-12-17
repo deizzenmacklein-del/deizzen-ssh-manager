@@ -1,13 +1,24 @@
 """Interactive terminal menu.
 
-Only options that do real work are shown. The menu calls the same operations as
-the CLI, so nothing here can behave differently from ``deizzen <verb>``.
+The menu is a thin front end: every entry calls the same operation the CLI
+calls, so a menu action and ``deizzen <verb>`` can never behave differently.
+There are no dead entries - :meth:`InteractiveMenu.main_actions` and
+:meth:`InteractiveMenu.more_actions` are checked against the menu definition by
+the test suite, so adding an option without a handler fails the build.
+
+Navigation follows the specification: numbers select a function and ``B``
+returns to the previous menu. ``B`` never takes a number and no number is spent
+on going back.
 """
 
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
+from functools import partial
+from typing import TextIO
 
+from . import console, navigation, screens
 from .commands import (
     AppContext,
     account_detail,
@@ -19,7 +30,6 @@ from .commands import (
     diagnostics_report,
     domain_set,
     domain_show,
-    list_ssh_accounts,
     prompt_password,
     renew_ssh_account,
     run_expiry_sweep,
@@ -27,27 +37,11 @@ from .commands import (
 )
 from .errors import DeizzenError
 from .models import AccountStatus
+from .protocols import ProtocolKey
+from .validation import validate_username
 
-MAIN_MENU = """DEIZZEN VPS MANAGEMENT
-  [1] Server dashboard
-  [2] SSH account management
-  [3] System diagnostics
-  [4] Domain settings
-  [0] Exit
-"""
-
-ACCOUNT_MENU = """SSH ACCOUNT MANAGEMENT
-  [1] Create account
-  [2] List accounts
-  [3] Account details
-  [4] Renew account
-  [5] Suspend account
-  [6] Activate account
-  [7] Change password
-  [8] Delete account
-  [9] Run expiry sweep
-  [0] Back
-"""
+PROMPT = "\n-> Select option: "
+DEFAULT_WIDTH = console.DEFAULT_WIDTH
 
 
 def _ask(prompt: str) -> str:
@@ -58,92 +52,356 @@ def _ask(prompt: str) -> str:
         raise SystemExit("end of input, leaving the menu") from None
 
 
-def run_menu(context: AppContext) -> int:
-    """Interactive loop. Returns the process exit code."""
-    print(dashboard_text(context))
-    while True:
-        print()
-        print(MAIN_MENU)
-        choice = _ask("Select: ")
-        if choice == "1":
-            print()
-            print(dashboard_text(context))
-        elif choice == "2":
-            _account_menu(context)
-        elif choice == "3":
-            report, _ = diagnostics_report(context)
-            print()
-            print(report)
-        elif choice == "4":
-            _domain_menu(context)
-        elif choice in {"0", "q", "exit"}:
-            print("Goodbye.")
-            return 0
-        else:
-            print("Unknown option.")
+class InteractiveMenu:
+    """One interactive session against one :class:`AppContext`."""
 
+    def __init__(
+        self,
+        context: AppContext,
+        theme: console.Theme | None = None,
+        width: int | None = None,
+        stream: TextIO | None = None,
+    ) -> None:
+        self.context = context
+        self.theme = theme if theme is not None else console.PLAIN
+        self.width = width or DEFAULT_WIDTH
+        self.stream = stream or sys.stdout
 
-def _domain_menu(context: AppContext) -> None:
-    print()
-    print(domain_show(context))
-    change = _ask("New primary domain (leave blank to keep): ")
-    if change:
+    # -- output ------------------------------------------------------------ #
+
+    def say(self, text: str) -> None:
+        print(text, file=self.stream, flush=True)
+
+    def show_dashboard(self) -> None:
+        self.context.refresh_time()
+        self.say(dashboard_text(self.context, self.theme, self.width))
+
+    def show_menu(
+        self, title: str, options: tuple[navigation.MenuOption, ...], count: int = 1
+    ) -> None:
+        content = console.columns(
+            navigation.labels(options), theme=self.theme, width=self.width - 4, count=count
+        )
+        self.say("\n".join(console.boxed(title, content, self.theme, self.width)))
+
+    def show_more_actions(self) -> None:
+        lines: list[str] = []
+        for option in navigation.MORE_ACTIONS_MENU:
+            lines.append(self.theme.cyan(option.render()))
+            if option.hint:
+                lines.append("      " + self.theme.dim(option.hint))
+        self.say("\n".join(console.boxed("MORE ACTIONS", lines, self.theme, self.width)))
+
+    def error(self, exc: DeizzenError) -> None:
+        self.say(self.theme.red(f"error: {exc}"))
+
+    # -- handlers ---------------------------------------------------------- #
+
+    def main_actions(self) -> dict[str, Callable[[], object]]:
+        """Every selectable action of the main menu, with the callable behind it."""
+        return {
+            "ssh": self.ssh_menu,
+            "protocol:trojan": partial(self.show_protocol, ProtocolKey.TROJAN),
+            "protocol:vless": partial(self.show_protocol, ProtocolKey.VLESS),
+            "protocol:vmess": partial(self.show_protocol, ProtocolKey.VMESS),
+            "engagement": self.show_engagement,
+            "server": self.show_server,
+            "bandwidth": self.show_bandwidth,
+            "online": self.show_sessions,
+            "diagnostics": self.show_diagnostics,
+            "backup": self.show_backup,
+            "settings": self.settings_menu,
+            "exit": self.exit,
+        }
+
+    def more_actions(self) -> dict[str, Callable[[], object]]:
+        return {
+            "more.domain": self.change_domain,
+            "more.welcome": self.show_welcome,
+            "more.server": self.show_server,
+            "more.protocols": self.show_protocol_config,
+            "more.maintenance": self.maintenance_menu,
+            "more.logs": self.show_logs,
+            "more.database": self.database_menu,
+            "backup": self.show_backup,
+            "diagnostics": self.show_diagnostics,
+            "version": self.show_version,
+        }
+
+    def ssh_actions(self) -> dict[str, Callable[[], object]]:
+        return {
+            "ssh.create": self.create_account,
+            "ssh.renew": self.renew_account,
+            "ssh.suspend": self.suspend_account,
+            "ssh.activate": self.activate_account,
+            "ssh.delete": self.delete_account,
+            "ssh.list": self.show_accounts,
+            "ssh.online": self.show_sessions,
+            "ssh.expired": self.show_expired,
+            "ssh.bandwidth": self.show_bandwidth,
+            "ssh.limits": self.show_limits,
+            "ssh.history": self.show_history,
+            "ssh.detail": self.show_detail,
+            "ssh.password": self.change_password,
+        }
+
+    # -- loops ------------------------------------------------------------- #
+
+    def run(self) -> int:
+        """Main loop. Returns the process exit code."""
+        self.show_dashboard()
+        keep_going = True
+        while keep_going:
+            choice = _ask(PROMPT)
+            if not choice:
+                continue
+            option = navigation.find(navigation.MAIN_WITH_MORE, choice)
+            if option is None:
+                self.say(self.theme.yellow(f"Unknown option {choice!r}; choose 1-12 or L."))
+                continue
+            if option.action == "more":
+                self.run_more_menu()
+                self.show_dashboard()
+                continue
+            keep_going = self.dispatch(self.main_actions(), option)
+            if keep_going:
+                self.show_dashboard()
+        return 0
+
+    def dispatch(
+        self, actions: dict[str, Callable[[], object]], option: navigation.MenuOption
+    ) -> bool:
+        """Run one menu entry. Returns False when the menu should close."""
         try:
-            print(domain_set(context, change))
+            result = actions[option.action]()
         except DeizzenError as exc:
-            _report_error(exc)
+            self.error(exc)
+            return True
+        return result is not False
 
+    def _submenu(
+        self,
+        title: str,
+        options: tuple[navigation.MenuOption, ...],
+        actions: dict[str, Callable[[], object]],
+    ) -> None:
+        while True:
+            self.show_menu(title, options)
+            choice = _ask(PROMPT)
+            if not choice:
+                continue
+            option = navigation.find(options, choice)
+            if option is None:
+                self.say(self.theme.yellow(f"Unknown option {choice!r}."))
+                continue
+            if option.action == "back":
+                return
+            self.dispatch(actions, option)
 
-def _account_menu(context: AppContext) -> None:
-    while True:
-        print()
-        print(ACCOUNT_MENU)
-        choice = _ask("Select: ")
-        if choice in {"0", ""}:
-            return
-        try:
-            _account_action(context, choice)
-        except DeizzenError as exc:
-            _report_error(exc)
+    def ssh_menu(self) -> None:
+        self._submenu("SSH ACCOUNT MANAGEMENT", navigation.SSH_MENU, self.ssh_actions())
 
+    def run_more_menu(self) -> None:
+        while True:
+            self.show_more_actions()
+            choice = _ask(PROMPT)
+            if not choice:
+                continue
+            option = navigation.find(navigation.MORE_ACTIONS_MENU, choice)
+            if option is None:
+                self.say(self.theme.yellow(f"Unknown option {choice!r}."))
+                continue
+            if option.action == "back":
+                return
+            self.dispatch(self.more_actions(), option)
 
-def _account_action(context: AppContext, choice: str) -> None:
-    if choice == "1":
+    def settings_menu(self) -> None:
+        self.say(screens.settings_screen(self.context, self.theme, self.width))
+
+    def maintenance_menu(self) -> None:
+        self.context.refresh_time()
+        self.say(screens.maintenance_screen(self.context, self.theme, self.width))
+        if _ask("\nRun the expiry sweep now? [y/N]: ").lower() in {"y", "yes"}:
+            self.context.refresh_time()
+            self.say(run_expiry_sweep(self.context))
+
+    def database_menu(self) -> None:
+        self.say(screens.database_screen(self.context, self.theme, self.width))
+
+    # -- informational actions -------------------------------------------- #
+
+    def show_protocol(self, key: ProtocolKey) -> None:
+        self.say(screens.protocol_screen(self.context, key.value, self.theme, self.width))
+
+    def show_engagement(self) -> None:
+        self.say(screens.engagement_screen(self.context, self.theme, self.width))
+
+    def show_server(self) -> None:
+        self.say(screens.server_screen(self.context, self.theme, self.width))
+
+    def show_bandwidth(self) -> None:
+        self.say(screens.bandwidth_screen(self.context, self.theme, self.width))
+
+    def show_sessions(self) -> None:
+        self.say(screens.sessions_screen(self.context, self.theme, self.width))
+
+    def show_backup(self) -> None:
+        self.say(screens.backup_screen(self.context, self.theme, self.width))
+
+    def show_welcome(self) -> None:
+        self.say(screens.welcome_screen(self.context, self.theme, self.width))
+
+    def show_protocol_config(self) -> None:
+        self.say(screens.protocol_config_screen(self.context, self.theme, self.width))
+
+    def show_logs(self) -> None:
+        self.say(screens.logs_screen(self.context, self.theme, self.width))
+
+    def show_version(self) -> None:
+        self.say(screens.version_screen(self.context, self.theme, self.width))
+
+    def show_diagnostics(self) -> None:
+        report, failed = diagnostics_report(self.context)
+        self.say(report)
+        if failed:
+            self.say(self.theme.yellow("Some diagnostic checks failed; see the FAIL rows above."))
+
+    def show_limits(self) -> None:
+        self.say(
+            "\n".join(
+                console.boxed(
+                    "CONNECTION LIMITS",
+                    [
+                        self.theme.yellow(
+                            "Per-account connection limits are not implemented in this release "
+                            "(Phase 2)."
+                        ),
+                        "",
+                        "No limit is stored for any account and no limit is enforced. The "
+                        "underlying sshd option is not managed by DEIZZEN yet.",
+                        self.theme.dim(
+                            "A limit that is stored but not enforced would be worse than none: "
+                            "it would look like protection that does not exist."
+                        ),
+                    ],
+                    self.theme,
+                    self.width,
+                )
+            )
+        )
+
+    def show_history(self) -> None:
+        self.say(screens.logs_screen(self.context, self.theme, self.width))
+
+    # -- account actions --------------------------------------------------- #
+
+    def create_account(self) -> None:
         username = _ask("Username: ")
+        # Reject a bad username before asking for a password, so the operator is
+        # not typing a secret for an account that cannot exist.
+        validate_username(username)
         password = prompt_password(username)
-        expiry = _ask("Expiry (YYYY-MM-DD or 30d): ")
-        quota = _ask("Quota (blank for unlimited): ") or "unlimited"
+        expiry = _ask("Expiry (days, e.g. 30, or YYYY-MM-DD): ")
+        quota = _ask("Bandwidth quota (GB, or 0 for unlimited): ") or "unlimited"
         notes = _ask("Note (optional): ")
-        print()
-        print(create_ssh_account(context, username, password, expiry, quota, notes))
-    elif choice == "2":
-        status = _ask("Filter by status (blank for all): ")
-        statuses = [AccountStatus(status)] if status else None
-        print(list_ssh_accounts(context, statuses))
-    elif choice == "3":
-        print(account_detail(context, _ask("Username: ")))
-    elif choice == "4":
+        self.context.refresh_time()
+        self.say(
+            create_ssh_account(
+                self.context, username, password, _expiry_input(expiry), _quota_input(quota), notes
+            )
+        )
+
+    def renew_account(self) -> None:
         username = _ask("Username: ")
-        print(renew_ssh_account(context, username, _ask("New expiry: ")))
-    elif choice == "5":
-        print(suspend_ssh_account(context, _ask("Username: ")).status.value)
-    elif choice == "6":
-        print(activate_ssh_account(context, _ask("Username: ")).status.value)
-    elif choice == "7":
+        expiry = _ask("New expiry (days, e.g. 30, or YYYY-MM-DD): ")
+        self.context.refresh_time()
+        account = renew_ssh_account(self.context, username, _expiry_input(expiry))
+        self.say(f"{account.username}: expires {account.expires_on or 'never'}")
+
+    def suspend_account(self) -> None:
+        account = suspend_ssh_account(self.context, _ask("Username: "))
+        self.say(f"{account.username}: {account.status.value}")
+
+    def activate_account(self) -> None:
+        account = activate_ssh_account(self.context, _ask("Username: "))
+        self.say(f"{account.username}: {account.status.value}")
+
+    def delete_account(self) -> None:
         username = _ask("Username: ")
-        change_ssh_password(context, username, prompt_password(username))
-        print(f"{username}: password updated")
-    elif choice == "8":
+        if _ask(f"Delete {username} and its home directory? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        account = delete_ssh_account(self.context, username)
+        self.say(f"{account.username}: {account.status.value}")
+
+    def show_accounts(self) -> None:
+        status = _ask("Status filter (active/suspended/expired, blank for all): ")
+        statuses: list[AccountStatus] | None = None
+        if status:
+            try:
+                statuses = [AccountStatus(status.lower())]
+            except ValueError:
+                self.say(self.theme.yellow(f"Unknown status {status!r}."))
+                return
+        self.say(screens.account_list_screen(self.context, statuses, self.theme, self.width))
+
+    def show_expired(self) -> None:
+        self.say(
+            screens.account_list_screen(
+                self.context, [AccountStatus.EXPIRED], self.theme, self.width
+            )
+        )
+
+    def show_detail(self) -> None:
+        self.say(account_detail(self.context, _ask("Username: ")))
+
+    def change_password(self) -> None:
         username = _ask("Username: ")
-        if _ask(f"Delete {username}? [y/N]: ").lower() in {"y", "yes"}:
-            print(delete_ssh_account(context, username).status.value)
-        else:
-            print("cancelled")
-    elif choice == "9":
-        print(run_expiry_sweep(context))
-    else:
-        print("Unknown option.")
+        validate_username(username)
+        change_ssh_password(self.context, username, prompt_password(username))
+        self.say(f"{username}: password updated")
+
+    def change_domain(self) -> None:
+        self.say(domain_show(self.context))
+        new_domain = _ask("New primary domain (blank to keep the current one): ")
+        if not new_domain:
+            self.say("unchanged")
+            return
+        self.say(f"About to set the primary domain to {new_domain}.")
+        if _ask("Apply this change? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.say(domain_set(self.context, new_domain))
+
+    def exit(self) -> bool:
+        self.say("Goodbye.")
+        return False
 
 
-def _report_error(exc: DeizzenError) -> None:
-    print(f"error: {exc}", file=sys.stderr)
+def _expiry_input(value: str) -> str:
+    """Accept a bare number of days as well as the forms the CLI accepts."""
+    text = value.strip()
+    if text.isdigit():
+        return f"{int(text)}d"
+    return text
+
+
+def _quota_input(value: str) -> str:
+    """``0`` means unlimited, exactly as the account form promises."""
+    text = value.strip()
+    if text in {"", "0"}:
+        return "unlimited"
+    if text.replace(".", "", 1).isdigit():
+        return f"{text}G"
+    return text
+
+
+def run_menu(
+    context: AppContext,
+    theme: console.Theme | None = None,
+    width: int | None = None,
+    stream: TextIO | None = None,
+) -> int:
+    """Open the interactive menu. Returns the process exit code."""
+    return InteractiveMenu(context, theme, width, stream).run()
