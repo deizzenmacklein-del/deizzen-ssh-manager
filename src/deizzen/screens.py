@@ -24,6 +24,7 @@ from .commands import (
     AppContext,
     dashboard_data,
     database_info,
+    managed_accounts,
     migration_status,
     resolved_ssh_port,
     scan_sessions,
@@ -32,7 +33,7 @@ from .commands import (
 )
 from .console import PLAIN, Theme
 from .errors import ValidationError
-from .models import Account, AccountStatus
+from .models import Account, AccountStatus, Protocol
 from .protocols import ProtocolKey
 from .timeutil import format_local, parse_timestamp
 from .validation import format_bytes
@@ -75,10 +76,15 @@ def engagement_screen(
     """Totals, distribution and activity from the account records."""
     context.migrate()
     sessions = scan_sessions(context)
-    accounts = context.service().managed_accounts()
+    accounts = managed_accounts(context)
     with context.database.session() as connection:
         engagement = reports.engagement_summary(
-            connection, accounts, sessions, context.now, context.config.tz
+            connection,
+            accounts,
+            sessions,
+            context.now,
+            context.config.tz,
+            online_accounts_source=managed_accounts(context, Protocol.SSH),
         )
     return reports.render_engagement(engagement, _theme(theme), _width(width))
 
@@ -89,7 +95,7 @@ def sessions_screen(
     """Who is logged in right now, from the host login records."""
     context.migrate()
     sessions = scan_sessions(context)
-    accounts = context.service().managed_accounts()
+    accounts = managed_accounts(context, Protocol.SSH)
     return reports.render_sessions(
         sessions, accounts, context.config.tz, _theme(theme), _width(width)
     )
@@ -101,7 +107,29 @@ def bandwidth_screen(
     """Server traffic and measured per-account usage in two separate panels."""
     context.migrate()
     traffic = traffic_summary(context)
-    accounts = context.service().managed_accounts()
+    accounts = managed_accounts(context)
+    overview = usage_overview(context, accounts=accounts)
+    readings = quotas.readings(
+        accounts,
+        overview,
+        warn_percent=context.config.quota_warn_percent,
+        alert_percent=context.config.quota_alert_percent,
+    )
+    return reports.render_bandwidth(
+        traffic, accounts, overview, readings, context.config.tz, _theme(theme), _width(width)
+    )
+
+
+def protocol_bandwidth_screen(
+    context: AppContext,
+    protocol: Protocol,
+    theme: Theme | None = None,
+    width: int | None = None,
+) -> str:
+    """Server traffic plus the measured usage of one protocol family."""
+    context.migrate()
+    traffic = traffic_summary(context)
+    accounts = managed_accounts(context, protocol)
     overview = usage_overview(context, accounts=accounts)
     readings = quotas.readings(
         accounts,
@@ -120,10 +148,14 @@ def account_usage_screen(
     history_days: int = 14,
     theme: Theme | None = None,
     width: int | None = None,
+    protocol: Protocol = Protocol.SSH,
 ) -> str:
     """One account's measured usage: quota, day, month, lifetime and history."""
     context.migrate()
-    account = context.service().get_account(username)
+    if protocol is Protocol.SSH:
+        account = context.service().get_account(username)
+    else:
+        account = context.proxy_service().get_account(username, protocol)
     overview = usage_overview(context, record=False, accounts=[account])
     with context.database.session() as connection:
         account_usage = usage.account_usage(
@@ -137,7 +169,13 @@ def account_usage_screen(
         measurable=overview.has_measurements,
     )
     return reports.render_account_usage(
-        account, account_usage, reading, context.config.tz, _theme(theme), _width(width)
+        account,
+        account_usage,
+        reading,
+        context.config.tz,
+        _theme(theme),
+        _width(width),
+        measurement_available=overview.protocol_measured(account.protocol),
     )
 
 
@@ -183,10 +221,11 @@ def account_list_page(
     page_size: int = ACCOUNT_PAGE_SIZE,
     theme: Theme | None = None,
     width: int | None = None,
+    protocol: Protocol = Protocol.SSH,
 ) -> AccountListPage:
-    """The SSH account list with the columns the specification asks for."""
+    """The account list for one protocol, with the specified columns."""
     stream = _theme(theme)
-    accounts = context.service().managed_accounts()
+    accounts = managed_accounts(context, protocol)
     if statuses is not None:
         wanted = set(statuses)
         accounts = [account for account in accounts if account.status in wanted]
@@ -208,7 +247,7 @@ def account_list_page(
     pages = max(1, -(-total // page_size))
     current = min(max(page, 1), pages)
     start = (current - 1) * page_size
-    sessions = scan_sessions(context)
+    sessions = scan_sessions(context) if protocol is Protocol.SSH else None
     accounts_page = accounts[start : start + page_size]
     overview = usage_overview(context, record=False, accounts=accounts)
     readings = quotas.readings(
@@ -219,7 +258,9 @@ def account_list_page(
     )
     rows = []
     for account in accounts_page:
-        if sessions.for_user(account.username):
+        if sessions is None:
+            online = "not measured"
+        elif sessions.for_user(account.username):
             online = "online"
         elif sessions.available:
             online = "offline"
@@ -231,7 +272,7 @@ def account_list_page(
             status += " (quota)"
         reading = readings.get(account.id)
         source = usage.source_for(account.protocol)
-        if source is not None and source.measured:
+        if source is not None and source.measured and overview.protocol_measured(account.protocol):
             account_usage = overview.for_account(account.id)
             used_bytes = account_usage.quota_used.total_bytes if account_usage else 0
             percent = reading.percent_label() if reading is not None else "-"
@@ -250,22 +291,39 @@ def account_list_page(
                 online,
             ]
         )
-    title = "ACCOUNT LIST" if pages == 1 else f"ACCOUNT LIST (PAGE {current} OF {pages})"
-    notes = [
-        stream.dim(
-            "Used: measured traffic on this account's SSH connections since its quota "
-            "counters were last reset, with the share of the quota. Protocols without a "
-            "measurement source stay 'not measured', never estimated."
-        ),
-        stream.dim(
-            "Max: simultaneous login sessions enforced by PAM maxlogins; "
-            "'unlimited' means no PAM entry."
-        ),
-        stream.dim(
-            "Online: a logged-in session for that user right now, not a device count. "
-            "'unknown' means the host login records could not be read."
-        ),
-    ]
+    label = "ACCOUNT LIST" if protocol is Protocol.SSH else f"{protocol.label} ACCOUNT LIST"
+    title = label if pages == 1 else f"{label} (PAGE {current} OF {pages})"
+    if protocol is Protocol.SSH:
+        notes = [
+            stream.dim(
+                "Used: measured traffic on this account's SSH connections since its quota "
+                "counters were last reset, with the share of the quota. Protocols without a "
+                "measurement source stay 'not measured', never estimated."
+            ),
+            stream.dim(
+                "Max: simultaneous login sessions enforced by PAM maxlogins; "
+                "'unlimited' means no PAM entry."
+            ),
+            stream.dim(
+                "Online: a logged-in session for that user right now, not a device count. "
+                "'unknown' means the host login records could not be read."
+            ),
+        ]
+    else:
+        notes = [
+            stream.dim(
+                "Used: Xray StatsService counters for this engine identity, with the share of "
+                "the quota. It stays 'not measured' until the proxy collector runs."
+            ),
+            stream.dim(
+                "Max: Xray has no per-account simultaneous connection limit; DEIZZEN refuses "
+                "to store one rather than display protection that does not exist."
+            ),
+            stream.dim(
+                "Online: this release has no per-account proxy session source, so it prints "
+                "'not measured' instead of guessing from open sockets."
+            ),
+        ]
     if pages > 1:
         notes.append(stream.dim(f"Showing {start + 1}-{start + len(rows)} of {total} accounts."))
     return AccountListPage(
@@ -299,15 +357,16 @@ def account_list_screen(
     statuses: list[AccountStatus] | None = None,
     theme: Theme | None = None,
     width: int | None = None,
+    protocol: Protocol = Protocol.SSH,
 ) -> str:
     """First page of the account list, for callers that do not need paging."""
-    return account_list_page(context, statuses, theme=theme, width=width).text
+    return account_list_page(context, statuses, theme=theme, width=width, protocol=protocol).text
 
 
 def limits_screen(context: AppContext, theme: Theme | None = None, width: int | None = None) -> str:
     """Stored connection limits next to the entries that actually enforce them."""
     stream = _theme(theme)
-    accounts = context.service().managed_accounts()
+    accounts = managed_accounts(context, Protocol.SSH)
     limits = context.service().connection_limits()
     support = context.service().limit_support()
     rows: list[list[str]] = []
@@ -599,7 +658,7 @@ def maintenance_screen(
     """What the daily maintenance would do, before anything is done."""
     stream = _theme(theme)
     context.migrate()
-    accounts = context.service().managed_accounts()
+    accounts = managed_accounts(context)
     due = [
         account
         for account in accounts
@@ -843,7 +902,7 @@ def version_screen(
             "VERSION INFORMATION",
             [
                 ("DEIZZEN ORBIT", stream.value(__version__)),
-                ("Release phase", "Phase 3 - measured bandwidth and quotas"),
+                ("Release phase", "Phase 4 - Xray proxy protocols"),
                 (
                     "Python",
                     f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",

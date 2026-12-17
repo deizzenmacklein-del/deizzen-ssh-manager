@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 from .errors import DeizzenError
 from .models import AccountStatus
 from .provisioning import SshAccountService
+from .proxy_provisioning import XrayAccountService
 from .timeutil import utcnow
 
 SWEEP_STATUSES = (AccountStatus.ACTIVE, AccountStatus.SUSPENDED)
@@ -86,4 +87,47 @@ def expire_due(
         examined_at=moment,
         expired=tuple(expired),
         failures=tuple(failures),
+    )
+
+
+def expire_proxy_due(
+    service: XrayAccountService,
+    now: datetime | None = None,
+    tz: ZoneInfo | None = None,
+) -> ExpiryReport:
+    """Revoke every expired proxy account across the three Xray families."""
+    moment = now or utcnow()
+    timezone_ = tz or service.timezone
+    candidates = service.managed_accounts()
+    candidates = [account for account in candidates if account.status in SWEEP_STATUSES]
+    expired: list[str] = []
+    failures: list[ExpiryFailure] = []
+    for account in candidates:
+        if not account.is_expired(moment, timezone_):
+            continue
+        try:
+            service.expire(account.username, account.protocol)
+        except DeizzenError as exc:
+            failures.append(
+                ExpiryFailure(
+                    username=f"{account.username} ({account.protocol.value})",
+                    reason=str(exc),
+                )
+            )
+            continue
+        expired.append(f"{account.username} ({account.protocol.value})")
+    return ExpiryReport(
+        checked=len(candidates),
+        examined_at=moment,
+        expired=tuple(expired),
+        failures=tuple(failures),
+    )
+
+
+def merge_reports(first: ExpiryReport, second: ExpiryReport) -> ExpiryReport:
+    return ExpiryReport(
+        checked=first.checked + second.checked,
+        examined_at=first.examined_at,
+        expired=first.expired + second.expired,
+        failures=first.failures + second.failures,
     )

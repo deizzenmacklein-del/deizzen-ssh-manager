@@ -25,7 +25,12 @@ Do not include passwords, keys or host details in a public report.
   cannot be represented safely in the `user:password` record (`:`, CR, LF, NUL)
   and values over 128 characters. A short or repetitive password is accepted and
   reported as a warning on the receipt; it is never silently changed.
-* No private or public keys are handled in this phase.
+* Proxy credentials (VLESS/VMess UUIDs, Trojan passwords) are written to a
+  root-only store under `/etc/deizzen/secrets/xray` (directory 0700, file 0600),
+  not to SQLite. They are passed to the engine through a temporary JSON file, not
+  through argv. The `XrayCredential` representation hides both fields.
+* No TLS private key is copied by DEIZZEN. `xray setup` stores the configured
+  path in the engine configuration; the key stays where the administrator put it.
 
 ## Command execution
 
@@ -35,7 +40,11 @@ Do not include passwords, keys or host details in a public report.
   list and the 32 character `useradd` limit before any command runs.
 * Only a fixed set of commands is used: `useradd`, `usermod`, `userdel`,
   `chage`, `chpasswd`, `kill -TERM` for a quota lock, plus read-only `ip`,
-  `systemctl`, `who` and `ss`.
+  `systemctl`, `who`, `ss` and `xray version|api|run -test`.
+* Xray user changes are argv calls to the official CLI on the loopback API; the
+  engine credential travels in a mode-0600 temporary file, never in the command
+  line. `systemctl restart` is only issued by an explicit
+  `deizzen xray setup --restart`.
 * `deizzen.run.SubprocessRunner` is the only place that starts a process.
 * Login limits are written to one marked block in
   `/etc/security/limits.d/deizzen.conf`. The file is replaced atomically with
@@ -54,8 +63,12 @@ Do not include passwords, keys or host details in a public report.
   sshd PAM session stack and that the session records it counts in
   (`/run/utmp`) exist. If either is missing, the operation fails instead of
   writing a limit no service will read.
-* Services DEIZZEN manages in this phase are read through systemd; nothing is
-  started, stopped or restarted yet.
+* Services DEIZZEN manages in this phase are read through systemd. The only
+  restart DEIZZEN can issue is the explicit Xray restart after a validated
+  setup; nothing else is started, stopped or restarted.
+* Xray configuration changes require root, are validated by the engine before
+  replacement, are written atomically with mode 0600 and keep the previous file
+  as a `.deizzen-backup`.
 
 ## What the console reads
 
@@ -68,7 +81,9 @@ The dashboard and the report screens are read-only, and every source is named:
 * `systemctl is-active` / `is-failed` / `list-unit-files` for service state;
 * `who` for authenticated logins;
 * `ss -H -t -n -p -i` for per-connection byte counters, and
-  `/proc/<pid>/status` for the owning process's name and uid.
+  `/proc/<pid>/status` for the owning process's name and uid;
+* `xray api statsquery` and `xray api statssys` on loopback for proxy counters
+  and the engine identity.
 
 The writes a dashboard render performs are traffic samples: interface counters
 go to `traffic_counters` and the increase to `traffic_daily`, while the
@@ -84,7 +99,11 @@ guessing.
   file can be written with mode 0600. Installing with the documented permissions
   keeps both out of reach of ordinary accounts.
 * No secrets are stored in the database. It holds usernames, statuses, quotas,
-  login limits, expiry dates, server traffic totals and audit history.
+  login limits, expiry dates, server traffic totals, the Xray identity mapping
+  (`xray_account_map.email`, which is not a credential) and audit history.
+* The database does not hold proxy UUIDs or Trojan passwords. Deleting an
+  account removes its credential file; a failed deletion reports the cleanup
+  problem rather than pretending the secret is gone.
 * Audit events record the actor, action, target, outcome and environment, but
   never credentials.
 
@@ -112,18 +131,24 @@ layer. The consequences are part of the policy, not a bug:
 
 ## Bandwidth measurement and quota enforcement
 
-* Measurement is read-only: one `ss` invocation and reads of `/proc`. Nothing is
-  captured, no packet contents are inspected, and no firewall rule is added.
+* Measurement is read-only: one `ss` invocation, reads of `/proc`, and the Xray
+  StatsService query on loopback. Nothing is captured, no packet contents are
+  inspected, and no firewall rule is added.
 * Attribution uses kernel facts (the uid that owns the sshd session process), not
   a username parsed from a log line, so a crafted log entry cannot move traffic
   from one account to another.
 * Only connections on the SSH service port, owned by an `sshd` session process,
   are counted. The account's other processes are not.
-* A quota lock needs root. It runs the same revocation as a manual suspension
-  (locked password, non-login shell) and then signals the account's open
-  sessions. It signals **only** processes whose real uid is that account's and
-  whose name is an SSH session process, so no other account or service is
-  touched. The action is audited as `ssh.quota_suspend` and is idempotent.
+* A quota lock needs root. For SSH it runs the same revocation as a manual
+  suspension (locked password, non-login shell) and signals only processes whose
+  real uid is that account's and whose name is an SSH session process. For a
+  proxy account it removes the Xray client from the running engine and from the
+  configuration, and verifies the user is gone. The actions are audited as
+  `ssh.quota_suspend` and `<protocol>.quota_suspend`, and are idempotent.
+* Removing a proxy client stops new connections but does **not** terminate an
+  already established Xray connection. This is a limitation of the engine API,
+  not hidden; blocking a source IP was rejected because another account may sit
+  behind the same address.
 * An account whose usage cannot be measured (`UNKNOWN`) is never locked, and an
   unlimited account is never restricted.
 * `usage reset` clears only the counters that count against the quota; the daily
@@ -162,17 +187,21 @@ These are real and must be closed before the affected feature is advertised:
    kernel's connection counters at sampling time, so enforcement stops an account
    only when the sweep sees the overshoot. There is no per-packet rate limiter and
    no byte-exact ceiling; `docs/BANDWIDTH_ACCOUNTING.md` states the accuracy.
-   Per-account measurement exists for SSH only - Trojan, VLESS and VMess need the
-   Xray statistics API and are reported as not measured.
+   Per-account measurement exists for SSH and for Xray protocols; an established
+   proxy connection can still transfer after its client is removed.
 7. **Live PAM enforcement is proven on the hosts that were tested, not on a
    booted Ubuntu server.** Real `sshd` logins were refused by a stored limit on
    Ubuntu 22.04.5, Ubuntu 24.04.5 and Amazon Linux 2023; a systemd-booted Ubuntu
    VPS was not available. Re-check with `deizzen limits` after installation.
-8. **No connection formats are client-tested.** The quick field and payloads are
-   documented in `docs/CLIENT_COMPATIBILITY.md` as unverified. The SSH-WebSocket
-   relay does not exist yet.
-9. **Status screens are not operations.** Screens for features that are not
+8. **No third-party client is tested.** Proxy share links and the SSH quick field
+   are documented in `docs/CLIENT_COMPATIBILITY.md`; an Xray client verified the
+   protocol and counters, but no Android/desktop VPN application was driven. The
+   SSH-WebSocket relay does not exist yet.
+9. **Xray is not installed by DEIZZEN.** The administrator must install it,
+   create the service and run `deizzen xray setup`. The API must stay on
+   loopback; the configuration rejects anything else.
+10. **Status screens are not operations.** Screens for features that are not
    implemented (welcome message, backup, updates) state that plainly and show
    only facts they can verify. They never change anything.
-10. **The audit log is not tamper-evident.** It is append-only by convention, not
+11. **The audit log is not tamper-evident.** It is append-only by convention, not
     cryptographically chained.

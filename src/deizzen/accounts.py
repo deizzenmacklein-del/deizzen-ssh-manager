@@ -18,6 +18,8 @@ from .models import (
     Protocol,
     SshAccountLink,
     SshUidEntry,
+    XrayAccountLink,
+    XrayCounter,
     ensure_transition,
 )
 from .timeutil import format_date, format_timestamp, parse_date, parse_timestamp
@@ -311,3 +313,121 @@ class SshAccountMapRepository:
             )
             for row in rows
         }
+
+
+class XrayAccountMapRepository:
+    """Storage for the Xray identity behind each proxy account."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._connection = connection
+
+    def add(self, link: XrayAccountLink) -> None:
+        self._connection.execute(
+            "INSERT INTO xray_account_map "
+            "(account_id, protocol, email, inbound_tag, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                link.account_id,
+                link.protocol.value,
+                link.email,
+                link.inbound_tag,
+                format_timestamp(link.created_at),
+            ),
+        )
+
+    def get(self, account_id: int) -> XrayAccountLink | None:
+        row = self._connection.execute(
+            "SELECT * FROM xray_account_map WHERE account_id = ?", (account_id,)
+        ).fetchone()
+        return _xray_link(row) if row else None
+
+    def by_email(self, email: str) -> XrayAccountLink | None:
+        row = self._connection.execute(
+            "SELECT * FROM xray_account_map WHERE email = ?", (email,)
+        ).fetchone()
+        return _xray_link(row) if row else None
+
+    def list(self, protocol: Protocol | None = None) -> list[XrayAccountLink]:
+        if protocol is None:
+            rows = self._connection.execute(
+                "SELECT * FROM xray_account_map ORDER BY account_id"
+            ).fetchall()
+        else:
+            rows = self._connection.execute(
+                "SELECT * FROM xray_account_map WHERE protocol = ? ORDER BY account_id",
+                (protocol.value,),
+            ).fetchall()
+        return [_xray_link(row) for row in rows]
+
+    def remove(self, account_id: int) -> None:
+        self._connection.execute("DELETE FROM xray_account_map WHERE account_id = ?", (account_id,))
+
+    def set_inbound_tag(self, account_id: int, inbound_tag: str) -> None:
+        self._connection.execute(
+            "UPDATE xray_account_map SET inbound_tag = ? WHERE account_id = ?",
+            (inbound_tag, account_id),
+        )
+
+
+def _xray_link(row: sqlite3.Row) -> XrayAccountLink:
+    return XrayAccountLink(
+        account_id=int(row["account_id"]),
+        protocol=Protocol(row["protocol"]),
+        email=str(row["email"]),
+        inbound_tag=str(row["inbound_tag"]),
+        created_at=parse_timestamp(row["created_at"]) or datetime.min,
+    )
+
+
+class XrayCounterRepository:
+    """Storage for the last cumulative counters read from Xray."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._connection = connection
+
+    def get(self, protocol: Protocol, email: str) -> XrayCounter | None:
+        row = self._connection.execute(
+            "SELECT * FROM xray_counters WHERE protocol = ? AND email = ?",
+            (protocol.value, email),
+        ).fetchone()
+        if row is None:
+            return None
+        return XrayCounter(
+            protocol=Protocol(row["protocol"]),
+            email=str(row["email"]),
+            account_id=int(row["account_id"]),
+            down_bytes=int(row["down_bytes"]),
+            up_bytes=int(row["up_bytes"]),
+            engine_id=str(row["engine_id"] or ""),
+            sampled_at=parse_timestamp(row["sampled_at"]) or datetime.min,
+        )
+
+    def upsert(self, counter: XrayCounter) -> None:
+        self._connection.execute(
+            """
+            INSERT INTO xray_counters
+                (protocol, email, account_id, down_bytes, up_bytes, engine_id, sampled_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (protocol, email) DO UPDATE SET
+                account_id = excluded.account_id,
+                down_bytes = excluded.down_bytes,
+                up_bytes = excluded.up_bytes,
+                engine_id = excluded.engine_id,
+                sampled_at = excluded.sampled_at
+            """,
+            (
+                counter.protocol.value,
+                counter.email,
+                counter.account_id,
+                counter.down_bytes,
+                counter.up_bytes,
+                counter.engine_id,
+                format_timestamp(counter.sampled_at),
+            ),
+        )
+
+    def remove(self, protocol: Protocol, email: str) -> None:
+        self._connection.execute(
+            "DELETE FROM xray_counters WHERE protocol = ? AND email = ?",
+            (protocol.value, email),
+        )

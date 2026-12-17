@@ -269,7 +269,7 @@ def test_protocol_detail_uses_the_dashboard_vocabulary() -> None:
     assert "systemctl is missing" in text
 
 
-def test_protocol_detail_says_a_proxy_protocol_is_not_implemented() -> None:
+def test_protocol_detail_describes_the_proxy_management_path() -> None:
     spec = REGISTRY[2]
     status = ProtocolStatus(
         spec=spec,
@@ -281,5 +281,6 @@ def test_protocol_detail_says_a_proxy_protocol_is_not_implemented() -> None:
     text = reports.render_protocol_detail(status, PLAIN, WIDTH)
     flat = flat_text(text)
     assert "INACTIVE" in text
-    assert "NOT implemented in this release" in flat
+    assert "TROJAN MANAGEMENT menu" in flat
+    assert "reachable Xray API" in flat
     assert "no unit file" in text

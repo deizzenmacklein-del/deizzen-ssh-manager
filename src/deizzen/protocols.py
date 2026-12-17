@@ -92,9 +92,9 @@ TROJAN = ProtocolSpec(
     account_protocol=Protocol.TROJAN,
     default_port=443,
     service_units=("deizzen-xray", "xray"),
-    manages_accounts=False,
+    manages_accounts=True,
     session_source="not measured",
-    note="Xray inbound; protocol integration is a later phase",
+    note="Xray client identity in the managed Trojan inbound",
 )
 
 VLESS = ProtocolSpec(
@@ -103,9 +103,9 @@ VLESS = ProtocolSpec(
     account_protocol=Protocol.VLESS,
     default_port=443,
     service_units=("deizzen-xray", "xray"),
-    manages_accounts=False,
+    manages_accounts=True,
     session_source="not measured",
-    note="Xray inbound; protocol integration is a later phase",
+    note="Xray client identity in the managed VLESS inbound",
 )
 
 VMESS = ProtocolSpec(
@@ -114,9 +114,9 @@ VMESS = ProtocolSpec(
     account_protocol=Protocol.VMESS,
     default_port=443,
     service_units=("deizzen-xray", "xray"),
-    manages_accounts=False,
+    manages_accounts=True,
     session_source="not measured",
-    note="Xray inbound; protocol integration is a later phase",
+    note="Xray client identity in the managed VMess inbound",
 )
 
 #: Protocol rows in dashboard order.
@@ -215,9 +215,11 @@ def probe_protocols(
     ssh_port: int | None = None,
     ssh_port_source: str = "",
     registry: Sequence[ProtocolSpec] = REGISTRY,
+    ports: Mapping[ProtocolKey, PortReading] | None = None,
 ) -> tuple[ProtocolStatus, ...]:
     """Probe every protocol row. Nothing here changes the host."""
     counts = accounts or {}
+    overrides = ports or {}
     statuses: list[ProtocolStatus] = []
     for spec in registry:
         service = probe_service(spec, probe)
@@ -226,7 +228,7 @@ def probe_protocols(
                 spec=spec,
                 service=service,
                 accounts=counts.get(spec.key, 0),
-                port=port_for(spec, config, ssh_port, ssh_port_source),
+                port=overrides.get(spec.key) or port_for(spec, config, ssh_port, ssh_port_source),
                 active=service.state is ServiceState.RUNNING,
             )
         )

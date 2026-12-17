@@ -69,7 +69,7 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | Change quota / reset usage, both audited | implemented and verified |
 | Usage history kept across a reset and an account deletion | implemented and verified |
 | Dashboard figures for measured / near-quota / over-quota accounts | implemented and verified |
-| Trojan, VLESS, VMess per-account usage | not implemented - ORB-001, Phase 4: needs the Xray statistics API, an account-to-identity map and quota enforcement |
+| Trojan, VLESS, VMess per-account usage | implemented and exercised on a real Xray engine (ORB-001): per-identity StatsService counters, replay and restart handling, quota revocation. Booted Ubuntu and third-party clients remain |
 | SSH-WS counted separately from SSH | not implemented - ORB-002, Phase 5: today it is the same sshd connection and is counted as SSH; separation is unverified |
 | Exact quota cutoff | not implemented - ORB-003, Phase 5: enforcement is at sample time and can overshoot |
 | Automatic sampling | not implemented - ORB-004, Phase 6: manual command or operator-installed cron only |
@@ -83,8 +83,8 @@ view by phase.
 
 | ID | Feature | Phase |
 | --- | --- | --- |
-| ORB-006 | Xray installation, managed configuration, staged activation and Trojan/VLESS/VMess accounts | 4 |
-| ORB-001 | Proxy per-account bandwidth accounting and quota enforcement | 4 |
+| ORB-006 | Xray managed configuration, staged activation and Trojan/VLESS/VMess accounts | 4 (implemented, Ubuntu/client recheck in 7) |
+| ORB-001 | Proxy per-account bandwidth accounting and quota enforcement | 4 (implemented, Ubuntu/client recheck in 7) |
 | ORB-007 | SSH-over-WebSocket relay and real-client payload verification | 4 |
 | ORB-014 | Nginx integration and safe reload | 4 |
 | ORB-015 | TLS certificate lifecycle | 4 |
@@ -110,9 +110,9 @@ gone; every open row above has an ID.
 
 | Topic | Why it blocks design |
 | --- | --- |
-| Traffic accounting source for the proxy protocols | Decided for SSH: the kernel's per-connection counters (`tcp_info` via `ss`), attributed through the sshd session uid. Trojan, VLESS and VMess need the Xray Statistics API and one stable engine identity per account (ORB-001); the exact engine version and counter surface must be pinned first |
-| Quota enforcement | Decided for SSH: lock the account and end its sessions when a sample sees the quota exhausted. This is sampling enforcement, not an exact cutoff (ORB-003). Proxy enforcement must revoke the real engine credential (ORB-001) |
-| Xray version and StatsService surface | The managed version determines the configuration schema, per-user counter names and the client configuration fields. It must be pinned before ORB-001/ORB-006; older VMess options cannot be assumed to remain valid |
+| Traffic accounting source for the proxy protocols | Decided and implemented: the Xray StatsService, one stable engine `email` per account, cumulative counters with a persisted baseline and an engine-uptime identity (ORB-001) |
+| Quota enforcement | SSH: lock the account and end its sessions. Proxy: remove the engine client so the next connection is refused; an established connection survives, which ORB-013 must address. Sampling means neither is a byte-exact cutoff (ORB-003) |
+| Xray version and StatsService surface | Exercised with Xray 26.11.9: `statsquery`, `statssys`, `adu`, `rmu`, `inbounduser`, `run -test`. The managed configuration remains version-pinned by the installed binary; older VMess options are not assumed |
 | SSH-WebSocket relay | The relay must be restricted, preserve an account mapping for attribution (ORB-002) and not become an open proxy. No implementation has been chosen |
 | "DNS plugin" and "UMS" | Both are names without a defined protocol, authentication method or server component |
 | Shadowsocks and multi-server profiles | Not in the primary specification; scope and credential storage need confirmation |
@@ -196,20 +196,23 @@ Open and explicitly carried: proxy accounting (ORB-001), SSH-WS separation
 recovery (ORB-005). **Phase 3 is complete for SSH only, not for the proxy
 protocols.**
 
-### Phase 4 - Protocol integrations and proxy accounting (next)
+### Phase 4 - Protocol integrations and proxy accounting (delivered for proxy accounts)
 
-Scope: Xray service and staged configuration with validation and rollback;
+Scope delivered: Xray managed configuration with validation and rollback;
 Trojan, VLESS and VMess account families with client configuration; per-user
-StatsService accounting and quota enforcement; the Nginx route and TLS lifecycle;
-the SSH-WebSocket relay and its real-client verification.
+StatsService accounting, restart handling and quota enforcement. The Nginx
+route, TLS lifecycle and SSH-WebSocket relay were not part of this delivery and
+remain ORB-007, ORB-014 and ORB-015.
 
-Exit criteria: a real client authenticates and transfers traffic for each
-protocol; a bad configuration never reaches the running engine; each account has
-its own records, expiry and audit trail; proxy bytes are attributed to exactly
-one account and repeated samples do not double count; an exhausted proxy quota
-revokes the real engine credential and the next connection is refused; the relay
-passes a real HTTP Custom test; the public TLS endpoint validates. See ORB-001,
-ORB-006, ORB-007, ORB-014 and ORB-015.
+Evidence: setup for all three protocols, a real Xray 26.11.9 engine, three real
+Xray clients with distinct counters, replay adding zero, an engine restart
+counted from zero, quota revocation refusing the next connection while another
+protocol stayed up, and the full lifecycle with configuration rollback tests.
+
+Still open: booted Ubuntu with a systemd unit, a third-party client, termination
+of an established proxy connection, per-account proxy sessions and connection
+limits (ORB-013). The relay, Nginx and TLS items were not implemented; the
+phase is therefore delivered for proxy accounts, not fully closed.
 
 ### Phase 5 - Connection experience and monitoring remainder
 

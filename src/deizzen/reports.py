@@ -78,10 +78,12 @@ def engagement_summary(
     sessions: SessionReading,
     now: datetime,
     tz: ZoneInfo,
+    online_accounts_source: Sequence[Account] | None = None,
 ) -> Engagement:
     """Aggregate the account records and the sessions that are logged in now."""
     repository = AccountRepository(connection)
     online_users = sessions.users() if sessions.available else frozenset()
+    online_source = accounts if online_accounts_source is None else online_accounts_source
     today = now.astimezone(tz).date()
     horizon = today + timedelta(days=7)
     expiring = sum(
@@ -100,7 +102,7 @@ def engagement_summary(
         by_status=repository.count_by_status(),
         by_protocol=repository.count_by_protocol(),
         managed=len(accounts),
-        online_accounts=sum(1 for account in accounts if account.username in online_users),
+        online_accounts=sum(1 for account in online_source if account.username in online_users),
         created_7d=_created_since(connection, now - timedelta(days=7)),
         created_30d=_created_since(connection, now - timedelta(days=30)),
         renewals_30d=int(renewals["total"]),
@@ -290,7 +292,9 @@ def render_bandwidth(
         reading = readings.get(account.id)
         usage = usages.for_account(account.id)
         source = source_for(account.protocol)
-        measured = source is not None and source.measured
+        measured = (
+            source is not None and source.measured and usages.protocol_measured(account.protocol)
+        )
         account_rows.append(
             [
                 account.username,
@@ -319,13 +323,14 @@ def render_bandwidth(
                         "daily history is never reset."
                     ),
                     theme.dim(
-                        "Source: kernel per-connection counters via ss, attributed through "
-                        f"the uid of the sshd session process. Sampling: {collector}."
+                        "Source: SSH from kernel per-connection counters via ss; proxy "
+                        "accounts from the Xray StatsService. Sampling: "
+                        f"{collector}."
                     ),
                     theme.dim(
                         "Server bandwidth is measured from interface counters and is never "
-                        "divided between accounts. Trojan, VLESS and VMess have no "
-                        "measurement source yet and stay 'not measured'."
+                        "divided between accounts. Proxy usage comes from the Xray "
+                        "StatsService and stays 'not measured' until that collector runs."
                     ),
                 ],
             )
@@ -360,10 +365,11 @@ def render_account_usage(
     tz: ZoneInfo,
     theme: Theme = PLAIN,
     width: int = console.DEFAULT_WIDTH,
+    measurement_available: bool = True,
 ) -> str:
     """One account's measured usage: quota period, day, month, lifetime, history."""
     source = source_for(account.protocol)
-    measured = source is not None and source.measured
+    measured = source is not None and source.measured and measurement_available
     rows: list[tuple[str, str]] = [
         ("Account", account.username),
         ("Protocol", account.protocol.label),
@@ -466,10 +472,17 @@ def render_protocol_detail(
     if not status.active:
         rows.append(("Reason", status.reason))
     if status.spec.manages_accounts:
-        capability = (
-            "Create, renew, suspend, activate, delete and expire accounts are available "
-            "through the SSH ACCOUNT MANAGEMENT menu."
-        )
+        if status.spec.account_protocol is Protocol.SSH:
+            capability = (
+                "Create, renew, suspend, activate, delete and expire accounts are "
+                "available through the SSH ACCOUNT MANAGEMENT menu."
+            )
+        else:
+            capability = (
+                f"Create, renew, suspend, activate, delete, quota and usage actions are "
+                f"available through the {status.title.upper()} MANAGEMENT menu. An "
+                "account needs a managed inbound and a reachable Xray API."
+            )
     else:
         capability = (
             f"Account lifecycle management for {status.title} is NOT implemented in this "

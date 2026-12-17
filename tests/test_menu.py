@@ -18,6 +18,7 @@ from deizzen import commands, navigation
 from deizzen.config import Config
 from deizzen.database import Database
 from deizzen.menu import InteractiveMenu
+from deizzen.models import Protocol
 from deizzen.paths import Paths
 from tests.conftest import FakeHost
 
@@ -313,3 +314,29 @@ def test_bandwidth_screen_offers_a_quota_sweep(
     assert "SERVER BANDWIDTH" in out
     assert "ACCOUNT BANDWIDTH" in out
     assert "Usage sample" in out or "Usage sampling unavailable" in out
+
+
+@pytest.mark.parametrize("protocol", [Protocol.TROJAN, Protocol.VLESS, Protocol.VMESS])
+def test_every_protocol_option_has_a_handler(
+    context: commands.AppContext, protocol: Protocol
+) -> None:
+    menu = InteractiveMenu(context)
+    handlers = menu.protocol_actions(protocol)
+    expected = {
+        option.action
+        for option in navigation.protocol_options(protocol.label)
+        if option.action != "back"
+    }
+    assert set(handlers) == expected
+    assert all(callable(handler) for handler in handlers.values())
+
+
+def test_protocol_menu_opens_and_returns_to_the_dashboard(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = drive(context, monkeypatch, ["3", "12", "B", "12"])
+    assert code == 0
+    flat = " ".join(out.replace("|", " ").split())
+    assert "VLESS MANAGEMENT" in flat
+    assert "CREATE VLESS ACCOUNT" in flat
+    assert "VPS MANAGEMENT CONSOLE" in out

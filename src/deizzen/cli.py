@@ -19,15 +19,19 @@ from . import __version__, console
 from .commands import (
     AppContext,
     account_detail,
+    activate_proxy_account,
     activate_ssh_account,
     change_ssh_password,
     collect_usage,
+    create_proxy_account,
     create_ssh_account,
     dashboard_text,
+    delete_proxy_account,
     delete_ssh_account,
     diagnostics_report,
     domain_set,
     domain_show,
+    list_proxy_accounts,
     list_ssh_accounts,
     migrate,
     migration_status,
@@ -35,16 +39,20 @@ from .commands import (
     read_password_from_stdin,
     recent_audit,
     recent_operations,
+    renew_proxy_account,
     renew_ssh_account,
     reset_account_usage,
     run_expiry_sweep,
     set_account_quota,
     set_connection_limit,
+    suspend_proxy_account,
     suspend_ssh_account,
+    xray_setup,
+    xray_status_text,
 )
 from .errors import DeizzenError, ValidationError
 from .logsetup import configure_logging
-from .models import AccountStatus
+from .models import AccountStatus, Protocol
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -96,9 +104,30 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="read the password from standard input instead of prompting",
     )
+    for name, label in (
+        ("trojan", "Trojan"),
+        ("vless", "VLESS"),
+        ("vmess", "VMess"),
+    ):
+        proxy = create_subparsers.add_parser(name, help=f"create a {label} account")
+        proxy.add_argument("--username", "-u", required=True, help="account label")
+        proxy.add_argument(
+            "--expiry",
+            "-e",
+            required=True,
+            help="expiry date (YYYY-MM-DD) or period (30d, 4w, 6m)",
+        )
+        proxy.add_argument("--quota", "-q", default="unlimited", help="traffic quota, e.g. 100G")
+        proxy.add_argument("--notes", default="", help="administrative note")
+        if name == "trojan":
+            proxy.add_argument(
+                "--password-stdin",
+                action="store_true",
+                help="read the Trojan password from standard input instead of prompting",
+            )
 
     listing = subparsers.add_parser("list", help="list accounts")
-    listing.add_argument("protocol", choices=["ssh"])
+    listing.add_argument("protocol", choices=["ssh", "trojan", "vless", "vmess"])
     listing.add_argument(
         "--status",
         choices=[status.value for status in AccountStatus],
@@ -107,16 +136,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     show = subparsers.add_parser("show", help="show one account in detail")
     show.add_argument("username")
+    show.add_argument("--protocol", choices=["ssh", "trojan", "vless", "vmess"], default="ssh")
 
     renew = subparsers.add_parser("renew", help="extend an account expiry")
     renew.add_argument("username")
     renew.add_argument("--expiry", "-e", required=True)
+    renew.add_argument("--protocol", choices=["ssh", "trojan", "vless", "vmess"], default="ssh")
 
     suspend = subparsers.add_parser("suspend", help="disable an account")
     suspend.add_argument("username")
+    suspend.add_argument("--protocol", choices=["ssh", "trojan", "vless", "vmess"], default="ssh")
 
     activate = subparsers.add_parser("activate", help="re-enable an account")
     activate.add_argument("username")
+    activate.add_argument("--protocol", choices=["ssh", "trojan", "vless", "vmess"], default="ssh")
 
     password = subparsers.add_parser("passwd", help="set a new password")
     password.add_argument("username")
@@ -124,6 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     delete = subparsers.add_parser("delete", help="remove an account")
     delete.add_argument("username")
+    delete.add_argument("--protocol", choices=["ssh", "trojan", "vless", "vmess"], default="ssh")
     delete.add_argument(
         "--keep-home", action="store_true", help="keep the home directory on the host"
     )
@@ -160,6 +194,9 @@ def build_parser() -> argparse.ArgumentParser:
         "show", help="measured usage for every account, or for one account"
     )
     usage_show.add_argument("username", nargs="?")
+    usage_show.add_argument(
+        "--protocol", choices=["ssh", "trojan", "vless", "vmess"], default="ssh"
+    )
     usage_sample = usage_subparsers.add_parser(
         "sample", help="take a usage sample and lock accounts over their quota"
     )
@@ -171,11 +208,28 @@ def build_parser() -> argparse.ArgumentParser:
     usage_set = usage_subparsers.add_parser("set", help="change one account's bandwidth quota")
     usage_set.add_argument("username")
     usage_set.add_argument("quota", help="quota such as 50G, or 'unlimited'")
+    usage_set.add_argument("--protocol", choices=["ssh", "trojan", "vless", "vmess"], default="ssh")
     usage_reset = usage_subparsers.add_parser(
         "reset", help="clear one account's quota counters, keeping the history"
     )
     usage_reset.add_argument("username")
     usage_reset.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    usage_reset.add_argument(
+        "--protocol", choices=["ssh", "trojan", "vless", "vmess"], default="ssh"
+    )
+
+    xray = subparsers.add_parser("xray", help="inspect or set up the Xray engine")
+    xray_subparsers = xray.add_subparsers(dest="action", required=True)
+    xray_subparsers.add_parser("status", help="show the engine, API and managed inbounds")
+    xray_setup_parser = xray_subparsers.add_parser(
+        "setup", help="add a managed inbound (explicit administrator action)"
+    )
+    xray_setup_parser.add_argument("protocol", choices=["trojan", "vless", "vmess"])
+    xray_setup_parser.add_argument(
+        "--restart",
+        action="store_true",
+        help="restart the configured Xray unit after the configuration validates",
+    )
 
     database = subparsers.add_parser("db", help="database maintenance")
     database_subparsers = database.add_subparsers(dest="action", required=True)
@@ -228,8 +282,13 @@ def _dispatch_usage(args: argparse.Namespace, context: AppContext) -> int:
         from .screens import account_usage_screen, bandwidth_screen
 
         username = getattr(args, "username", None)
+        protocol = Protocol(getattr(args, "protocol", "ssh"))
         if username:
-            print(account_usage_screen(context, username, width=console.terminal_width()))
+            print(
+                account_usage_screen(
+                    context, username, protocol=protocol, width=console.terminal_width()
+                )
+            )
         else:
             print(bandwidth_screen(context, width=console.terminal_width()))
         return EXIT_OK
@@ -239,7 +298,9 @@ def _dispatch_usage(args: argparse.Namespace, context: AppContext) -> int:
             _print_dry_run_notice(context)
         return EXIT_OK
     if action == "set":
-        account = set_account_quota(context, args.username, args.quota)
+        account = set_account_quota(
+            context, args.username, args.quota, protocol=Protocol(args.protocol)
+        )
         print(f"{account.username}: quota {account.quota_label}")
         if account.status is AccountStatus.SUSPENDED:
             print("The account is still suspended; run 'deizzen activate' to restore login.")
@@ -257,7 +318,7 @@ def _dispatch_usage(args: argparse.Namespace, context: AppContext) -> int:
             if answer.strip().lower() not in {"y", "yes"}:
                 print("cancelled")
                 return EXIT_ERROR
-        account = reset_account_usage(context, args.username)
+        account = reset_account_usage(context, args.username, protocol=Protocol(args.protocol))
         print(f"{account.username}: quota usage cleared")
         if account.status is AccountStatus.SUSPENDED:
             print("The account is still suspended; run 'deizzen activate' to restore login.")
@@ -283,54 +344,102 @@ def _dispatch(
         return EXIT_FAILED_CHECKS if failed else EXIT_OK
 
     if args.command == "create":
-        password = (
-            read_password_from_stdin() if args.password_stdin else prompt_password(args.username)
-        )
-        print(
-            create_ssh_account(
-                context,
-                username=args.username,
-                password=password,
-                expiry=args.expiry,
-                quota=args.quota,
-                notes=args.notes,
-                max_connections=args.max_connections,
+        if args.protocol == "ssh":
+            password = (
+                read_password_from_stdin()
+                if args.password_stdin
+                else prompt_password(args.username)
             )
-        )
+            print(
+                create_ssh_account(
+                    context,
+                    username=args.username,
+                    password=password,
+                    expiry=args.expiry,
+                    quota=args.quota,
+                    notes=args.notes,
+                    max_connections=args.max_connections,
+                )
+            )
+        else:
+            protocol = Protocol(args.protocol)
+            password = None
+            if protocol is Protocol.TROJAN:
+                password = (
+                    read_password_from_stdin()
+                    if getattr(args, "password_stdin", False)
+                    else prompt_password(args.username)
+                )
+            print(
+                create_proxy_account(
+                    context,
+                    protocol,
+                    username=args.username,
+                    password=password,
+                    expiry=args.expiry,
+                    quota=args.quota,
+                    notes=args.notes,
+                )
+            )
         if context.dry_run:
-            _print_dry_run_notice(context)
+            if args.protocol == "ssh":
+                _print_dry_run_notice(context)
+            else:
+                print("DRY RUN: no Xray configuration or credential was changed.")
         return EXIT_OK
 
     if args.command == "list":
         statuses = [AccountStatus(args.status)] if args.status else None
-        print(list_ssh_accounts(context, statuses))
+        protocol = Protocol(args.protocol)
+        if protocol is Protocol.SSH:
+            print(list_ssh_accounts(context, statuses))
+        else:
+            print(list_proxy_accounts(context, protocol, statuses))
         return EXIT_OK
 
     if args.command == "show":
-        print(account_detail(context, args.username))
+        print(account_detail(context, args.username, Protocol(args.protocol)))
         return EXIT_OK
 
     if args.command == "renew":
-        account = renew_ssh_account(context, args.username, args.expiry)
+        protocol = Protocol(args.protocol)
+        if protocol is Protocol.SSH:
+            account = renew_ssh_account(context, args.username, args.expiry)
+            if context.dry_run:
+                _print_dry_run_notice(context)
+        else:
+            account = renew_proxy_account(context, protocol, args.username, args.expiry)
+            if context.dry_run:
+                print("DRY RUN: no Xray configuration or database row was changed.")
         print(
             f"{account.username}: expires {account.expires_on or 'never'} ({account.status.value})"
         )
-        if context.dry_run:
-            _print_dry_run_notice(context)
         return EXIT_OK
 
     if args.command == "suspend":
-        account = suspend_ssh_account(context, args.username)
+        protocol = Protocol(args.protocol)
+        if protocol is Protocol.SSH:
+            account = suspend_ssh_account(context, args.username)
+            if context.dry_run:
+                _print_dry_run_notice(context)
+        else:
+            account = suspend_proxy_account(context, protocol, args.username)
+            if context.dry_run:
+                print("DRY RUN: no Xray client or database row was changed.")
         print(f"{account.username}: {account.status.value}")
-        if context.dry_run:
-            _print_dry_run_notice(context)
         return EXIT_OK
 
     if args.command == "activate":
-        account = activate_ssh_account(context, args.username)
+        protocol = Protocol(args.protocol)
+        if protocol is Protocol.SSH:
+            account = activate_ssh_account(context, args.username)
+            if context.dry_run:
+                _print_dry_run_notice(context)
+        else:
+            account = activate_proxy_account(context, protocol, args.username)
+            if context.dry_run:
+                print("DRY RUN: no Xray client or database row was changed.")
         print(f"{account.username}: {account.status.value}")
-        if context.dry_run:
-            _print_dry_run_notice(context)
         return EXIT_OK
 
     if args.command == "passwd":
@@ -344,8 +453,13 @@ def _dispatch(
         return EXIT_OK
 
     if args.command == "delete":
+        protocol = Protocol(args.protocol)
+        if protocol is not Protocol.SSH and args.keep_home:
+            raise ValidationError("--keep-home only applies to an SSH account")
         if not context.dry_run and not args.yes:
             target = "the account" if args.keep_home else "the account and its home directory"
+            if protocol is not Protocol.SSH:
+                target = "the account and its Xray identity"
             try:
                 answer = input(f"Delete {args.username} - {target}? [y/N] ")
             except EOFError:
@@ -355,10 +469,15 @@ def _dispatch(
             if answer.strip().lower() not in {"y", "yes"}:
                 print("cancelled")
                 return EXIT_ERROR
-        account = delete_ssh_account(context, args.username, remove_home=not args.keep_home)
+        if protocol is Protocol.SSH:
+            account = delete_ssh_account(context, args.username, remove_home=not args.keep_home)
+            if context.dry_run:
+                _print_dry_run_notice(context)
+        else:
+            account = delete_proxy_account(context, protocol, args.username)
+            if context.dry_run:
+                print("DRY RUN: no Xray client or database row was changed.")
         print(f"{args.username}: {account.status.value}")
-        if context.dry_run:
-            _print_dry_run_notice(context)
         return EXIT_OK
 
     if args.command == "expire":
@@ -394,6 +513,19 @@ def _dispatch(
 
     if args.command == "usage":
         return _dispatch_usage(args, context)
+
+    if args.command == "xray":
+        if args.action == "status":
+            print(xray_status_text(context))
+        else:
+            print(
+                xray_setup(
+                    context,
+                    Protocol(args.protocol),
+                    restart=args.restart,
+                )
+            )
+        return EXIT_OK
 
     if args.command == "db":
         print(migrate(context) if args.action == "migrate" else migration_status(context))

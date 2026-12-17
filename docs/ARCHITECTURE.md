@@ -1,8 +1,9 @@
 # DEIZZEN architecture
 
-The current Phase 3 state implements the application foundation, the ORBIT
+The current Phase 4 state implements the application foundation, the ORBIT
 console, real SSH account management, the full account receipt, PAM-enforced
-simultaneous login limits, measured per-account bandwidth and quota enforcement.
+simultaneous login limits, measured per-account bandwidth and quota enforcement,
+and genuine Trojan, VLESS and VMess accounts in a real Xray engine.
 Everything in this document describes code that exists in
 `src/deizzen`. Features that are planned but not implemented are listed in
 [`PHASED_PLAN.md`](PHASED_PLAN.md), classified row by row in
@@ -36,13 +37,16 @@ cli.py / menu.py          front ends - argument parsing, prompts, formatting
       |
 commands.py               one function per operation, shared by both front ends
       |            \
-provisioning.py   screens.py + reports.py   read-only screens and aggregates
-      |            \
-ssh_manager.py    login_limits.py      accounts.py + audit.py + database.py
-      |                 |                       |
-run.py (argv)     filesystem (atomic)     SQLite (WAL, foreign keys, migrations)
+provisioning.py   proxy_provisioning.py   screens.py + reports.py
+      |                 |                        read-only screens/aggregates
+ssh_manager.py    xray.py (config, API, credential store)
+      |                 |
+login_limits.py   accounts.py + audit.py + database.py
+      |                 |
+run.py (argv)     filesystem (atomic) + SQLite (WAL, foreign keys, migrations)
       |
 Linux host: useradd, usermod, chage, chpasswd, userdel
+Xray engine: configuration, loopback HandlerService/StatsService
 ```
 
 Read-only paths are separate and all of them return an explicit "unavailable"
@@ -82,7 +86,10 @@ result instead of a guessed value:
 | `audit.py` | Operation tracking and the audit trail |
 | `run.py` | Command objects, real runner, dry-run and recording runners |
 | `ssh_manager.py` | sshd port detection, the Linux account backend, session processes |
-| `provisioning.py` | Create, renew, suspend, activate, expire, delete, set login limit |
+| `provisioning.py` | Create, renew, suspend, activate, expire, delete, set login limit for SSH |
+| `proxy_provisioning.py` | The same lifecycle for Xray clients, with config/engine rollback |
+| `xray.py` | Engine discovery, config staging/validation/backup, API users and statistics, credential store |
+| `proxy_usage.py` | Xray counter deltas, engine-restart handling and per-protocol ledger |
 | `login_limits.py` | PAM `maxlogins` detection and the managed limits file block |
 | `expiry.py` | Timezone-aware expiry sweep |
 | `receipt.py` | Account receipts, quick connection field and payloads |
@@ -110,6 +117,8 @@ SQLite in WAL mode, foreign keys enabled, one file per installation.
 | `usage_sockets` | Last byte counters per TCP connection, the baseline for the next sample |
 | `usage_daily` | Per-account traffic per local day, immutable, independent of the account row |
 | `usage_samples` | One row per collection run; the primary key rejects a replayed sample |
+| `xray_account_map` | Account id to one Xray `email` identity and inbound tag; no credential |
+| `xray_counters` | Last cumulative Xray counters per identity, plus the engine identity |
 | `schema_migrations` | Applied migration versions |
 
 Migrations are plain SQL with a version number and are applied in a
@@ -150,6 +159,10 @@ instant with the current UTC time, so a DST change cannot shift the boundary.
 | Set login limit | Atomic rewrite of the marked block in `/etc/security/limits.d/deizzen.conf` |
 | Quota lock | `usermod --lock`, `usermod --shell /usr/sbin/nologin`, then `kill -TERM <session pids>` |
 | Read traffic | `ss -H -t -n -p -i` (read-only) plus `/proc/<pid>/status` (read-only) |
+| Xray validate | `xray run -test -config <validated temporary copy>` |
+| Xray add/remove user | `xray api adu` / `xray api rmu` on the loopback API, then `xray api inbounduser` to verify |
+| Xray statistics | `xray api statsquery` and `xray api statssys` on the loopback API |
+| Xray setup | Atomic rewrite of the managed JSON configuration after validation; previous file kept as `.deizzen-backup` |
 
 Reachability is checked after each change: existence through `pwd.getpwnam`,
 login state through the account shell. Password hash state is not read back in
@@ -169,6 +182,14 @@ this phase, because that requires direct access to `/etc/shadow`.
 * A verification failure is reported as an error rather than being hidden; the
   account status stays unchanged.
 * The expiry sweep records a failure per account and continues with the rest.
+* A proxy credential is saved before the engine change; a failed engine add
+  removes the live user, restores the previous Xray configuration and deletes
+  the credential.
+* A proxy suspension or deletion stages and validates the configuration before
+  removing the live user. If the database write then fails, the user is added
+  back and the previous file restored, so the record and the engine re-agree.
+* "xray api adu" exits 0 even when it adds zero users, so every add is verified
+  by reading the inbound user back; a silent zero is a failure.
 
 ## Login limits
 
@@ -228,6 +249,7 @@ so no hand-edited PAM file was involved.
 ```
 /opt/deizzen/                  application and virtual environment
 /etc/deizzen/deizzen.yaml      configuration (0600)
+/etc/deizzen/secrets/          root-only proxy credentials (0700; files 0600)
 /etc/security/limits.d/deizzen.conf  marked login-limit block (0644)
 /var/lib/deizzen/database/     SQLite database
 /var/log/deizzen/              application.log, audit.log (JSON lines)
@@ -267,14 +289,42 @@ read-only `ss` call, and attributes each connection through the uid of the sshd
 session process that owns the socket (`/proc/<pid>/status`). The stored baseline
 per connection means each sample only adds the increase, so repeated collection
 cannot double count; a sample key makes an exact replay a no-op as well. Quota
-exhaustion is enforced by locking the account and ending its sessions
-(`quotas.enforce`), which is why a stored quota is protection rather than a
-display. The design, the included traffic types and the known blind spots are
-documented in [`BANDWIDTH_ACCOUNTING.md`](BANDWIDTH_ACCOUNTING.md).
+exhaustion for SSH is enforced by locking the account and ending its sessions;
+for a proxy account it removes the Xray client and verifies it is gone. The
+design, the included traffic types and the known blind spots are documented in
+[`BANDWIDTH_ACCOUNTING.md`](BANDWIDTH_ACCOUNTING.md).
 
 **Sessions.** `who` is the source, because a session only exists after a user
 authenticated. The UI calls the result a session count, not a device count, and
 reports proxy protocols as "not measured" rather than as zero.
+
+## Xray integration
+
+Xray is the protocol engine; DEIZZEN is the management layer. The full design is
+in [`XRAY_INTEGRATION.md`](XRAY_INTEGRATION.md). The rules that matter here:
+
+1. **Explicit setup.** `deizzen xray setup <protocol>` is the only operation that
+   adds an inbound. Account creation refuses when the managed inbound is absent.
+   Xray itself is never installed or started by DEIZZEN.
+2. **One identity per account.** `xray_account_map.email` is the engine identity
+   and the name the statistics API reports. It survives renewal and is never
+   reused by a different account.
+3. **Credentials are not database columns.** UUIDs and Trojan passwords live in
+   a root-only file store (0700 directory, 0600 file). The database stores only
+   the mapping.
+4. **Validate, back up, replace atomically.** A candidate configuration is
+   checked by the engine before the live file is replaced; the previous file is
+   kept for rollback.
+5. **Verify the engine, not the intent.** Add and remove are followed by an
+   `inbounduser` read; a user the engine does not report is not an account.
+6. **Proxy traffic is separate.** `proxy_usage.py` reads the StatsService per
+   `email`, stores cumulative baselines and an engine identity, and writes the
+   same `usage_daily`/quota counters as SSH with the protocol dimension intact.
+
+A proxy quota suspension removes the credential; Xray does not terminate an
+already established connection. That limitation is stated in the console, this
+file and the bandwidth documentation rather than hidden behind an exact-cutoff
+claim.
 
 ## Menu structure
 
@@ -291,19 +341,17 @@ the build.
 | Login-limit file and PAM-chain check | both Ubuntu releases plus the development machine, with real `sshd` logins; see "Login limits" above |
 | Ubuntu 22.04 / 24.04 | official Ubuntu base images (22.04.5, 24.04.5): full suite on their own Python, `deizzen diagnose`, account lifecycle and PAM enforcement. No systemd, so services, timers and reboot behaviour are unverified |
 | Per-account bandwidth and quota enforcement | a real Ubuntu 22.04.5 root filesystem with a real `sshd` and client: byte-exact attribution, an idempotent second sample, and a quota lock that removed the shell, locked the password, terminated the open sessions and refused the next login |
-| Client connection formats | not tested; see `docs/CLIENT_COMPATIBILITY.md` |
+| Xray integration | Xray 26.11.9 on the development host: validated setup for all three protocols, real clients, distinct StatsService counters, replay, engine restart, quota revocation and the full lifecycle; see `docs/VERIFICATION.md` |
+| Client connection formats | proxy links exercised with an Xray client; no third-party app or SSH-WebSocket relay. See `docs/CLIENT_COMPATIBILITY.md` |
 | Unit, integration and rendering tests | `pytest`, on Python 3.10 and 3.12 |
 | Lint, format, strict typing | `ruff check`, `ruff format --check`, `mypy` |
 
-## Extending to other protocols
+## Adding another protocol
 
-`Protocol` already has the four account families. Adding management for one of
-them means: a backend module that stages, validates and activates the engine
-configuration; a mapping table for its credentials; a `commands` entry point
-guarded by the same audit and rollback rules; and flipping `manages_accounts`
-in its `ProtocolSpec` so the dashboard and the screens stop reporting that the
-lifecycle is unavailable. Its traffic and session sources are separate
-collectors, never a share of the server-wide counters. For Xray-based protocols
-that collector is its statistics API (`StatsService`, per-user uplink and
-downlink counters) reachable only on loopback, sampled into `usage_daily` with
-the same idempotency rules.
+The four account families have a real lifecycle now. A new protocol needs: a
+backend module that stages, validates and activates its engine configuration; an
+identity/credential mapping with the same rollback rules; a `commands` entry
+point and menu actions; and a separate traffic collector. It must not reuse
+another family's identity or divide the server-wide counters. Proxy session
+monitoring and connection limits are still missing for the Xray families
+(ORB-013) and must not be claimed by adding a menu entry.

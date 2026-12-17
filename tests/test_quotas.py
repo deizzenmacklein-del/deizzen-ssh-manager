@@ -56,8 +56,17 @@ def usage_for(account: Account, used: int = 0, measured: bool = True) -> Account
     )
 
 
-def overview(*usages: AccountUsage) -> UsageOverview:
-    return UsageOverview(usages=tuple(usages), collector_available=True, samples=1)
+def overview(*usages: AccountUsage, unmeasured: tuple[Protocol, ...] = ()) -> UsageOverview:
+    samples: dict[Protocol, datetime | None] = {}
+    if unmeasured:
+        samples[Protocol.SSH] = NOW
+        samples.update(dict.fromkeys(unmeasured))
+    return UsageOverview(
+        usages=tuple(usages),
+        collector_available=True,
+        samples=1,
+        protocol_samples=samples,
+    )
 
 
 def reading(used: int, quota: int | None = GIB, **kwargs: object) -> QuotaReading:
@@ -126,9 +135,9 @@ def test_reading_prefers_measured_usage_over_the_stored_counter() -> None:
     assert quotas.reading_for(account, measured).used_bytes == 99
 
 
-def test_a_protocol_without_a_source_is_never_measured() -> None:
+def test_a_protocol_whose_collector_has_not_run_is_never_measured() -> None:
     proxy = make_account(protocol=Protocol.VLESS, used=GIB)
-    result = quotas.reading_for(proxy, usage_for(proxy, used=GIB * 5))
+    result = quotas.reading_for(proxy, usage_for(proxy, used=GIB * 5), protocol_measured=False)
     assert result.state is QuotaState.UNKNOWN
     assert result.used_bytes == GIB * 5
 
@@ -142,14 +151,14 @@ def test_a_protocol_without_a_source_is_never_measured() -> None:
 class RecordingEnforcer:
     """Stands in for the account service and records what it was asked to do."""
 
-    suspended: list[tuple[str, str]]
+    suspended: list[tuple[Account, str]]
 
     def __init__(self) -> None:
         self.suspended = []
 
-    def suspend_for_quota(self, username: str, detail: str) -> Account:
-        self.suspended.append((username, detail))
-        return make_account(username, status=AccountStatus.SUSPENDED)
+    def suspend_for_quota(self, account: Account, detail: str) -> Account:
+        self.suspended.append((account, detail))
+        return make_account(account.username, status=AccountStatus.SUSPENDED)
 
 
 def test_an_exhausted_account_is_locked() -> None:
@@ -157,7 +166,7 @@ def test_an_exhausted_account_is_locked() -> None:
     enforcer = RecordingEnforcer()
     report = quotas.enforce([over], overview(usage_for(over, used=GIB)), enforcer)
     assert report.suspended == ("alice",)
-    assert enforcer.suspended[0][0] == "alice"
+    assert enforcer.suspended[0][0].username == "alice"
     assert "quota exhausted" in enforcer.suspended[0][1]
     assert "1 suspended" in report.summary()
 
@@ -182,14 +191,18 @@ def test_unrelated_accounts_are_not_touched() -> None:
         ),
         enforcer,
     )
-    assert [name for name, _ in enforcer.suspended] == ["alice"]
+    assert [account.username for account, _ in enforcer.suspended] == ["alice"]
     assert report.checked == 2  # the unlimited account has no quota to check
 
 
 def test_an_unmeasured_protocol_is_never_locked() -> None:
     proxy = make_account("proxy", protocol=Protocol.VLESS, used=GIB)
     enforcer = RecordingEnforcer()
-    report = quotas.enforce([proxy], overview(usage_for(proxy, used=GIB)), enforcer)
+    report = quotas.enforce(
+        [proxy],
+        overview(usage_for(proxy, used=GIB), unmeasured=(Protocol.VLESS,)),
+        enforcer,
+    )
     assert enforcer.suspended == []
     assert report.unmeasured == ("proxy",)
     assert "not measurable" in report.summary()
@@ -208,10 +221,10 @@ def test_a_failure_does_not_stop_the_sweep() -> None:
     second = make_account("bob", used=GIB, account_id=2)
 
     class FlakyEnforcer(RecordingEnforcer):
-        def suspend_for_quota(self, username: str, detail: str) -> Account:
-            if username == "alice":
-                raise RuntimeError("usermod failed")
-            return super().suspend_for_quota(username, detail)
+        def suspend_for_quota(self, account: Account, detail: str) -> Account:
+            if account.username == "alice":
+                raise RuntimeError("engine removal failed")
+            return super().suspend_for_quota(account, detail)
 
     enforcer = FlakyEnforcer()
     report = quotas.enforce(
@@ -260,6 +273,7 @@ def test_summarise_counts_warning_exhausted_and_unmeasured() -> None:
             usage_for(near, used=int(GIB * 0.85)),
             usage_for(proxy, used=1),
             usage_for(plain, used=1),
+            unmeasured=(Protocol.VLESS,),
         ),
     )
     assert summary.exhausted == ("alice",)

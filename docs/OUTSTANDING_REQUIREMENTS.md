@@ -17,10 +17,11 @@ holds the row-by-row status of the master specification, and
   `REQUIREMENTS_MAP.md`, and the evidence in `VERIFICATION.md` in the same
   change.
 * A phase number below follows the order the owner is using for development.
-  Phase 3 is the measured-bandwidth phase that is complete for SSH. The original
-  plan put domain and welcome messages in Phase 3 and measurement in Phase 5;
-  because Phase 3 was used for bandwidth, that deferred work is tracked here as
-  ORB-008 and ORB-009 rather than being lost.
+  Phase 3 is the measured-bandwidth phase that is complete for SSH; Phase 4 adds
+  the Xray proxy lifecycle and accounting. The original plan put domain and
+  welcome messages in Phase 3 and measurement in Phase 5; because Phase 3 was
+  used for bandwidth, that deferred work is tracked here as ORB-008 and ORB-009
+  rather than being lost.
 * Nothing in this register authorises installing Xray, changing a production
   VPS, or merging the pull request.
 
@@ -28,19 +29,19 @@ holds the row-by-row status of the master specification, and
 
 | ID | Requirement | Status today | Planned phase | Verification | Dependency / blocker |
 | --- | --- | --- | --- | --- | --- |
-| ORB-001 | Trojan, VLESS and VMess per-account bandwidth accounting | `NOT IMPLEMENTED` | 4 | Two real clients, known transfers, StatsService counters compared; restart and replay checks | Xray integration and account lifecycle must exist first |
+| ORB-001 | Trojan, VLESS and VMess per-account bandwidth accounting | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 | Real Xray: three clients, distinct counters, replay, restart, quota revocation; still needs a booted Ubuntu host and third-party clients | Established proxy sessions survive credential removal; per-account session termination is ORB-013 |
 | ORB-002 | SSH-WS accounting separated from direct SSH | `NOT IMPLEMENTED` | 5 | Direct and WebSocket logins with known transfers; separate or documented as inseparable | SSH-WS relay; must avoid double counting |
 | ORB-003 | Exact quota cutoff instead of sample-time enforcement | `PARTIALLY IMPLEMENTED` | 5 | Controlled saturation, measured overshoot at a fixed interval, no collateral lock | Shaping/accounting mechanism not selected; stable sampler needed for a bounded interval |
 | ORB-004 | Automatic bandwidth sampling | `NOT IMPLEMENTED` | 6 | Booted Ubuntu: timer, missed run, duplicate run, failure logging, restart | systemd units, installer, booted host |
 | ORB-005 | Reboot recovery of accounting, quotas and timers | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 6, rechecked in 7 | Real reboot on Ubuntu 22.04 and 24.04; ledger, baselines, timer and account states checked | Booted disposable Ubuntu hosts; ORB-004 for the timer |
-| ORB-006 | Trojan, VLESS and VMess account lifecycle | `NOT IMPLEMENTED` | 4 | Real client authenticates, is suspended, renewed and deleted via Xray config | Xray install and staged configuration management |
+| ORB-006 | Trojan, VLESS and VMess account lifecycle | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 | Real Xray engine: create, suspend, activate, renew, delete, API verification and config rollback | Booted Ubuntu unit and a third-party client connection are still to be checked |
 | ORB-007 | SSH-WS relay and real client connection formats | `NOT IMPLEMENTED` | 4 | Real HTTP Custom client through the relay; payloads marked tested or not | Relay, relay host, Android client |
 | ORB-008 | Welcome message management | `NOT IMPLEMENTED` | 5 | Applied message visible on a real SSH login; client support documented | None beyond the SSH host |
 | ORB-009 | DNS verification after a domain change | `PARTIALLY IMPLEMENTED` | 6 | Change a domain, resolve it independently, confirm a mismatch is reported | Resolver diagnostics; no production DNS change |
 | ORB-010 | Installer, OS preflight, dependency checks and the domain prompt | `NOT IMPLEMENTED` | 6 | Install on clean Ubuntu 22.04 and 24.04; preflight reports the OS, dependencies and domain | Disposable Ubuntu hosts |
 | ORB-011 | Backup and restore with integrity checks | `NOT IMPLEMENTED` | 6 | Restore a backup on a clean host and verify accounts and settings | Installer and service definitions |
 | ORB-012 | Administrator authentication, roles and permissions | `NOT IMPLEMENTED` | 6 | Backend authorization tests plus a real login journey | A decision on the admin identity source |
-| ORB-013 | Proxy session monitoring, forced disconnect and proxy connection limits | `NOT IMPLEMENTED` | 5 | Real proxy sessions observed, disconnected and limited; unrelated sessions untouched | ORB-001 and ORB-006 |
+| ORB-013 | Proxy session monitoring, forced disconnect and proxy connection limits | `NOT IMPLEMENTED` | 5 | Real proxy sessions observed, discontinued and limited; unrelated sessions untouched | ORB-001 and ORB-006 now exist; Xray exposes no per-account connection limit and no per-user disconnect in the selected API |
 | ORB-014 | Nginx integration: managed sites, reverse proxy and safe reload | `NOT IMPLEMENTED` | 4 | A managed route is validated and reloaded; unrelated sites untouched | No Nginx management exists yet |
 | ORB-015 | TLS certificate lifecycle: issue, renew, validate, deploy, verify, roll back | `NOT IMPLEMENTED` | 4 | Public endpoint validates with a real certificate; failed deployment rolls back | No ACME or versioned certificate store exists |
 | ORB-016 | Port conflict detection and safe port changes | `NOT IMPLEMENTED` | 6 | Change a port on a disposable host, keep a recovery session, verify the new listener | The current SSH port is read, but there is no conflict check or safe change workflow |
@@ -55,52 +56,46 @@ the master specification; their row-level status stays in
 
 ## ORB-001 - Trojan, VLESS and VMess bandwidth accounting
 
-**Status:** `NOT IMPLEMENTED`.
+**Status:** `IMPLEMENTED BUT NOT FULLY VERIFIED`.
 
-**What exists today.** Only SSH has a measurement source. `usage.USAGE_SOURCES`
-marks Trojan, VLESS and VMess as `measured=False`; their usage is printed as
-`not measured`; their quota state is `UNKNOWN` and is never turned into
-`EXHAUSTED`. No Xray service, inbound or account exists yet.
+**What exists today.** Every proxy account has one stable engine identity
+(`xray_account_map.email`). `proxy_usage.record_xray_sample` reads the Xray
+StatsService through the official `xray api statsquery` command on loopback,
+matches each `user>>><email>>>traffic>>>uplink/downlink` counter to exactly one
+ORBIT account, and stores the cumulative baseline in `xray_counters`. A repeated
+sample adds zero; a counter that goes backwards is counted from zero; a changed
+engine identity from `statssys` uptime makes the next counter count in full even
+after an Xray restart. The result is written to `usage_daily` and the account
+quota counters with the protocol dimension intact. Quotas use the same
+NORMAL/WARNING/EXHAUSTED/UNKNOWN code; an exhausted proxy account is removed from
+the running engine and the configuration, and the next connection is refused.
 
-**Required implementation.**
+**Verified.** A real Xray 26.11.9 engine with three TLS inbounds and three real
+Xray clients: the three identities were reported and stored separately
+(`5398/871`, `5399/871`, `5375/871` bytes down/up), a replay added zero, an
+engine restart produced a full `32256/5226` count instead of a negative delta,
+removing the VLESS client made the next VLESS connection fail while VMess still
+returned HTTP 200, and the full create/suspend/activate/renew/delete lifecycle
+passed. Commands are in [`VERIFICATION.md`](VERIFICATION.md).
 
-1. Add the Xray integration that owns the engine configuration, a loopback-only
-   management/API inbound, and staged validation before activation (ORB-006).
-2. Give every proxy account one stable identity in the engine (the Xray `email`
-   or equivalent field), stored in a mapping table so a counter name resolves to
-   exactly one ORBIT account. The identity must survive renewal and must not be
-   reused by a different account.
-3. Enable per-user uplink and downlink counters in the managed policy and read
-   them through the version-matched StatsService API over loopback. Do not parse
-   the engine's human log output for accounting.
-4. Convert cumulative counters into deltas in the same way the SSH ledger does:
-   persist a baseline, count the first sighting in full, add only increases,
-   handle a counter reset or engine restart, and make a replayed snapshot add
-   nothing. Store the result with the protocol dimension so VLESS bytes can never
-   become Trojan bytes.
-5. Feed the existing quota code. A proxy account with a quota is `NORMAL`,
-   `WARNING`, `EXHAUSTED` or `UNKNOWN` from measured counters only. Enforcement
-   must revoke the real engine credential or disable the account in the engine,
-   not just change the database row, and must record the same audit event as the
-   SSH path.
-6. Show the figures in `deizzen usage`, the account list and the dashboard only
-   after the source is real. Until then the current `not measured` output stays.
+**Remaining.**
 
-**Phase and dependencies.** Phase 4, together with the proxy account lifecycle.
-It depends on a working Xray installation and on the staged configuration
-management; it cannot be completed by adding a database column alone.
+1. Repeat the lifecycle and accounting on booted Ubuntu 22.04 and 24.04 hosts
+   with a real systemd Xray unit (no booted host was available).
+2. Test with at least one third-party VLESS/VMess/Trojan client; an Xray client
+   proves the protocol and the counters, not another vendor's app.
+3. An established proxy connection survives removal of its client. Xray's
+   HandlerService has no per-user terminate operation; source-IP blocking can
+   affect another account behind the same address. Until ORB-013 resolves this,
+   the console and docs state the limitation and do not call the cutoff exact.
 
-**Verification.** On a disposable Ubuntu host with Xray and two real clients,
-transfer a known volume on two different accounts and protocols at the same time;
-compare the stored deltas with an independent measurement; restart Xray and the
-application; run the same sample twice; confirm no cross-attribution and no
-double count. Then set a small quota, confirm the account is locked/revoked in
-the engine, confirm the next connection is refused, and confirm another account
-is unaffected. The exact commands belong in `VERIFICATION.md` when the
-integration exists.
+**Phase and dependencies.** The implementation is Phase 4; the Ubuntu/client
+recheck is Phase 7. The remaining work depends on disposable booted Ubuntu hosts
+and a third-party client.
 
-**What closes it.** Both counters are measured for all three protocols, the
-ledger and quota paths are tested, and real-client evidence is recorded.
+**What closes it.** Both remaining checks have observed results on both Ubuntu
+targets and with a real third-party client, and the established-session
+limitation is either solved without collateral impact or accepted explicitly.
 
 ## ORB-002 - SSH-WS accounting separated from direct SSH
 
@@ -176,9 +171,11 @@ enforcement, but it is **not** a byte-exact cutoff:
    link rate; report the maximum and median observed overshoot, not a
    theoretical promise.
 
-**Phase and dependencies.** Phase 5. The proxy enforcement design in Phase 4
-must use the same conclusion. A stable sampler (ORB-004) is needed before a
-bounded interval can be claimed; the current manual sampler has no fixed period.
+**Phase and dependencies.** Phase 5. The proxy design in Phase 4 uses the same
+conclusion: removing the engine client is a credential revocation, not a byte
+cutoff, and an established connection can continue. A stable sampler (ORB-004)
+is needed before a bounded interval can be claimed; the current manual sampler
+has no fixed period.
 
 **Verification.** Saturate a test account past a small quota at a known rate,
 sample at the documented interval, and compare the bytes stored at lock time with
@@ -269,14 +266,14 @@ items above do not become the only visible backlog.
 
 | ID | Requirement | Status | Phase | Required next step |
 | --- | --- | --- | --- | --- |
-| ORB-006 | Trojan, VLESS and VMess account lifecycle (create, renew, suspend, activate, delete, client configuration) | `NOT IMPLEMENTED` | 4 | Add the Xray service and staged configuration; create, renew, suspend and delete real engine credentials; validate before reload |
+| ORB-006 | Trojan, VLESS and VMess account lifecycle (create, renew, suspend, activate, delete, client configuration) | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 | Real Xray engine lifecycle passed, including config validation, rollback and API verification; booted Ubuntu and a third-party client remain |
 | ORB-007 | SSH-WebSocket relay and the Nginx/HTTP Custom payload verification | `NOT IMPLEMENTED` | 4 | Build the restricted relay; test a real HTTP Custom client; keep both payloads reference-only until that test passes |
 | ORB-008 | Welcome message management with preview, apply and per-client support notes | `NOT IMPLEMENTED` | 5 | Store the message, preview and apply it, verify it on a real login, and document which clients cannot show it |
 | ORB-009 | DNS check after a domain change (does the domain resolve to this host?) | `PARTIALLY IMPLEMENTED` | 6 | Resolve the name after a change, compare it with the host address, and report a mismatch without changing DNS |
 | ORB-010 | Installer with OS preflight, dependency checks and the domain prompt | `NOT IMPLEMENTED` | 6 | Write the installer: OS/dependency/storage checks, directory creation, migration, domain prompt, no destructive overwrite |
 | ORB-011 | Backup and restore with manifest, checksum, safe restore and rollback | `NOT IMPLEMENTED` | 6 | Add a manifest, checksum, protected sensitive content, a restore rehearsal and a rollback copy |
 | ORB-012 | Administrator authentication, roles and backend permissions | `NOT IMPLEMENTED` | 6 | Add an admin identity, roles, backend authorization checks and an audit row for every privileged action |
-| ORB-013 | Proxy session monitoring, forced disconnect and per-account proxy connection limits | `NOT IMPLEMENTED` | 5 | Read real proxy sessions, disconnect through the engine, and enforce a per-account limit only where the protocol supports it |
+| ORB-013 | Proxy session monitoring, forced disconnect and per-account proxy connection limits | `NOT IMPLEMENTED` | 5 | Read real proxy sessions, disconnect through the engine, and enforce a per-account limit only where the protocol supports it; Xray exposes neither a per-user disconnect nor a per-account connection limit in the selected API |
 | ORB-014 | Nginx integration and safe reload | `NOT IMPLEMENTED` | 4 | Manage a site, validate it before reload, reload only on success, and leave unrelated sites untouched |
 | ORB-015 | TLS certificate lifecycle | `NOT IMPLEMENTED` | 4 | Issue and renew through ACME, version the certificate, verify chain/key, deploy, verify the endpoint and roll back on failure |
 | ORB-016 | Port conflict detection and safe port changes | `NOT IMPLEMENTED` | 6 | Detect the occupied listener, refuse an unsafe change, keep a recovery session, and verify the new listener |
@@ -286,7 +283,9 @@ items above do not become the only visible backlog.
 
 ## What this register does not do
 
-It does not change any runtime behaviour, install a protocol engine, create a
-systemd unit, or mark a phase complete. It records the work and the evidence that
-will be required. The current implementation remains the Phase 3 state described
-in [`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md).
+It does not install a protocol engine, create a systemd unit, or mark a phase
+complete. It records the work and the evidence that will be required. The current
+implementation is the Phase 4 state described in
+[`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md). ORB-001 and ORB-006 are implemented
+and exercised on a real engine, but remain open until the booted Ubuntu and
+third-party client checks run.

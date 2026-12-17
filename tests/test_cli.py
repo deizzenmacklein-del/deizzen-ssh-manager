@@ -569,3 +569,29 @@ def test_usage_sample_says_why_it_cannot_measure(
     code, out, _ = run(capsys, "usage", "sample")
     assert code == 0
     assert "Usage sampling unavailable" in out
+
+
+def test_cli_parser_accepts_each_proxy_create_command() -> None:
+    parser = cli_module.build_parser()
+    for name in ("trojan", "vless", "vmess"):
+        args = parser.parse_args(["create", name, "-u", "alice", "-e", "30d", "-q", "50G"])
+        assert args.protocol == name
+        assert args.username == "alice"
+        assert args.quota == "50G"
+
+
+def test_cli_parser_selects_a_protocol_for_lifecycle_commands() -> None:
+    parser = cli_module.build_parser()
+    for command in ("show", "renew", "suspend", "activate", "delete"):
+        extra = ["-e", "30d"] if command == "renew" else []
+        args = parser.parse_args([command, "alice", "--protocol", "vless", *extra])
+        assert args.protocol == "vless"
+
+
+def test_cli_parser_accepts_xray_setup_and_status() -> None:
+    parser = cli_module.build_parser()
+    setup = parser.parse_args(["xray", "setup", "trojan", "--restart"])
+    assert setup.action == "setup"
+    assert setup.protocol == "trojan"
+    assert setup.restart is True
+    assert parser.parse_args(["xray", "status"]).action == "status"

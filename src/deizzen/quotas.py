@@ -124,10 +124,13 @@ def reading_for(
     warn_percent: int = DEFAULT_WARN_PERCENT,
     alert_percent: int = DEFAULT_ALERT_PERCENT,
     measurable: bool = True,
+    protocol_measured: bool | None = None,
 ) -> QuotaReading:
     """Quota state for one account, from measured traffic only."""
     used_bytes = usage.quota_used.total_bytes if usage is not None else account.used_bytes
     measured = measurable and account.protocol in measurable_protocols()
+    if protocol_measured is not None:
+        measured = measured and protocol_measured
     return QuotaReading(
         quota_bytes=account.quota_bytes,
         used_bytes=used_bytes,
@@ -152,6 +155,7 @@ def readings(
             warn_percent=warn_percent,
             alert_percent=alert_percent,
             measurable=usages.has_measurements,
+            protocol_measured=usages.protocol_measured(account.protocol),
         )
         for account in accounts
     }
@@ -210,9 +214,9 @@ class QuotaReport:
 
 
 class QuotaEnforcer(Protocol):
-    """The one host operation a quota sweep needs."""
+    """The one engine operation a quota sweep needs."""
 
-    def suspend_for_quota(self, username: str, detail: str) -> Account: ...
+    def suspend_for_quota(self, account: Account, detail: str) -> Account: ...
 
 
 def enforce(
@@ -245,6 +249,7 @@ def enforce(
             warn_percent=warn_percent,
             alert_percent=alert_percent,
             measurable=usages.has_measurements,
+            protocol_measured=usages.protocol_measured(account.protocol),
         )
         state = reading.state
         if state is QuotaState.UNKNOWN:
@@ -273,7 +278,7 @@ def enforce(
             already.append(account.username)
             continue
         try:
-            enforcer.suspend_for_quota(account.username, breach.detail())
+            enforcer.suspend_for_quota(account, breach.detail())
         except Exception as exc:  # one failure must not stop the sweep
             log.error("quota suspension failed for %s: %s", account.username, exc)
             failures.append((account.username, str(exc)))
@@ -320,6 +325,7 @@ def summarise(
             warn_percent=warn_percent,
             alert_percent=alert_percent,
             measurable=usages.has_measurements,
+            protocol_measured=usages.protocol_measured(account.protocol),
         )
         state = reading.state
         if state is QuotaState.EXHAUSTED:

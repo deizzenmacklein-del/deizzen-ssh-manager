@@ -20,10 +20,9 @@ from .validation import format_bytes, format_connections
 class Protocol(str, Enum):
     """Account families.
 
-    Only SSH accounts can be created in this release. The proxy families are
-    declared so that account rows, references and reports have a single
-    vocabulary; no Trojan, VLESS or VMess account can be stored until its
-    integration exists.
+    SSH uses a Linux user; Trojan, VLESS and VMess use an Xray client identity.
+    The protocol is stored on every account row so the same username can exist
+    in different families without one being mistaken for the other.
     """
 
     SSH = "ssh"
@@ -152,3 +151,33 @@ class SshUidEntry:
 
     account_id: int
     username: str
+
+
+@dataclass(frozen=True)
+class XrayAccountLink:
+    """Mapping from an ORBIT account to the client identity inside Xray.
+
+    ``email`` is the stable Xray ``email`` field and therefore the name the
+    statistics API reports. It is generated once and survives renewal; a new
+    account never reuses it. The credential is deliberately absent: it lives in
+    the root-only secret store.
+    """
+
+    account_id: int
+    protocol: Protocol
+    email: str
+    inbound_tag: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class XrayCounter:
+    """The cumulative Xray counters last read for one client identity."""
+
+    protocol: Protocol
+    email: str
+    account_id: int
+    down_bytes: int
+    up_bytes: int
+    engine_id: str
+    sampled_at: datetime

@@ -16,10 +16,14 @@ ENV_CONFIG = "DEIZZEN_CONFIG"
 ENV_STATE_DIR = "DEIZZEN_STATE_DIR"
 ENV_LOG_DIR = "DEIZZEN_LOG_DIR"
 ENV_DB = "DEIZZEN_DB"
+ENV_SECRETS_DIR = "DEIZZEN_SECRETS_DIR"
 
 DEFAULT_CONFIG_FILE = Path("/etc/deizzen/deizzen.yaml")
 DEFAULT_STATE_DIR = Path("/var/lib/deizzen")
 DEFAULT_LOG_DIR = Path("/var/log/deizzen")
+#: Root-only store for engine credentials. The database keeps the mapping to an
+#: engine identity, never the credential that authenticates with it.
+DEFAULT_SECRETS_DIR = Path("/etc/deizzen/secrets")
 #: DEIZZEN manages one marked block in this file. Other lines are preserved.
 DEFAULT_LIMITS_FILE = Path("/etc/security/limits.d/deizzen.conf")
 DEFAULT_PAM_DIR = Path("/etc/pam.d")
@@ -34,6 +38,7 @@ class Paths:
     config_file: Path = DEFAULT_CONFIG_FILE
     state_dir: Path = DEFAULT_STATE_DIR
     log_dir: Path = DEFAULT_LOG_DIR
+    secrets_dir: Path = DEFAULT_SECRETS_DIR
     sshd_config: Path = field(default_factory=lambda: Path("/etc/ssh/sshd_config"))
     limits_file: Path = DEFAULT_LIMITS_FILE
     pam_dir: Path = DEFAULT_PAM_DIR
@@ -64,6 +69,7 @@ class Paths:
             config_file=config_file or Path(env.get(ENV_CONFIG) or DEFAULT_CONFIG_FILE),
             state_dir=Path(env.get(ENV_STATE_DIR) or DEFAULT_STATE_DIR),
             log_dir=Path(env.get(ENV_LOG_DIR) or DEFAULT_LOG_DIR),
+            secrets_dir=Path(env.get(ENV_SECRETS_DIR) or DEFAULT_SECRETS_DIR),
         )
 
     def database_override(self, environ: Mapping[str, str] | None = None) -> Path | None:

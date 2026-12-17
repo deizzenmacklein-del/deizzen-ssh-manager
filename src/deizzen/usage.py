@@ -52,7 +52,7 @@ import re
 import sqlite3
 import uuid
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -660,7 +660,10 @@ class UsageOverview:
     collector_detail: str = ""
     last_sample_at: datetime | None = None
     samples: int = 0
-    source: str = "ss tcp_info"
+    source: str = "ss tcp_info + xray stats"
+    #: When each protocol's collector last ran. Empty means the caller did not
+    #: provide per-protocol state and the old global rule applies.
+    protocol_samples: Mapping[Protocol, datetime | None] = field(default_factory=dict)
 
     def for_account(self, account_id: int) -> AccountUsage | None:
         for usage in self.usages:
@@ -671,6 +674,16 @@ class UsageOverview:
     @property
     def measured_accounts(self) -> int:
         return sum(1 for usage in self.usages if usage.measured)
+
+    def protocol_measured(self, protocol: Protocol) -> bool:
+        """Whether this protocol's traffic is a real measurement.
+
+        A protocol collector that has never run is not the same fact as zero
+        bytes, so it stays ``UNKNOWN`` instead of looking like an idle account.
+        """
+        if self.protocol_samples:
+            return self.protocol_samples.get(protocol) is not None
+        return self.has_measurements
 
     @property
     def has_measurements(self) -> bool:
@@ -749,12 +762,24 @@ def overview(
     ).fetchone()
     samples = int(last["total"]) if last else 0
     available = samples > 0 if collector_available is None else collector_available
+    protocol_samples: dict[Protocol, datetime | None] = {}
+    for row in connection.execute(
+        "SELECT source, MAX(sampled_at) AS last FROM usage_samples GROUP BY source"
+    ).fetchall():
+        source = str(row["source"])
+        when = parse_timestamp(row["last"])
+        if source == "ss":
+            protocol_samples[Protocol.SSH] = when
+        elif source == "xray":
+            for protocol in (Protocol.TROJAN, Protocol.VLESS, Protocol.VMESS):
+                protocol_samples[protocol] = when
     return UsageOverview(
         usages=usages,
         collector_available=available,
         collector_detail=collector_detail,
         last_sample_at=parse_timestamp(last["last"] if last else None),
         samples=samples,
+        protocol_samples=protocol_samples,
     )
 
 
@@ -791,29 +816,29 @@ USAGE_SOURCES: dict[Protocol, UsageSource] = {
     ),
     Protocol.TROJAN: UsageSource(
         protocol=Protocol.TROJAN,
-        measured=False,
-        source="not implemented",
+        measured=True,
+        source="xray StatsService",
         detail=(
-            "Trojan usage needs the Xray statistics API (StatsService with per-user "
-            "counters). The Xray integration does not exist yet, so no number is shown."
+            "Upload and download counters from the loopback Xray StatsService, "
+            "matched to the account through the stable engine email."
         ),
     ),
     Protocol.VLESS: UsageSource(
         protocol=Protocol.VLESS,
-        measured=False,
-        source="not implemented",
+        measured=True,
+        source="xray StatsService",
         detail=(
-            "VLESS usage needs the Xray statistics API (StatsService with per-user "
-            "counters). The Xray integration does not exist yet, so no number is shown."
+            "Upload and download counters from the loopback Xray StatsService, "
+            "matched to the account through the stable engine email."
         ),
     ),
     Protocol.VMESS: UsageSource(
         protocol=Protocol.VMESS,
-        measured=False,
-        source="not implemented",
+        measured=True,
+        source="xray StatsService",
         detail=(
-            "VMess usage needs the Xray statistics API (StatsService with per-user "
-            "counters). The Xray integration does not exist yet, so no number is shown."
+            "Upload and download counters from the loopback Xray StatsService, "
+            "matched to the account through the stable engine email."
         ),
     ),
 }

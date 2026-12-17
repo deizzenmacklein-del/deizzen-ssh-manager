@@ -12,10 +12,14 @@ only "verified" when the check ran and its result was seen.
 | A stored limit is enforced by PAM at login | second `ssh` session refused with `There were too many logins for '<user>'` (exit status 254); limit 2 refused the third session; removing the limit let the next session through | Amazon Linux 2023, Ubuntu 22.04.5, Ubuntu 24.04.5 |
 | The password on the receipt is the real one | the printed password authenticated a real `ssh` login | all three hosts |
 | Detection follows the distribution's PAM chain | Ubuntu ships `session required pam_limits.so` in `/etc/pam.d/sshd`; the Red Hat family reaches it through `session include password-auth`; both are detected, a non-session include is not | unit tests plus the three hosts |
-| Ubuntu 22.04 and 24.04 compatibility (userspace) | full test suite on Python 3.10.12 and 3.12.3, `deizzen diagnose`, account lifecycle, PAM enforcement | Ubuntu base images 22.04.5 and 24.04.5 |
+| Ubuntu 22.04 and 24.04 compatibility (userspace) | 616-test suite, lint, format and strict typing on Python 3.10.12 and 3.12.3, `deizzen diagnose`, account lifecycle, PAM enforcement | Ubuntu base images 22.04.5 and 24.04.5 |
 | No password reaches a log, the database or a command line | `grep` over `application.log` and `audit.log` after a full lifecycle | development host |
 | Per-account bandwidth is measured, not estimated | a real 4 MiB transfer attributed to the right account to the byte (`bytes_acked:5681942` stored as `5681942`), a second sample adding `0 B`, unrelated connections excluded | Ubuntu 22.04.5 with a real `sshd` and client |
-| An exhausted quota really stops the account | quota 1 MiB -> `1 suspended`; `/usr/sbin/nologin`, locked password, both open sessions terminated, next login `Permission denied` (exit 5); raise quota + `activate` restored login | Ubuntu 22.04.5 |
+| An exhausted SSH quota really stops the account | quota 1 MiB -> `1 suspended`; `/usr/sbin/nologin`, locked password, both open sessions terminated, next login `Permission denied` (exit 5); raise quota + `activate` restored login | Ubuntu 22.04.5 |
+| Xray proxy accounts are real engine clients | setup, config validation, add/remove via the HandlerService, `inbounduser` verification, and create/suspend/activate/renew/delete for Trojan, VLESS and VMess | Xray 26.11.9 on the development host |
+| Proxy traffic is measured per identity | three real Xray clients fetched a known HTTPS page; StatsService reported each identity separately and the ledger stored the exact deltas; a replay added zero | Xray 26.11.9 on the development host |
+| An Xray restart does not corrupt accounting | after restart the counter was `32256` down / `5226` up; the sample stored that full amount because the `statssys` uptime identity changed, instead of subtracting the old baseline | Xray 26.11.9 on the development host |
+| Revoking a proxy client works | after removing the VLESS user the next VLESS connection failed while a VMess client still returned HTTP 200; an established VLESS connection continued until it closed | Xray 26.11.9 on the development host |
 
 ## What is not proven
 
@@ -25,17 +29,20 @@ In verification terms:
 * **A booted Ubuntu server.** The Ubuntu runs were userspace only: no systemd, so
   service start/stop, timers, reboot recovery and `systemctl` reporting are
   unverified. This is ORB-005; do it first on a disposable VPS.
-* **A real client connection.** No Android client and no SSH-WebSocket relay were
-  available. `docs/CLIENT_COMPATIBILITY.md` keeps every format at *documented* or
-  *not tested*; nothing is upgraded on the strength of the code that formats it.
-  This is ORB-007.
+* **A third-party client.** An Xray client connected through all three proxy
+  protocols, but no Android/desktop VPN app was driven; there is still no
+  SSH-WebSocket relay. `docs/CLIENT_COMPATIBILITY.md` separates the engine-tested
+  proxy links from the documented-only HTTP Custom field. The relay test is
+  ORB-007.
 * **A rebooted host.** Usage survives a process restart (proven), but no booted
   environment was available to prove that a reboot preserves the ledger, that
   old connection baselines do not double count, and that a timer resumes. This is
   ORB-005. A process restart is **not** reboot evidence.
-* **Proxy-protocol traffic.** Trojan, VLESS and VMess need the Xray statistics
-  API, which does not exist yet; their usage is reported as not measured. This is
-  ORB-001.
+* **Proxy protocol behaviour on Ubuntu and in third-party clients.** The Xray
+  integration and accounting were exercised against a real engine on the
+  development host, but not on a booted Ubuntu host and not with an Android or
+  desktop VPN client. An established proxy connection is not terminated by
+  removing the client, which is the remaining ORB-001/ORB-006/ORB-013 gap.
 * **Separate SSH-WS traffic.** The relay is absent and an SSH-WS login is the same
   sshd connection as a direct login, so the bytes are counted as SSH. This is
   ORB-002.
@@ -53,7 +60,7 @@ In verification terms:
 
 | ID | Claim that must be proven | Planned check | Host needed | State |
 | --- | --- | --- | --- | --- |
-| ORB-001 | Proxy traffic is attributed to the right account | Two clients on two protocols, known transfers, per-user StatsService counters compared with an independent measurement; restart, replay and cross-account checks | Booted Ubuntu with Xray | Not implemented |
+| ORB-001 | Proxy traffic is attributed to the right account | Two clients on two protocols, known transfers, per-user StatsService counters compared with an independent measurement; restart, replay and cross-account checks | Booted Ubuntu with Xray | Implemented and exercised on a real Xray engine; Ubuntu and third-party clients pending |
 | ORB-002 | SSH-WS traffic is separate or provably inseparable | Direct and WebSocket logins with known transfers; compare listener, relay map and sshd counters; record the result either way | Booted Ubuntu with the relay | Not implemented |
 | ORB-003 | The quota overshoot bound is measured | Saturate at a known rate, sample at a fixed interval, measure bytes over quota over several runs; confirm no collateral lock | Booted Ubuntu with the sampler | Sampling enforcement exists; exact bound unmeasured |
 | ORB-004 | The sampler runs automatically and recovers | Timer fires, missed run catches up, duplicate run adds nothing, failure is logged, restart preserves the schedule | Booted Ubuntu 22.04 and 24.04 | Not implemented |
@@ -61,11 +68,11 @@ In verification terms:
 
 ## Recipes for the open items
 
-These recipes are for the phase that implements each item. They are written down
-now so the evidence is defined before the code exists; none of them is a claim
-that the feature works today. Run them on disposable hosts only.
+These recipes are for the phase that implements each item. ORB-001 has now been
+exercised with a real engine and the evidence is recorded above; the remaining
+checks still need a booted Ubuntu host. Run all of them on disposable hosts only.
 
-### ORB-001: proxy accounting and enforcement
+### ORB-001: proxy accounting and enforcement (implemented, Ubuntu pending)
 
 1. Create two proxy accounts on different protocols (for example VLESS and
    Trojan) with known quotas, and connect two real clients.
@@ -126,6 +133,65 @@ that the feature works today. Run them on disposable hosts only.
 4. Run a sample and confirm it does not count the pre-reboot connections again.
    The boot id in the baseline key must separate the boots.
 5. Repeat on the other Ubuntu LTS release and record both results here.
+
+## Recipe: prove Xray proxy accounting and revocation
+
+Run as root on a disposable host where Xray is already installed. The example
+uses a temporary configuration and TLS certificate; do not point it at a
+production server.
+
+```bash
+# 1. Tell DEIZZEN where the engine is, then add managed inbounds explicitly
+sudo deizzen xray setup vless --restart
+sudo deizzen xray setup vmess --restart
+sudo deizzen xray setup trojan --restart      # xray_tls_cert/key must be set
+
+sudo deizzen xray status
+#   Binary: /usr/local/bin/xray (present)
+#   Version: Xray ...
+#   API: 127.0.0.1:10085 (reachable)
+#   Managed inbounds: VLESS tag=deizzen-vless port=... clients=0 ...
+
+# 2. Create one account per protocol, then connect a real Xray client to each
+sudo deizzen create vless -u qa-vless -e 2d
+sudo deizzen create vmess -u qa-vmess -e 2d
+sudo deizzen create trojan -u qa-trojan -e 2d   # password prompt
+
+# 3. After each client fetches a known page, read the engine's own counters
+xray api statsquery --server 127.0.0.1:10085 -pattern 'user>>>'
+
+# 4. Record and compare. The first run counts the cumulative counter; a second
+#    run with no traffic must add zero.
+sudo deizzen usage sample
+sudo deizzen usage sample
+
+# 5. Restart Xray, send a little traffic, sample again. The new counter must be
+#    counted in full, not subtracted from the old baseline.
+sudo systemctl restart deizzen-xray
+sudo deizzen usage sample
+
+# 6. Quota revocation: set a tiny quota, sample, then try the client again.
+sudo deizzen usage set qa-vless 1M --protocol vless
+sudo deizzen usage sample
+xray api inbounduser --server 127.0.0.1:10085 -tag deizzen-vless
+#    the qa-vless email is absent; a new VLESS connection is refused
+#    the VMess client still connects
+
+# 7. Explicit restoration, then clean up
+sudo deizzen usage set qa-vless 1G --protocol vless
+sudo deizzen activate qa-vless --protocol vless
+sudo deizzen delete qa-vless --protocol vless --yes
+```
+
+Recorded on the development host with Xray 26.11.9: the three clients produced
+`5398/871`, `5399/871` and `5375/871` bytes (down/up); the ledger stored those
+deltas exactly. A restart produced a VLESS counter of `32256/5226`, which was
+stored in full. Removing the VLESS client made the next VLESS connection fail
+while VMess still returned `200`. An already established VLESS download kept
+growing after the removal, which is the documented limitation.
+
+What this recipe does **not** prove: a booted Ubuntu unit, a phone client, or
+termination of an established proxy connection. Those remain open.
 
 ## Recipe: prove PAM `maxlogins` on any host
 

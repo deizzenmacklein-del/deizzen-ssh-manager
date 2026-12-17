@@ -40,6 +40,20 @@ ALLOWED_KEYS = frozenset(
         "quota_warn_percent",
         "quota_alert_percent",
         "quota_enforcement",
+        "secrets_dir",
+        "xray_binary",
+        "xray_config",
+        "xray_api",
+        "xray_unit",
+        "xray_trojan_port",
+        "xray_vless_port",
+        "xray_vmess_port",
+        "xray_trojan_tag",
+        "xray_vless_tag",
+        "xray_vmess_tag",
+        "xray_tls_cert",
+        "xray_tls_key",
+        "xray_ws_path",
     }
 )
 
@@ -66,6 +80,23 @@ class Config:
     #: Whether an exhausted quota locks the account. Measurement still happens
     #: when this is off; only the host change is skipped.
     quota_enforcement: bool = True
+    #: Xray integration. The engine owns its configuration; DEIZZEN stages a
+    #: validated copy and talks to the loopback-only API, never to a public one.
+    xray_binary: Path = Path("/usr/local/bin/xray")
+    xray_config: Path = Path("/usr/local/etc/xray/config.json")
+    xray_api: str = "127.0.0.1:10085"
+    xray_unit: str = "deizzen-xray"
+    xray_trojan_port: int = 443
+    xray_vless_port: int = 443
+    xray_vmess_port: int = 443
+    xray_trojan_tag: str = "deizzen-trojan"
+    xray_vless_tag: str = "deizzen-vless"
+    xray_vmess_tag: str = "deizzen-vmess"
+    #: Only used when DEIZZEN creates a managed inbound; an existing inbound
+    #: keeps whatever TLS and transport settings it already has.
+    xray_tls_cert: Path | None = None
+    xray_tls_key: Path | None = None
+    xray_ws_path: str = "/orbit"
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -75,6 +106,19 @@ class Config:
             raise ConfigError(
                 f"unknown timezone {self.timezone!r}; install the tzdata package or use UTC"
             ) from exc
+        if not _is_loopback_address(self.xray_api):
+            raise ConfigError(
+                "xray_api must be a loopback address such as 127.0.0.1:10085; "
+                "the statistics and handler API is never exposed publicly"
+            )
+        if (self.xray_tls_cert is None) != (self.xray_tls_key is None):
+            raise ConfigError("xray_tls_cert and xray_tls_key must be set together")
+        tags = (self.xray_trojan_tag, self.xray_vless_tag, self.xray_vmess_tag)
+        if len(set(tags)) != len(tags):
+            raise ConfigError("xray inbound tags must be different for each protocol")
+        for tag in tags:
+            if not tag or any(char.isspace() for char in tag):
+                raise ConfigError("xray inbound tags must be non-empty and contain no spaces")
 
     @property
     def tz(self) -> ZoneInfo:
@@ -136,6 +180,21 @@ class Config:
             quota_warn_percent=_percent(raw.get("quota_warn_percent"), "quota_warn_percent", 80),
             quota_alert_percent=_percent(raw.get("quota_alert_percent"), "quota_alert_percent", 90),
             quota_enforcement=_boolean(raw.get("quota_enforcement"), "quota_enforcement", True),
+            xray_binary=_optional_path(raw.get("xray_binary"), "xray_binary")
+            or Path("/usr/local/bin/xray"),
+            xray_config=_optional_path(raw.get("xray_config"), "xray_config")
+            or Path("/usr/local/etc/xray/config.json"),
+            xray_api=_xray_api(raw.get("xray_api")),
+            xray_unit=_unit_name(raw.get("xray_unit"), "deizzen-xray"),
+            xray_trojan_port=_optional_port(raw.get("xray_trojan_port"), "xray_trojan_port") or 443,
+            xray_vless_port=_optional_port(raw.get("xray_vless_port"), "xray_vless_port") or 443,
+            xray_vmess_port=_optional_port(raw.get("xray_vmess_port"), "xray_vmess_port") or 443,
+            xray_trojan_tag=_inbound_tag(raw.get("xray_trojan_tag"), "deizzen-trojan"),
+            xray_vless_tag=_inbound_tag(raw.get("xray_vless_tag"), "deizzen-vless"),
+            xray_vmess_tag=_inbound_tag(raw.get("xray_vmess_tag"), "deizzen-vmess"),
+            xray_tls_cert=_optional_path(raw.get("xray_tls_cert"), "xray_tls_cert"),
+            xray_tls_key=_optional_path(raw.get("xray_tls_key"), "xray_tls_key"),
+            xray_ws_path=_ws_path(raw.get("xray_ws_path")),
             warnings=tuple(warnings),
         )
         if config.quota_warn_percent >= config.quota_alert_percent:
@@ -155,6 +214,9 @@ class Config:
         utmp_override = _optional_path(raw.get("utmp_file"), "utmp_file")
         if utmp_override is not None:
             config = replace(config, paths=replace(config.paths, utmp_file=utmp_override))
+        secrets_override = _optional_path(raw.get("secrets_dir"), "secrets_dir")
+        if secrets_override is not None:
+            config = replace(config, paths=replace(config.paths, secrets_dir=secrets_override))
         return config
 
     @classmethod
@@ -179,6 +241,19 @@ class Config:
             "quota_warn_percent": self.quota_warn_percent,
             "quota_alert_percent": self.quota_alert_percent,
             "quota_enforcement": self.quota_enforcement,
+            "xray_binary": str(self.xray_binary),
+            "xray_config": str(self.xray_config),
+            "xray_api": self.xray_api,
+            "xray_unit": self.xray_unit,
+            "xray_trojan_port": self.xray_trojan_port,
+            "xray_vless_port": self.xray_vless_port,
+            "xray_vmess_port": self.xray_vmess_port,
+            "xray_trojan_tag": self.xray_trojan_tag,
+            "xray_vless_tag": self.xray_vless_tag,
+            "xray_vmess_tag": self.xray_vmess_tag,
+            "xray_tls_cert": str(self.xray_tls_cert) if self.xray_tls_cert else None,
+            "xray_tls_key": str(self.xray_tls_key) if self.xray_tls_key else None,
+            "xray_ws_path": self.xray_ws_path,
         }
 
 
@@ -258,3 +333,46 @@ def _optional_limits_path(value: Any, key: str) -> Path | None:
         # pointing DEIZZEN's atomic rewrite at an unrelated system file.
         raise ConfigError(f"{key} must name a .conf file, for example deizzen.conf")
     return path
+
+
+def _is_loopback_address(value: str) -> bool:
+    """True for an API address that cannot be reached from another host."""
+    host, separator, port = value.rpartition(":")
+    if not separator or not port.isdigit() or not 1 <= int(port) <= 65535:
+        return False
+    host = host.strip("[]").lower()
+    return host in {"127.0.0.1", "::1", "localhost"}
+
+
+def _xray_api(value: Any) -> str:
+    if value in (None, ""):
+        return "127.0.0.1:10085"
+    if not isinstance(value, str) or not _is_loopback_address(value):
+        raise ConfigError("xray_api must be a loopback address such as 127.0.0.1:10085")
+    return value
+
+
+def _inbound_tag(value: Any, default: str) -> str:
+    if value in (None, ""):
+        return default
+    if not isinstance(value, str) or any(char.isspace() for char in value):
+        raise ConfigError("xray inbound tags must be non-empty and contain no spaces")
+    if len(value) > 64:
+        raise ConfigError("xray inbound tags must be at most 64 characters")
+    return value
+
+
+def _ws_path(value: Any) -> str:
+    if value in (None, ""):
+        return "/orbit"
+    if not isinstance(value, str) or not value.startswith("/") or any(c.isspace() for c in value):
+        raise ConfigError("xray_ws_path must start with '/' and contain no spaces")
+    return value
+
+
+def _unit_name(value: Any, default: str) -> str:
+    if value in (None, ""):
+        return default
+    if not isinstance(value, str) or not value.strip() or any(c.isspace() for c in value):
+        raise ConfigError("xray_unit must be a systemd unit name without spaces")
+    return value.strip()

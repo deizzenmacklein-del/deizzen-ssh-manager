@@ -26,13 +26,20 @@ from .diagnostics import (
     run_diagnostics,
     summarise,
 )
-from .errors import PrivilegeError, ValidationError
-from .expiry import expire_due
+from .errors import DeizzenError, PrivilegeError, ValidationError
+from .expiry import expire_due, expire_proxy_due, merge_reports
 from .models import Account, AccountStatus, Protocol
-from .protocols import ProtocolKey, ProtocolStatus
+from .protocols import PortReading, ProtocolKey, ProtocolStatus
 from .provisioning import SshAccountService
-from .receipt import ReceiptContext, account_lines, build_ssh_receipt
-from .run import CommandRunner, SubprocessRunner
+from .proxy_provisioning import ProxyAccountRequest, XrayAccountService
+from .proxy_usage import XrayUsageOutcome, record_xray_sample
+from .receipt import (
+    ReceiptContext,
+    account_lines,
+    build_proxy_receipt,
+    build_ssh_receipt,
+)
+from .run import Command, CommandRunner, SubprocessRunner
 from .services import ServiceProbe, ServiceState
 from .sessions import SessionReading, read_sessions
 from .ssh_manager import PROC_ROOT, LookupFn, passwd_lookup, read_session_process, resolve_ssh_port
@@ -54,6 +61,7 @@ from .validation import (
     parse_quota_input,
     validate_domain,
 )
+from .xray import PROXY_PROTOCOLS, XrayEngine, XrayStatus
 
 
 def resolve_actor() -> str:
@@ -85,6 +93,8 @@ class AppContext:
     #: does not: the interactive dashboard must show the real time.
     fixed_time: bool = False
     _service: SshAccountService | None = field(default=None, repr=False)
+    _proxy_service: XrayAccountService | None = field(default=None, repr=False)
+    _engine: XrayEngine | None = field(default=None, repr=False)
 
     @classmethod
     def build(
@@ -139,6 +149,23 @@ class AppContext:
     def probe(self) -> ServiceProbe:
         return ServiceProbe(self.runner)
 
+    def engine(self) -> XrayEngine:
+        if self._engine is None:
+            self._engine = XrayEngine(self.config, self.runner)
+        return self._engine
+
+    def proxy_service(self) -> XrayAccountService:
+        if self._proxy_service is None:
+            self._proxy_service = XrayAccountService(
+                config=self.config,
+                database=self.database,
+                engine=self.engine(),
+                actor=self.actor,
+                clock=lambda: self.now,
+                dry_run=self.dry_run,
+            )
+        return self._proxy_service
+
     def migrate(self) -> None:
         self.database.migrate()
 
@@ -179,7 +206,7 @@ def dashboard_data(context: AppContext) -> DashboardData:
     snapshot = collect_snapshot(context.runner)
     sessions = scan_sessions(context)
     overview = usage_overview(context)
-    accounts = context.service().managed_accounts()
+    accounts = managed_accounts(context)
     return DashboardData(
         snapshot=snapshot,
         protocols=protocol_statuses(context, sessions),
@@ -248,6 +275,39 @@ def traffic_summary(
         return summarise_traffic(connection, context.now, context.config.tz)
 
 
+def managed_accounts(context: AppContext, protocol: Protocol | None = None) -> list[Account]:
+    """Every managed account, or the accounts of one protocol."""
+    if protocol is Protocol.SSH:
+        return context.service().managed_accounts()
+    if protocol is not None:
+        return context.proxy_service().managed_accounts(protocol)
+    accounts = context.service().managed_accounts()
+    for member in PROXY_PROTOCOLS:
+        accounts.extend(context.proxy_service().managed_accounts(member))
+    return accounts
+
+
+def protocol_ports(context: AppContext) -> dict[ProtocolKey, PortReading]:
+    """Ports read from the live engine configuration, when it can be read."""
+    ports: dict[ProtocolKey, PortReading] = {}
+    for protocol, key, default in (
+        (Protocol.TROJAN, ProtocolKey.TROJAN, context.config.xray_trojan_port),
+        (Protocol.VLESS, ProtocolKey.VLESS, context.config.xray_vless_port),
+        (Protocol.VMESS, ProtocolKey.VMESS, context.config.xray_vmess_port),
+    ):
+        try:
+            inbound = context.engine().inbound(protocol)
+        except DeizzenError:
+            ports[key] = PortReading(port=default, source="default")
+        else:
+            ports[key] = PortReading(port=inbound.port, source="xray config")
+    return ports
+
+
+def xray_status(context: AppContext) -> XrayStatus:
+    return context.engine().status()
+
+
 def protocol_statuses(
     context: AppContext,
     sessions: SessionReading | None = None,
@@ -273,6 +333,7 @@ def protocol_statuses(
         accounts=counts,
         ssh_port=port,
         ssh_port_source=source,
+        ports=protocol_ports(context),
     )
     online = _online_accounts(context, reading) if reading.available else None
     return tuple(
@@ -404,7 +465,184 @@ def list_ssh_accounts(context: AppContext, statuses: list[AccountStatus] | None 
     return "\n".join(lines)
 
 
-def account_detail(context: AppContext, username: str) -> str:
+def create_proxy_account(
+    context: AppContext,
+    protocol: Protocol,
+    username: str,
+    password: str | None,
+    expiry: str,
+    quota: str = "unlimited",
+    notes: str = "",
+) -> str:
+    """Create one Xray-backed account and return its receipt."""
+    context.require_privileges()
+    context.migrate()
+    today = context.now.astimezone(context.config.tz).date()
+    request = ProxyAccountRequest.build(
+        protocol,
+        username,
+        password=password,
+        expiry=expiry,
+        quota=quota,
+        notes=notes,
+        today=today,
+    )
+    result = context.proxy_service().create(request)
+    if result.account is None or result.credential is None:
+        raise ValidationError("the proxy account operation returned no account")
+    inbound = result.inbound or context.engine().inbound(protocol)
+    return build_proxy_receipt(
+        result.account,
+        result.credential,
+        inbound,
+        receipt_context(context),
+        context.config.tz,
+        context.now,
+        dry_run=result.dry_run,
+    )
+
+
+def renew_proxy_account(
+    context: AppContext, protocol: Protocol, username: str, expiry: str
+) -> Account:
+    context.require_privileges()
+    context.migrate()
+    today = context.now.astimezone(context.config.tz).date()
+    expires_on = _expiry_or_raise(expiry, today)
+    return context.proxy_service().renew(username, protocol, expires_on)
+
+
+def suspend_proxy_account(context: AppContext, protocol: Protocol, username: str) -> Account:
+    context.require_privileges()
+    context.migrate()
+    return context.proxy_service().suspend(username, protocol)
+
+
+def activate_proxy_account(context: AppContext, protocol: Protocol, username: str) -> Account:
+    context.require_privileges()
+    context.migrate()
+    return context.proxy_service().activate(username, protocol)
+
+
+def delete_proxy_account(context: AppContext, protocol: Protocol, username: str) -> Account:
+    context.require_privileges()
+    context.migrate()
+    return context.proxy_service().delete(username, protocol)
+
+
+def list_proxy_accounts(
+    context: AppContext,
+    protocol: Protocol,
+    statuses: list[AccountStatus] | None = None,
+) -> str:
+    context.migrate()
+    if statuses is None:
+        statuses = [status for status in AccountStatus if status is not AccountStatus.DELETED]
+    accounts = context.proxy_service().list_accounts(protocol, statuses)
+    if not accounts:
+        return f"No {protocol.label} accounts recorded."
+    overview = usage_overview(context, record=False, accounts=accounts)
+    readings = quotas.readings(
+        accounts,
+        overview,
+        warn_percent=context.config.quota_warn_percent,
+        alert_percent=context.config.quota_alert_percent,
+    )
+    measured = overview.protocol_measured(protocol)
+    width = max(len("USERNAME"), *(len(account.username) for account in accounts))
+    lines = [
+        f"{'USERNAME':<{width}}  {'STATUS':<10}  {'EXPIRES':<12}  {'QUOTA':<12}  "
+        f"{'USED':<12}  {'LEFT':<12}  {'USED%':<8}  ENGINE IDENTITY"
+    ]
+    for account in accounts:
+        reading = readings[account.id]
+        expires = account.expires_on.isoformat() if account.expires_on else "never"
+        used = format_bytes(reading.used_bytes) if measured else "not measured"
+        link = context.proxy_service().link(account)
+        lines.append(
+            f"{account.username:<{width}}  {account.status.value:<10}  {expires:<12}  "
+            f"{account.quota_label:<12}  {used:<12}  {reading.remaining_label():<12}  "
+            f"{reading.percent_label():<8}  {link.email}"
+        )
+    return "\n".join(lines)
+
+
+def proxy_connection_info(context: AppContext, protocol: Protocol, username: str) -> str:
+    """Show the client fields and share link for an existing proxy account."""
+    context.migrate()
+    service = context.proxy_service()
+    account = service.get_account(username, protocol)
+    credential = service.credential(account)
+    inbound = context.engine().inbound(protocol)
+    return build_proxy_receipt(
+        account,
+        credential,
+        inbound,
+        receipt_context(context),
+        context.config.tz,
+        context.now,
+        heading=f"{protocol.label} CONNECTION INFORMATION - {account.username.upper()}",
+    )
+
+
+def proxy_account_detail(context: AppContext, protocol: Protocol, username: str) -> str:
+    context.migrate()
+    service = context.proxy_service()
+    account = service.get_account(username, protocol)
+    link = service.link(account)
+    rows = [
+        (
+            label,
+            "not supported by Xray" if label == "Max connections" else value,
+        )
+        for label, value in account_lines(account, context.config.tz, context.now)
+    ]
+    rows.append(("Engine identity", link.email))
+    rows.append(("Inbound", link.inbound_tag))
+    try:
+        inbound = context.engine().inbound(protocol)
+    except DeizzenError as exc:
+        rows.append(("Engine inbound", f"unavailable ({exc})"))
+    else:
+        rows.append(
+            (
+                "Engine inbound",
+                f"{inbound.tag}, port {inbound.port}, {inbound.network}/{inbound.security}",
+            )
+        )
+    overview = usage_overview(context, record=False, accounts=[account])
+    account_usage = overview.for_account(account.id)
+    reading = quotas.reading_for(
+        account,
+        account_usage,
+        warn_percent=context.config.quota_warn_percent,
+        alert_percent=context.config.quota_alert_percent,
+        measurable=overview.has_measurements,
+        protocol_measured=overview.protocol_measured(account.protocol),
+    )
+    rows.append(("Quota state", f"{reading.state.label} ({reading.percent_label()})"))
+    rows.append(("Remaining quota", reading.remaining_label()))
+    if account_usage is not None and overview.protocol_measured(account.protocol):
+        rows.append(("Used today", format_bytes(account_usage.today.total_bytes)))
+        rows.append(("Used this month", format_bytes(account_usage.month.total_bytes)))
+        rows.append(("Lifetime measured", format_bytes(account_usage.lifetime.total_bytes)))
+        rows.append(
+            (
+                "Last measured",
+                format_local(account_usage.last_sampled_at, context.config.tz)
+                if account_usage.last_sampled_at
+                else "no traffic measured yet",
+            )
+        )
+    else:
+        rows.append(("Usage", "not measured yet - run 'deizzen usage sample'"))
+    width = max(len(label) for label, _ in rows)
+    return "\n".join(f"{label:<{width}}  {value}" for label, value in rows)
+
+
+def account_detail(context: AppContext, username: str, protocol: Protocol = Protocol.SSH) -> str:
+    if protocol is not Protocol.SSH:
+        return proxy_account_detail(context, protocol, username)
     context.migrate()
     service = context.service()
     account = service.get_account(username)
@@ -489,6 +727,10 @@ def run_expiry_sweep(context: AppContext) -> str:
     context.require_privileges()
     context.migrate()
     report = expire_due(context.service(), now=context.now, tz=context.config.tz)
+    report = merge_reports(
+        report,
+        expire_proxy_due(context.proxy_service(), now=context.now, tz=context.config.tz),
+    )
     if context.dry_run:
         # Nothing was changed on the host, so the report must not claim it was.
         lines = [f"Expiry sweep (dry run, nothing changed): {report.summary()}"]
@@ -517,30 +759,41 @@ class UsageRun:
     foreign: int = 0
     unmeasured: int = 0
     sample: SampleOutcome | None = None
+    xray: XrayUsageOutcome | None = None
     quotas: quotas.QuotaReport | None = None
     #: A dry run measures and records, but no account is changed.
     dry_run: bool = False
 
     def summary(self) -> str:
-        if not self.available:
+        if not self.available and (self.xray is None or not self.xray.available):
             return f"Usage sampling unavailable: {self.detail}"
-        if self.sample is None:
-            return "Usage sampling recorded nothing."
-        if self.sample.duplicate:
-            return "Usage sample already recorded; nothing was added."
-        lines = [
-            f"Usage sample at {self.sampled_at.isoformat(timespec='seconds')}: "
-            f"{self.attributed} account connection(s) measured, "
-            f"{format_bytes(self.sample.total_bytes)} attributed"
-            + (f" ({self.foreign} connection(s) outside managed accounts)" if self.foreign else "")
-        ]
-        if self.unmeasured:
-            lines.append(f"  {self.unmeasured} connection(s) reported no byte counters")
-        for delta in self.sample.deltas:
+        lines: list[str] = []
+        if not self.available:
+            lines.append(f"SSH usage unavailable: {self.detail}")
+        elif self.sample is None:
+            lines.append("Usage sampling recorded nothing.")
+        elif self.sample.duplicate:
+            lines.append("Usage sample already recorded; nothing was added.")
+        else:
             lines.append(
-                f"  {delta.username}: down {format_bytes(delta.down_bytes)}, "
-                f"up {format_bytes(delta.up_bytes)}"
+                f"Usage sample at {self.sampled_at.isoformat(timespec='seconds')}: "
+                f"{self.attributed} account connection(s) measured, "
+                f"{format_bytes(self.sample.total_bytes)} attributed"
+                + (
+                    f" ({self.foreign} connection(s) outside managed accounts)"
+                    if self.foreign
+                    else ""
+                )
             )
+            if self.unmeasured:
+                lines.append(f"  {self.unmeasured} connection(s) reported no byte counters")
+            for delta in self.sample.deltas:
+                lines.append(
+                    f"  {delta.username}: down {format_bytes(delta.down_bytes)}, "
+                    f"up {format_bytes(delta.up_bytes)}"
+                )
+        if self.xray is not None:
+            lines.append(self.xray.summary())
         if self.quotas is not None:
             lines.append(self.quotas.summary())
             if self.dry_run:
@@ -601,22 +854,55 @@ def sample_usage(context: AppContext) -> UsageRun:
     )
 
 
+def sample_proxy_usage(context: AppContext) -> XrayUsageOutcome:
+    """Read the Xray StatsService and record the per-account increase."""
+    context.migrate()
+    engine = context.engine()
+    if not context.config.xray_config.exists():
+        return XrayUsageOutcome(
+            sampled_at=context.now,
+            available=False,
+            detail=f"no Xray configuration at {context.config.xray_config}",
+        )
+    with context.database.session() as connection:
+        return record_xray_sample(
+            connection,
+            engine,
+            sampled_at=context.now,
+            tz=context.config.tz,
+        )
+
+
+def sample_all_usage(context: AppContext) -> UsageRun:
+    """Measure SSH and Xray in one run, keeping each failure separate."""
+    run = sample_usage(context)
+    return replace(run, xray=sample_proxy_usage(context))
+
+
 def usage_overview(
     context: AppContext,
     record: bool = True,
     accounts: list[Account] | None = None,
 ) -> UsageOverview:
     """Measured per-account usage, taking a sample first unless told not to."""
-    managed = context.service().managed_accounts() if accounts is None else accounts
-    run = sample_usage(context) if record else None
+    managed = managed_accounts(context) if accounts is None else accounts
+    run = sample_all_usage(context) if record else None
+    available = None
+    detail = ""
+    if run is not None:
+        xray_available = run.xray is not None and run.xray.available
+        available = run.available or xray_available
+        detail = run.detail
+        if not available and run.xray is not None:
+            detail = run.xray.detail or detail
     with context.database.session() as connection:
         return usage.overview(
             connection,
             managed,
             context.now,
             context.config.tz,
-            collector_available=None if run is None else run.available,
-            collector_detail=run.detail if run is not None else "",
+            collector_available=available,
+            collector_detail=detail,
         )
 
 
@@ -629,17 +915,17 @@ def collect_usage(context: AppContext, enforce: bool = True) -> UsageRun:
     """
     if enforce:
         context.require_privileges()
-    run = sample_usage(context)
-    if not run.available or not enforce:
+    run = sample_all_usage(context)
+    if not (run.available or (run.xray is not None and run.xray.available)) or not enforce:
         return run
     # The accounts are read *after* the sample: the quota reading has to include
     # the traffic this run just recorded, or enforcement would lag a whole cycle.
-    accounts = context.service().managed_accounts()
+    accounts = managed_accounts(context)
     overview = usage_overview(context, record=False, accounts=accounts)
     report = quotas.enforce(
         accounts,
         overview,
-        context.service(),
+        _AccountQuotaEnforcer(context),
         warn_percent=context.config.quota_warn_percent,
         alert_percent=context.config.quota_alert_percent,
         enabled=context.config.quota_enforcement,
@@ -647,7 +933,24 @@ def collect_usage(context: AppContext, enforce: bool = True) -> UsageRun:
     return replace(run, quotas=report)
 
 
-def set_account_quota(context: AppContext, username: str, quota: str) -> Account:
+class _AccountQuotaEnforcer:
+    """Dispatch a quota suspension to the service that owns the account."""
+
+    def __init__(self, context: AppContext) -> None:
+        self._context = context
+
+    def suspend_for_quota(self, account: Account, detail: str) -> Account:
+        if account.protocol is Protocol.SSH:
+            return self._context.service().suspend_for_quota(account.username, detail)
+        return self._context.proxy_service().suspend_for_quota(account, detail)
+
+
+def set_account_quota(
+    context: AppContext,
+    username: str,
+    quota: str,
+    protocol: Protocol = Protocol.SSH,
+) -> Account:
     """Change one account's bandwidth quota.
 
     ``0``, a blank value and the word ``unlimited`` all remove the quota, which
@@ -656,14 +959,115 @@ def set_account_quota(context: AppContext, username: str, quota: str) -> Account
     """
     context.require_privileges()
     context.migrate()
-    return context.service().set_quota(username, parse_quota_input(quota))
+    parsed = parse_quota_input(quota)
+    if protocol is Protocol.SSH:
+        return context.service().set_quota(username, parsed)
+    return context.proxy_service().set_quota(username, protocol, parsed)
 
 
-def reset_account_usage(context: AppContext, username: str) -> Account:
+def reset_account_usage(
+    context: AppContext, username: str, protocol: Protocol = Protocol.SSH
+) -> Account:
     """Clear the quota counters of one account, keeping the daily history."""
     context.require_privileges()
     context.migrate()
-    return context.service().reset_usage(username)
+    if protocol is Protocol.SSH:
+        return context.service().reset_usage(username)
+    return context.proxy_service().reset_usage(username, protocol)
+
+
+# --------------------------------------------------------------------------- #
+# Xray engine setup and status
+# --------------------------------------------------------------------------- #
+
+
+def xray_status_text(context: AppContext) -> str:
+    """What the engine actually is, and which managed inbounds exist."""
+    context.migrate()
+    engine = context.engine()
+    status = engine.status()
+    lines = [
+        f"Binary     : {status.binary} ({'present' if status.binary_present else 'missing'})",
+        f"Version    : {status.version or 'unavailable'}",
+        f"Config     : {status.config} ({'present' if status.config_present else 'missing'})",
+        f"API        : {status.api} ({'reachable' if status.api_available else 'not reachable'})",
+    ]
+    if status.detail:
+        lines.append(f"Detail     : {status.detail}")
+    if status.config_present:
+        try:
+            inbounds = engine.managed_inbounds()
+        except DeizzenError as exc:
+            lines.append(f"Inbounds   : unreadable ({exc})")
+        else:
+            if inbounds:
+                lines.append("Managed inbounds:")
+                for inbound in inbounds:
+                    lines.append(
+                        f"  {inbound.protocol.label:<7} tag={inbound.tag} port={inbound.port} "
+                        f"{inbound.network}/{inbound.security} clients={inbound.clients}"
+                    )
+            else:
+                lines.append("Managed inbounds: none; run 'deizzen xray setup <protocol>'.")
+    else:
+        lines.append("Managed inbounds: none; no configuration exists yet.")
+    return "\n".join(lines)
+
+
+def xray_setup(context: AppContext, protocol: Protocol, restart: bool = False) -> str:
+    """Create a managed inbound only when the administrator asks explicitly.
+
+    This is the only operation that adds an inbound to the engine. Creating an
+    account never does; it refuses when the inbound is absent.
+    """
+    if protocol not in PROXY_PROTOCOLS:
+        raise ValidationError(f"{protocol.value} is not managed by Xray")
+    context.require_privileges()
+    context.migrate()
+    engine = context.engine()
+    tag = engine.tag_for(protocol)
+    port = engine.port_for(protocol)
+    if context.dry_run:
+        return (
+            f"DRY RUN: would add/validate inbound {tag} on port {port} for {protocol.label}; "
+            "no configuration was written and no service was restarted."
+        )
+    transaction = engine.stage_setup(protocol)
+    engine.commit(transaction)
+    detail = f"inbound {tag} on port {port} staged and validated"
+    with context.database.session() as connection:
+        AuditLog(connection, context.config.environment).record(
+            actor=context.actor,
+            action=f"xray.setup.{protocol.value}",
+            target=tag,
+            outcome="success",
+            detail=detail,
+            when=context.now,
+        )
+    lines = [f"{protocol.label} inbound {tag} is in {engine.config_file} and validated."]
+    if restart:
+        result = context.runner.run(
+            Command.of(
+                "systemctl",
+                "restart",
+                context.config.xray_unit,
+                description="activate the validated Xray configuration",
+                env={"LC_ALL": "C"},
+            )
+        )
+        if result.ok:
+            lines.append(f"Restarted {context.config.xray_unit}.")
+        else:
+            lines.append(
+                f"Configuration written, but restarting {context.config.xray_unit} failed: "
+                f"{result.output() or 'systemctl failed'}"
+            )
+    else:
+        lines.append(
+            "The running engine has not been reloaded. Restart it when convenient: "
+            f"systemctl restart {context.config.xray_unit}"
+        )
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------- #

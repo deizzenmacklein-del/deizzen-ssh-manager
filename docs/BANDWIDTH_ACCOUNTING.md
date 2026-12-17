@@ -15,7 +15,10 @@ structure):
 | `bytes_received` | bytes this end received from the peer | **upload** (client to server) |
 
 `ss` from iproute2 prints both counters, so one read-only command reports every
-live connection and its volume:
+live connection and its volume. Proxy accounts have a different source: the Xray
+StatsService reports cumulative per-user uplink and downlink counters, read
+through the official `xray api statsquery` command on loopback. Section 2a covers
+that source.
 
 ```
 ss -H -t -n -p -i
@@ -32,6 +35,24 @@ client), verbatim:
 ESTAB 0 0 127.0.0.1:2222 127.0.0.1:51858 users:(("sshd",pid=5461,fd=4),("sshd",pid=5450,fd=4))
      ... bytes_sent:4936606 bytes_acked:4936606 bytes_received:4993 ...
 ```
+
+## 1b. The Xray proxy source
+
+Each proxy account is one Xray client identity, stored in `xray_account_map` as
+the engine `email`. `statsquery` names its counters:
+
+```
+user>>><email>>>traffic>>>uplink
+user>>><email>>>traffic>>>downlink
+```
+
+`xray_counters` stores the last cumulative value per `(protocol, email)` and the
+engine identity derived from `statssys` `Uptime`. The next sample adds only the
+increase. A counter that went backwards, or an engine identity that changed
+because Xray restarted, is counted from zero. An engine client that has no
+`xray_account_map` row is counted as unmapped and never charged to an account.
+The source is only marked measured after a successful sample; before that the
+protocol is `UNKNOWN`, not zero.
 
 ## 2. How a connection is attributed to an account
 
@@ -84,15 +105,17 @@ Not counted, with the reason:
 | A connection that ends between two samples, beyond the last sample | the counters die with the connection; the loss is at most one sampling interval |
 | Traffic the account generates outside its SSH sessions (a daemon it runs, an outbound `ssh`) | not usage of the hosted SSH account; those sockets are not on the SSH service port |
 | SSH-WebSocket separately | the relay does not exist yet. When it does, it terminates a WebSocket and opens a plain SSH connection, so the login is the same sshd connection and is counted as SSH. It cannot be separated from a direct login today; the investigation is ORB-002 |
-| Trojan, VLESS, VMess | those need the Xray statistics API (StatsService with per-user counters), which arrives with the protocol integration. Their usage is reported as **not measured**, never as zero. This is ORB-001 |
+| Trojan, VLESS, VMess | measured from the Xray StatsService, per engine identity. An established proxy connection can keep transferring after its client is removed from the engine; the sample then still records those bytes against the account until the connection closes |
 | Server-wide traffic as account traffic | server totals come from interface counters and are never divided between accounts |
 
 ## 4. The ledger and why repeated sampling is safe
 
-Two tables carry the state:
+Three tables carry the state:
 
-* `usage_sockets` - the last counters seen for each connection, keyed by
+* `usage_sockets` - the last counters seen for each SSH connection, keyed by
   protocol, boot id and the connection's 4-tuple;
+* `xray_counters` - the last cumulative counters seen for each proxy identity,
+  plus the engine identity that produced them;
 * `usage_daily` - one row per account per local day, the immutable history.
 
 plus `accounts.used_down_bytes` / `used_up_bytes` / `used_bytes`, which count
@@ -116,6 +139,10 @@ The rules that keep totals honest:
    for connections unseen for seven days are pruned, so the table stays small.
 6. **A new boot is a new key**, so a reused 4-tuple after a reboot cannot be
    confused with the old connection.
+7. **An Xray restart is a new engine identity.** The uptime from `statssys`
+   changes, so the next counter is counted in full even if it is already larger
+   than the old baseline. This is what prevents a restart from silently
+   under-counting or double-counting.
 
 Restarting DEIZZEN changes nothing: the ledger is SQLite on disk. A reboot does
 not lose history either; it only means open connections are gone.
@@ -134,7 +161,7 @@ by default). The state of an account is:
 
 `UNKNOWN` is never treated as `EXHAUSTED`: an account is never locked on a guess.
 
-When a sweep finds an exhausted account it:
+When a sweep finds an exhausted SSH account it:
 
 1. locks the account on the host - the same revocation as a manual suspension
    (`usermod --lock` plus a non-login shell), verified by re-reading the account;
@@ -146,6 +173,15 @@ When a sweep finds an exhausted account it:
 4. reports it in the console: the dashboard shows `N over quota`, the bandwidth
    screen shows the state, and the sweep prints `locked <user>: quota exhausted`.
 
+When a sweep finds an exhausted proxy account it stages and validates the
+configuration without the client, removes the user from the running Xray engine
+and verifies the user is gone, writes the configuration and records
+`<protocol>.quota_suspend`. The next connection is refused. **The engine keeps an
+already established connection alive**; the HandlerService has no per-user
+terminate operation, and blocking the client's source IP could affect another
+account behind the same address. This is stated as a limitation, not as an exact
+cutoff. SSH is different and does end its sessions.
+
 The sweep is idempotent: an account already suspended for its quota is reported,
 not touched again, and unrelated accounts are never affected. `quota_enforcement:
 false` in `deizzen.yaml` measures without locking.
@@ -155,6 +191,25 @@ counters (`deizzen usage reset`) or renew the account, then `deizzen activate`.
 A quota change never silently restores access.
 
 ## 6. Verified on a real host
+
+### Xray proxy traffic
+
+On this development host with Xray 26.11.9, real Xray clients fetched
+`https://example.com` through three TLS inbounds. The StatsService reported:
+
+| Identity | Down | Up |
+| --- | --- | --- |
+| `orbit-vless-...` | 5398 B | 871 B |
+| `orbit-vmess-...` | 5399 B | 871 B |
+| `orbit-trojan-...` | 5375 B | 871 B |
+
+The ledger stored exactly those deltas. Replaying the sample added zero. After
+restarting Xray, the VLESS counter was 32256/5226; the next sample counted that
+in full, because the engine identity had changed. Removing the VLESS client made
+the next VLESS connection fail while VMess still returned HTTP 200. An existing
+VLESS download kept growing until it closed, which is the documented limitation.
+
+### SSH traffic and quota
 
 Run inside a real Ubuntu 22.04.5 root filesystem with a real `sshd` on port 2222
 and a real SSH client. Full commands in `docs/VERIFICATION.md`.
@@ -199,12 +254,13 @@ that line is the documented way to schedule it.
 
 ## 8. Open items and the accuracy of the cutoff
 
-Phase 3 is complete for SSH. The remaining work is tracked by ID in
+Phase 3 is complete for SSH and Phase 4 added the Xray proxy source. The
+remaining work is tracked by ID in
 [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md):
 
 | ID | Item | Current state |
 | --- | --- | --- |
-| ORB-001 | Trojan, VLESS and VMess accounting | No counter source. They stay `not measured`; quotas are `UNKNOWN` and are never locked |
+| ORB-001 | Trojan, VLESS and VMess accounting | Implemented and exercised on a real Xray engine: per-user counters, restart handling, quota revocation. Not verified on a booted Ubuntu host or with third-party clients; established connections survive credential removal |
 | ORB-002 | SSH-WS separated from direct SSH | Not available. The relay does not exist; an SSH-WS login is counted inside SSH and cannot be separated today |
 | ORB-003 | Exact quota cutoff | Enforcement is at sample time, not at the byte limit |
 | ORB-004 | Automatic sampling | Manual `deizzen usage sample` or an operator cron entry; no DEIZZEN timer |
@@ -234,16 +290,13 @@ record the maximum and median observed values. If a mechanism cannot do better
 than sampling, that measured bound is the guarantee; a theoretical claim without
 a measurement is not enough.
 
-### What the proxy protocols will need
+### What the proxy protocols still need
 
-ORB-001 needs three things before a proxy number can appear: an engine identity
-that maps one account to one set of counters, a loopback-only StatsService that
-reports per-user uplink and downlink, and a ledger that applies the same
-baseline, replay and reset rules as the SSH collector. The counter source is
-cumulative and resets when the engine restarts, so the collector must treat a
-restart as a new baseline rather than a negative delta. Quota enforcement must
-revoke the real engine credential; changing the database status alone would be a
-fake enforcement.
+The collector, identity mapping, replay protection and restart handling exist
+and were exercised against a real engine. What remains is a booted Ubuntu host,
+a third-party client check, a per-account proxy session source, and an answer for
+terminating an already established proxy connection without affecting another
+account behind the same address. Those are ORB-001, ORB-006 and ORB-013.
 
 ### What automatic sampling will change
 

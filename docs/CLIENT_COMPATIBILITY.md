@@ -5,14 +5,14 @@ This document answers one question for every connection format DEIZZEN prints:
 
 The rule is simple: generating a string is not proof that a client can connect
 with it. A format is only marked *tested* here when a real client was driven
-against a real SSH-WebSocket relay. No such test has been performed for this
-phase, so every row below is either *documented format* or *not verified*. The
-relay and the real-client test are tracked as ORB-007 in
+against a real server. Xray share links were exercised with a real Xray client;
+no third-party phone application was driven, and the SSH-WebSocket relay still
+does not exist. The relay and the HTTP Custom test are tracked as ORB-007 in
 [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md).
 
 ## What DEIZZEN prints
 
-The creation receipt (`receipt.build_ssh_receipt`) prints:
+The SSH creation receipt (`receipt.build_ssh_receipt`) prints:
 
 1. A quick connection field: `host:port@username:password`.
 2. An Nginx `CONNECT` payload:
@@ -21,10 +21,15 @@ The creation receipt (`receipt.build_ssh_receipt`) prints:
    `GET / HTTP/1.1[crlf]` + `Host: domain[crlf]` +
    `Upgrade: websocket[crlf]` + `Connection: Upgrade[crlf][crlf]`.
 
+The proxy receipt (`receipt.build_proxy_receipt`) prints the account details, a
+VLESS/Trojan URI or a VMess JSON link, and the individual client fields for the
+selected inbound.
+
 The domain comes from `primary_domain`, or from `payload_host` when the
 administrator configured a separate Host header. The ports come from the actual
 configuration: SSH from `sshd_config` (or the `ssh_port` override), SSH-WS from
-`ssh_ws_port`. No address, port or credential is invented.
+`ssh_ws_port`, proxy from the managed Xray inbound. No address, port or
+credential is invented.
 
 ## Compatibility matrix
 
@@ -35,6 +40,23 @@ configuration: SSH from `sshd_config` (or the `ssh_port` override), SSH-WS from
 | `CONNECT host:port HTTP/1.1` + `Host: host:port` | Nginx / HTTP relay | **Constructed from the project specification, not tested** | No relay is implemented in this release, so no request can reach a server that accepts this form. |
 | Importable `.hc` profile | HTTP Custom | **Not offered** | No profile format has been verified. DEIZZEN does not generate one. |
 | Any format for HTTP Injector, Dark Tunnel or another client | Those clients | **Not verified** | No client was tested. No format is claimed for them. |
+| `vless://uuid@host:port?...` | Xray client | **Engine-verified** | A real Xray 26.11.9 client authenticated and fetched HTTPS through the generated inbound; the fields came from the actual engine configuration. No Android/desktop app was driven. |
+| `trojan://password@host:port?...` | Xray client | **Engine-verified** | Same engine client test; TLS certificate pinning was required for the test certificate. A standard client must trust the real certificate. |
+| `vmess://` base64 JSON | Xray client | **Engine-verified** | The JSON fields matched a real VMess inbound and the client connected. No third-party app was driven. |
+
+## Proxy share links
+
+The proxy receipt (`receipt.build_proxy_receipt`) prints a VLESS/Trojan URI or a
+VMess base64 JSON link, plus the individual fields. They are generated from the
+inbound that the engine is actually configured with: port, transport
+(`tcp`/`ws`), security (`none`/`tls`), SNI and path. The UUID/password comes from
+the root-only credential store. If an inbound uses a transport or security
+feature the receipt does not understand, it still prints the fields but the
+client may need extra options; test it before handing it to a customer.
+
+A Trojan inbound without TLS is called out on the receipt because standard
+Trojan clients expect TLS. `deizzen xray setup trojan` refuses to create one
+without certificate paths.
 
 ## Sources for the HTTP Custom field
 

@@ -132,6 +132,19 @@ def test_to_mapping_hides_nothing_secret_and_lists_settings(tmp_path: Path) -> N
         "quota_warn_percent",
         "quota_alert_percent",
         "quota_enforcement",
+        "xray_binary",
+        "xray_config",
+        "xray_api",
+        "xray_unit",
+        "xray_trojan_port",
+        "xray_vless_port",
+        "xray_vmess_port",
+        "xray_trojan_tag",
+        "xray_vless_tag",
+        "xray_vmess_tag",
+        "xray_tls_cert",
+        "xray_tls_key",
+        "xray_ws_path",
     }
 
 

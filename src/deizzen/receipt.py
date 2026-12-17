@@ -24,9 +24,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from .models import Account
+from .models import Account, Protocol
 from .timeutil import format_local, human_duration
 from .validation import format_bytes, password_warnings
+from .xray import Inbound, XrayCredential
 
 NOT_CONFIGURED = "not configured"
 WIDTH = 78
@@ -319,3 +320,193 @@ def account_lines(account: Account, tz: ZoneInfo, now: datetime) -> list[tuple[s
         ("Used", format_bytes(account.used_bytes) if account.used_bytes else "not collected"),
         ("Notes", account.notes or "-"),
     ]
+
+
+def build_proxy_receipt(
+    account: Account,
+    credential: XrayCredential,
+    inbound: Inbound,
+    context: ReceiptContext,
+    tz: ZoneInfo,
+    now: datetime,
+    dry_run: bool = False,
+    heading: str | None = None,
+) -> str:
+    """Render the confirmation for one Trojan, VLESS or VMess account."""
+    protocol = account.protocol
+    title = heading or (
+        f"{protocol.label} ACCOUNT DRY RUN - NOTHING WAS CREATED"
+        if dry_run
+        else f"{protocol.label} ACCOUNT CREATED SUCCESSFULLY"
+    )
+    lines = [title, "", "ACCOUNT INFORMATION"]
+    lines.append(f"Username: {account.username}")
+    lines.append(f"Protocol: {protocol.label}")
+    if credential.uuid:
+        lines.append(f"UUID: {credential.uuid}")
+    if credential.password:
+        lines.append(f"Password: {credential.password}")
+    days = expiry_days(account, tz)
+    if account.expires_on is None:
+        lines.append("Expiry: no expiry")
+        lines.append("Expires on: never")
+    else:
+        lines.append(f"Expiry: {days} day(s)")
+        lines.append(f"Expires on: {account.expires_on.isoformat()}")
+        remaining = account.remaining(now, tz)
+        if remaining is not None and remaining.total_seconds() > 0:
+            lines.append(f"Time remaining: {human_duration(remaining)}")
+    lines.append(f"Bandwidth quota: {format_bytes(account.quota_bytes)}")
+    lines.append("Maximum connections: not supported by Xray (no limit is stored)")
+    lines.append(f"Status: {account.status.value}")
+    lines.append(f"Engine identity: {credential.email}")
+    lines.append(f"Inbound: {inbound.tag} (port {inbound.port}, {inbound.network})")
+
+    host = context.host or context.ip_address
+    lines.extend(["", "CONNECTION INFORMATION"])
+    lines.append(f"IP address: {context.ip_address or NOT_CONFIGURED}")
+    lines.append(f"Host: {context.host or NOT_CONFIGURED}")
+    lines.append(f"Port: {inbound.port}")
+    lines.append(f"Transport: {inbound.network}")
+    lines.append(f"Security: {inbound.security}")
+    if inbound.path:
+        lines.append(f"Path: {inbound.path}")
+    if inbound.security == "tls":
+        lines.append(f"SNI: {host or NOT_CONFIGURED}")
+    if host is None:
+        lines.extend(
+            [
+                "",
+                "No connection link can be generated without a host. Set the primary "
+                "domain with 'deizzen domain set <domain>'.",
+            ]
+        )
+        return "\n".join(lines)
+
+    lines.extend(["", "SHARE LINK"])
+    lines.append(_share_link(protocol, credential, inbound, host, account.username))
+    lines.extend(["", "CLIENT FIELDS"])
+    for label, value in _client_fields(protocol, credential, inbound, host).items():
+        lines.append(f"{label}: {value}")
+
+    lines.extend(["", "COMPATIBILITY"])
+    _append_wrapped(
+        lines,
+        "The link and fields are generated from the inbound that Xray is actually "
+        "configured with. The server and credential were exercised with an Xray client; "
+        "no third-party phone application was driven, so test your intended client "
+        "before handing this account to a customer.",
+        "  ",
+    )
+    if inbound.security == "none" and protocol is Protocol.TROJAN:
+        _append_wrapped(
+            lines,
+            "This Trojan inbound has no TLS. Standard Trojan clients expect TLS, so this "
+            "account is not usable by them until the inbound has a certificate.",
+            "  ",
+        )
+    if inbound.security not in {"none", "tls"}:
+        _append_wrapped(
+            lines,
+            f"The inbound uses {inbound.security!r} security. The share link carries the "
+            "common fields only; complete the protocol-specific client values from the "
+            "engine configuration before use.",
+            "  ",
+        )
+    if inbound.network not in {"tcp", "ws"}:
+        _append_wrapped(
+            lines,
+            f"The inbound uses the {inbound.network!r} transport. The share link names the "
+            "transport but not every transport-specific field; check the client fields.",
+            "  ",
+        )
+    if credential.uuid or credential.password:
+        lines.extend(
+            [
+                "",
+                "Store this credential securely. DEIZZEN keeps it in a root-only file; "
+                "this console shows it only to an administrator.",
+            ]
+        )
+    lines.extend(["", f"Generated {format_local(now, tz)}"])
+    return "\n".join(lines)
+
+
+def _share_link(
+    protocol: Protocol,
+    credential: XrayCredential,
+    inbound: Inbound,
+    host: str,
+    username: str,
+) -> str:
+    from urllib.parse import quote, urlencode
+
+    label = quote(f"{username}-{protocol.value}", safe="")
+    secret = quote(credential.password if protocol is Protocol.TROJAN else credential.uuid, safe="")
+    query: dict[str, str] = {"type": inbound.network}
+    if inbound.security and inbound.security != "none":
+        query["security"] = inbound.security
+        query["sni"] = host
+    if protocol is Protocol.VLESS:
+        query["encryption"] = "none"
+    if inbound.network == "ws":
+        query["host"] = host
+        query["path"] = inbound.path or "/"
+    if protocol is Protocol.TROJAN:
+        return (
+            f"trojan://{secret}@{format_host_port(host, inbound.port)}?{urlencode(query)}#{label}"
+        )
+    if protocol is Protocol.VLESS:
+        return f"vless://{secret}@{format_host_port(host, inbound.port)}?{urlencode(query)}#{label}"
+    import base64
+    import json
+
+    payload = {
+        "v": "2",
+        "ps": f"{username}-{protocol.value}",
+        "add": host,
+        "port": str(inbound.port),
+        "id": credential.uuid,
+        "aid": "0",
+        "scy": "auto",
+        "net": inbound.network,
+        "type": "none",
+        "host": host if inbound.network == "ws" else "",
+        "path": inbound.path if inbound.network == "ws" else "",
+        "tls": inbound.security if inbound.security != "none" else "",
+        "sni": host if inbound.security == "tls" else "",
+    }
+    encoded = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode(
+        "ascii"
+    )
+    return "vmess://" + encoded
+
+
+def _client_fields(
+    protocol: Protocol,
+    credential: XrayCredential,
+    inbound: Inbound,
+    host: str,
+) -> dict[str, str]:
+    fields = {
+        "Server": host,
+        "Port": str(inbound.port),
+        "Protocol": protocol.label,
+        "Transport": inbound.network,
+        "Security": inbound.security,
+    }
+    if protocol is Protocol.VLESS:
+        fields["UUID"] = credential.uuid
+        fields["Encryption"] = "none"
+    elif protocol is Protocol.VMESS:
+        fields["UUID"] = credential.uuid
+        fields["Alter ID"] = "0"
+        fields["Cipher"] = "auto"
+    else:
+        fields["Password"] = credential.password
+    if inbound.security == "tls":
+        fields["SNI"] = host
+    if inbound.network == "ws":
+        fields["Host header"] = host
+        fields["Path"] = inbound.path or "/"
+    return fields

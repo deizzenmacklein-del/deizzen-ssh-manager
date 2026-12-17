@@ -52,3 +52,33 @@
 # When true, an account whose measured usage reaches its quota is locked on the
 # host and its open sessions are ended. Set to false to measure without locking.
 # quota_enforcement: true
+
+# Xray integration. DEIZZEN does not install Xray; it manages accounts in an
+# engine that is already installed. The API address must stay on loopback.
+# xray_binary: /usr/local/bin/xray
+# xray_config: /usr/local/etc/xray/config.json
+# xray_unit: deizzen-xray
+# xray_api: 127.0.0.1:10085
+
+# Ports used when `deizzen xray setup <protocol>` creates a managed inbound.
+# Existing inbounds keep their own port; the dashboard reads the real one.
+# xray_trojan_port: 443
+# xray_vless_port: 443
+# xray_vmess_port: 443
+
+# Tags of the inbounds DEIZZEN owns. Unrelated inbounds are left untouched.
+# xray_trojan_tag: deizzen-trojan
+# xray_vless_tag: deizzen-vless
+# xray_vmess_tag: deizzen-vmess
+
+# TLS certificate and key for a newly created inbound. Trojan setup requires
+# both; VLESS/VMess setup uses them when present, otherwise plain TCP.
+# xray_tls_cert: /etc/deizzen/tls/fullchain.pem
+# xray_tls_key: /etc/deizzen/tls/privkey.pem
+
+# Path used by a managed WebSocket inbound (reserved for a later phase).
+# xray_ws_path: /orbit
+
+# Root-only directory for proxy credentials. The database stores only the
+# mapping to the engine identity, never the UUID or password.
+# secrets_dir: /etc/deizzen/secrets

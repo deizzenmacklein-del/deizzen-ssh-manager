@@ -30,6 +30,7 @@ row names the check that was run.
 | Real host, verified independently | `getent passwd`, `getent shadow`, `chage --list` after every step; `/home/<user>` gone after delete |
 | Simulated | systemd unit states and the simulated host used by the test suite. The Ubuntu runs are userspace-only: no systemd, so service start/stop, timers and reboot recovery are unverified |
 | Ubuntu 22.04 / 24.04 LTS | **Tested** (22.04.5, 24.04.5 userspaces): full suite on the distro Python, `deizzen diagnose`, account lifecycle, live PAM-enforced login, real bandwidth measurement and a live quota lock |
+| Xray proxy integration | **Tested on the development host** with Xray 26.11.9: setup for all three protocols, real Xray clients, distinct StatsService counters, replay, engine restart, quota revocation and the full lifecycle. Not run on a booted Ubuntu host or with a third-party client |
 | Ubuntu 22.04 LTS specifically for bandwidth | **Tested**: the bandwidth and quota verification ran inside 22.04.5 with its own `iproute2` 5.15, whose `ss` output is the one the parser is tested against |
 | What is still not Ubuntu | a booted Ubuntu host: services, timers, reboot recovery |
 | Browser QA | Not applicable: the interface is a terminal application |
@@ -49,7 +50,7 @@ carried forward after the bandwidth phase are:
 
 | ID | Requirement | Status | Phase |
 | --- | --- | --- | --- |
-| ORB-001 | Trojan, VLESS and VMess per-account bandwidth accounting | `NOT IMPLEMENTED` | 4 |
+| ORB-001 | Trojan, VLESS and VMess per-account bandwidth accounting | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 |
 | ORB-002 | SSH-WS accounting separated from direct SSH | `NOT IMPLEMENTED` | 5 |
 | ORB-003 | Exact quota cutoff instead of sample-time enforcement | `PARTIALLY IMPLEMENTED` | 5 |
 | ORB-004 | Automatic bandwidth sampling | `NOT IMPLEMENTED` | 6 |
@@ -66,8 +67,8 @@ as ORB-008 and ORB-009.
 | --- | --- | --- |
 | SSH management | `IMPLEMENTED AND VERIFIED` | Real Linux lifecycle on the sandbox host (table above) |
 | SSH-WS management | `NOT IMPLEMENTED` | No relay exists (ORB-007). The dashboard shows the row, the relay unit state and the configured port, and the screen states that lifecycle management is unavailable. Separate SSH-WS bandwidth is ORB-002 |
-| Trojan / VLESS / VMess management | `NOT IMPLEMENTED` | No Xray integration (ORB-006). The rows are probed for a real service and reported `INACTIVE`/`UNKNOWN`, never faked. Bandwidth accounting is ORB-001 |
-| Independent records per protocol | `PARTIALLY IMPLEMENTED` | `Protocol` has the four account families and rows are unique per family; only SSH can be written today, so the proxy families wait on ORB-006 |
+| Trojan / VLESS / VMess management | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `proxy_provisioning.py` creates genuine Xray clients and manages their lifecycle; exercised against Xray 26.11.9 on the development host. A booted Ubuntu unit and a third-party client remain (ORB-006) |
+| Independent records per protocol | `IMPLEMENTED AND VERIFIED` | `accounts` is unique per `(protocol, username)`; `xray_account_map` maps one account to one engine identity; the same label can exist in different families |
 | Preferred default ports (22/80/443) | `IMPLEMENTED AND VERIFIED` | `protocols.port_for` + unit tests; SSH port is read from `sshd_config`, never assumed |
 | Detect listeners and avoid conflicts | `NOT IMPLEMENTED` | No port-conflict check exists; ORB-016 covers conflict detection and safe port changes |
 | Show a protocol as INACTIVE when not installed | `IMPLEMENTED AND VERIFIED` | `ProtocolStatus.state_label` distinguishes ACTIVE / INACTIVE / UNKNOWN; `tests/test_protocols.py` |
@@ -85,8 +86,8 @@ as ORB-008 and ORB-009.
 | Panel 2 — CPU / RAM / STORAGE bars | `IMPLEMENTED AND VERIFIED` | `/proc/stat` sampling, `/proc/meminfo`, `shutil.disk_usage`; bars turn yellow at 75% and red at 90% |
 | Panel 2 — Active devices | `PARTIALLY IMPLEMENTED` | Real authenticated logins from `who`. This is a **session** count, not a physical device count, and is labelled as such. SSH-WS sessions cannot be separated from direct SSH ones (ORB-002); proxy sessions have no source yet (ORB-013) and are shown as `-` |
 | Panel 3 — Daily / monthly / lifetime traffic | `IMPLEMENTED AND VERIFIED` | Persistent ledger (`traffic.py`, migration 2) fed by interface counter samples; first sample is a baseline and counter resets contribute nothing (`tests/test_traffic.py`) |
-| Panel 3 — Per-account bandwidth | `PARTIALLY IMPLEMENTED` | SSH usage is measured from kernel per-connection counters. SSH-WS is counted inside SSH but cannot be separated (ORB-002); Trojan, VLESS and VMess have no source yet (ORB-001), so the dashboard and bandwidth screen print `not measured`, never an estimate |
-| Panel 4 — Protocol & service status | `IMPLEMENTED AND VERIFIED` | systemd probe per protocol row; ACTIVE only when the unit runs, UNKNOWN when systemd cannot be asked |
+| Panel 3 — Per-account bandwidth | `IMPLEMENTED BUT NOT FULLY VERIFIED` for SSH and Xray; `NOT IMPLEMENTED` for SSH-WS separation | SSH uses kernel per-connection counters; Trojan/VLESS/VMess use the Xray StatsService with a persistent baseline and engine-restart identity. SSH-WS is counted inside SSH and cannot be separated (ORB-002) |
+| Panel 4 — Protocol & service status | `IMPLEMENTED AND VERIFIED` | systemd probe per protocol row; ACTIVE only when the unit runs, UNKNOWN when systemd cannot be asked; proxy ports are read from the managed inbound |
 | Never mark ACTIVE from a config file | `IMPLEMENTED AND VERIFIED` | `protocols.probe_protocols` only reads service state |
 
 ## §4 Main menu
@@ -150,9 +151,9 @@ as ORB-008 and ORB-009.
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Lifecycle management | `NOT IMPLEMENTED` | No Xray integration (ORB-006, Phase 4). Each protocol screen prints service state, port, account count and an explicit "NOT implemented in this release" |
-| Administrator-chosen identifiers, UUIDs generated where required | `NOT IMPLEMENTED` | ORB-006, Phase 4 |
-| Configuration validation and safe reload | `NOT IMPLEMENTED` | ORB-006, Phase 4 |
+| Lifecycle management | `IMPLEMENTED BUT NOT FULLY VERIFIED` | Create, renew, suspend, activate, delete, list, detail, quota and usage; real Xray 26.11.9 lifecycle passed. A booted Ubuntu unit and third-party client remain (ORB-006) |
+| Administrator-chosen identifiers, UUIDs generated where required | `IMPLEMENTED AND VERIFIED` | VLESS/VMess generate a UUID; Trojan uses the administrator's password; the credential is stored root-only and never in SQLite |
+| Configuration validation and safe reload | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `xray run -test` validates the candidate, the previous file is kept as a backup, API changes are verified with `inbounduser`; `--restart` is explicit. Not run on a booted systemd host |
 
 ## §10 Bandwidth management
 
@@ -161,11 +162,11 @@ as ORB-008 and ORB-009.
 | Server-wide daily / monthly / lifetime, download and upload | `IMPLEMENTED AND VERIFIED` | `traffic.py` + `tests/test_traffic.py` (day and month boundaries, counter reset, persistence) |
 | Per-account quota stored and shown | `IMPLEMENTED AND VERIFIED` | `accounts.quota_bytes`, bandwidth screen |
 | Per-account usage attribution (SSH) | `IMPLEMENTED AND VERIFIED` | `usage.py`: `ss` `tcp_info` counters attributed via the sshd session uid; byte-exact on a real host, two accounts never mixed, replay and 4-tuple reuse handled (`tests/test_usage.py`) |
-| Per-account usage attribution (Trojan/VLESS/VMess) | `NOT IMPLEMENTED` | ORB-001, Phase 4. Needs the Xray statistics API, which arrives with the protocol integration; the mapping from an ORBIT account to an engine identity and the quota enforcement are part of the same item. Reported as `not measured`, never as zero |
+| Per-account usage attribution (Trojan/VLESS/VMess) | `IMPLEMENTED BUT NOT FULLY VERIFIED` | Xray StatsService per engine identity, cumulative baselines, replay and restart handling, protocol-separated daily ledger; real Xray 26.11.9 evidence. Ubuntu booted and third-party client checks remain (ORB-001) |
 | Per-account usage attribution (SSH-WS) | `NOT IMPLEMENTED` | ORB-002, Phase 5. An SSH-WS login is the same sshd connection, so its bytes are counted inside SSH, but separate attribution does not exist and the docs say so |
 | Daily / monthly / lifetime per account | `IMPLEMENTED AND VERIFIED` | `usage_daily` ledger with the configured timezone; `tests/test_usage.py` covers the day and month boundaries |
 | Quota state and thresholds | `IMPLEMENTED AND VERIFIED` | `quotas.QuotaReading`: NORMAL/WARNING/EXHAUSTED/UNKNOWN with configurable 80%/90% defaults; an unmeasured protocol is `UNKNOWN`, never exhausted |
-| Quota enforcement | `IMPLEMENTED AND VERIFIED` for SSH | `quotas.enforce` locks the account **and** ends its sessions, audited as `ssh.quota_suspend`; proven on a real host. `UNKNOWN` usage is never locked; unlimited accounts are never restricted |
+| Quota enforcement | `IMPLEMENTED AND VERIFIED` for SSH; `IMPLEMENTED BUT NOT FULLY VERIFIED` for proxies | SSH locks the account and ends its sessions (`ssh.quota_suspend`). Proxy removes the Xray client and verifies it is gone (`<protocol>.quota_suspend`); the next connection is refused, but an established connection continues. `UNKNOWN` usage is never locked; unlimited accounts are never restricted |
 | Quota measurement vs. hard limit | `PARTIALLY IMPLEMENTED` | ORB-003, Phase 5. Enforcement happens at sampling time, so a protocol without a source has no hard limit and the docs say so. An open SSH session can overshoot by up to the traffic of one sampling interval, and a session closing between samples loses its tail; while sampling is manual the interval is unbounded, so this is not an exact cutoff |
 | Usage survives restart / reboot | `IMPLEMENTED BUT NOT FULLY VERIFIED` | The SQLite ledger was proven across separate application processes. A booted-host reboot test is still unverified (ORB-005, Phase 6 and Phase 7) |
 
@@ -219,7 +220,7 @@ as ORB-008 and ORB-009.
 | Migrations without destroying records | `IMPLEMENTED AND VERIFIED` | Migration 2 added the traffic tables; migration is idempotent (`tests/test_migrations.py`) |
 | Account, protocol, expiry, quota, connection limit, audit, maintenance records | `IMPLEMENTED AND VERIFIED` | `accounts` (migration 3 adds `max_connections`), `ssh_account_map`, `operations`, `audit_events` |
 | Domain, welcome-message and service settings stored | `PARTIALLY IMPLEMENTED` | Domain and ports live in `deizzen.yaml`, not the database; a welcome message is not stored at all (ORB-008) |
-| Bandwidth records | `IMPLEMENTED AND VERIFIED` | `traffic_daily`, `traffic_counters` (server) and `usage_daily`, `usage_sockets`, `usage_samples` (per account); migration 4 upgrades an existing database without losing a record (`tests/test_migrations.py`) |
+| Bandwidth records | `IMPLEMENTED AND VERIFIED` | `traffic_daily`, `traffic_counters` (server) and `usage_daily`, `usage_sockets`, `usage_samples` (per account); migration 4 upgrades an existing database without losing a record. Migration 5 adds `xray_account_map` and `xray_counters` and preserves Phase 3 data (`tests/test_migrations.py`) |
 | Usage history survives account deletion | `IMPLEMENTED AND VERIFIED` | `usage_daily` is keyed by account id with no foreign key, so removing a tombstone keeps the traffic history |
 | Rollback of partially completed operations | `IMPLEMENTED AND VERIFIED` | A failed database write deletes the fresh Linux account |
 
@@ -232,24 +233,24 @@ by DEIZZEN, and the screen says exactly that.
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 (Phase 1) → 431 (Phase 2) → 563 (Phase 3); every previous assertion kept except the ones whose specified behaviour changed |
-| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | Full suite run on 3.10.12 (Ubuntu 22.04.5) and 3.12.3 (Ubuntu 24.04.5) |
+| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 (Phase 1) → 431 (Phase 2) → 563 (Phase 3) → 616 (Phase 4); every previous assertion kept except the ones whose specified behaviour changed |
+| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | 616-test suite run on 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5), 3.10.22 and 3.12.16 |
 | Lint, format, strict typing | `IMPLEMENTED AND VERIFIED` | `ruff check`, `ruff format --check`, `mypy --strict` |
 | SSH lifecycle on a real host | `IMPLEMENTED AND VERIFIED` | See the verification record |
-| Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` for userspace work; booted-host behaviour (services, timers, reboot) remains unverified and is tracked as ORB-005 |
+| Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` for userspace work: the 616-test suite, lint, format and strict typing pass in both official base images; booted-host behaviour (services, timers, reboot) remains unverified and is tracked as ORB-005 |
 | Dashboard rendering tests | `IMPLEMENTED AND VERIFIED` | `tests/test_dashboard.py`, `tests/test_console.py` |
 | Login-limit file tests | `IMPLEMENTED AND VERIFIED` | `tests/test_login_limits.py`: PAM chain, atomic write, malformed block, external conflict, dry run, permissions |
 | Receipt/connection-format tests | `IMPLEMENTED AND VERIFIED` | `tests/test_dashboard.py`: quick field, both payloads, inactive relay warning, IPv6 bracket |
 | Connection-limit enforcement tests | `IMPLEMENTED AND VERIFIED` | Provisioning rollback, DB restore, host/record comparison and PAM include styles tested; live enforcement proven with real SSH logins on Ubuntu 22.04.5, Ubuntu 24.04.5 and Amazon Linux 2023 |
-| Client compatibility tests | `BLOCKED` | No Android client or relay; documented in `docs/CLIENT_COMPATIBILITY.md` |
+| Client compatibility tests | `PARTIALLY IMPLEMENTED` | Proxy links were exercised with a real Xray client; no third-party Android/desktop app and no SSH-WebSocket relay, so those rows stay documented-only in `docs/CLIENT_COMPATIBILITY.md` |
 | Traffic accounting tests | `IMPLEMENTED AND VERIFIED` | `tests/test_traffic.py` |
 | Session tests | `IMPLEMENTED AND VERIFIED` | `tests/test_sessions.py` |
 | Protocol status tests | `IMPLEMENTED AND VERIFIED` | `tests/test_protocols.py` |
 | Menu navigation tests | `IMPLEMENTED AND VERIFIED` | `tests/test_navigation.py`, `tests/test_menu.py` |
-| Protocol account lifecycle tests | `BLOCKED` | Nothing to test until Phase 4 |
+| Protocol account lifecycle tests | `IMPLEMENTED AND VERIFIED` | Simulated engine tests cover create, suspend, activate, renew, delete, rollback, quota suspension, identity isolation, credential permissions and refusal of unenforceable limits; a real Xray 26.11.9 lifecycle was also run |
 | Domain-change tests | `PARTIALLY IMPLEMENTED` | The audit and file write are tested; the DNS check is not implemented |
 | Installation tests | `BLOCKED` | No installer |
-| Bandwidth and quota tests | `IMPLEMENTED AND VERIFIED` | `tests/test_usage.py` (parser against captured real output, attribution, deltas, replay, reuse, timezone buckets, persistence, pruning) and `tests/test_quotas.py` (thresholds, unlimited, unmeasured, idempotency, failures, disabled enforcement) |
+| Bandwidth and quota tests | `IMPLEMENTED AND VERIFIED` | `tests/test_usage.py` (parser against captured real output, attribution, deltas, replay, reuse, timezone buckets, persistence, pruning), `tests/test_proxy_usage.py` (Xray deltas, restart identity, replay, cross-protocol isolation, unmapped clients) and `tests/test_quotas.py` |
 | Backup and restore tests | `BLOCKED` | No backup implementation |
 | Failure and rollback tests | `IMPLEMENTED AND VERIFIED` | `tests/test_provisioning.py` (database failure after `useradd`, command failures, dry run) |
 
@@ -270,12 +271,28 @@ by DEIZZEN, and the screen says exactly that.
 | 1 — Foundation and corrections | `IMPLEMENTED AND VERIFIED` for everything that does not need a booted Ubuntu host |
 | 2 — SSH account experience | `IMPLEMENTED BUT NOT FULLY VERIFIED` — credentials, expiry, receipts, formats, paging and PAM limits are in place and a live blocked login is proven; a real client connection is still open (ORB-007) |
 | 3 — Measured bandwidth and quotas (owner numbering) | `IMPLEMENTED AND VERIFIED` for SSH; proxy accounting is ORB-001 and SSH-WS separation is ORB-002 |
-| 4 — Protocol integrations and proxy accounting | `NOT IMPLEMENTED` — ORB-001, ORB-006, ORB-007, ORB-014, ORB-015 |
+| 4 — Protocol integrations and proxy accounting | `IMPLEMENTED BUT NOT FULLY VERIFIED` — ORB-001 and ORB-006 are implemented and exercised on a real Xray engine; booted Ubuntu and third-party client checks remain. ORB-007, ORB-014 and ORB-015 are not implemented |
 | 5 — Connection experience and monitoring remainder | `NOT IMPLEMENTED` — ORB-002, ORB-003, ORB-008, ORB-013 |
 | 6 — Automation and administration | `NOT IMPLEMENTED` — ORB-004, ORB-005, ORB-009, ORB-010, ORB-011, ORB-012, ORB-016, ORB-017, ORB-018, ORB-019 |
 | 7 — Final verification | `BLOCKED` on booted Ubuntu access; the reboot matrix is ORB-005 |
 
-## What Phase 3 delivered in this change
+## What Phase 4 delivered in this change
+
+1. Migration 5: `xray_account_map` and `xray_counters`, preserving every Phase 3
+   account, usage row and audit event.
+2. `xray.py`: loopback-only engine API, staged and validated configuration with
+   a backup, HandlerService add/remove with verification, StatsService counters,
+   engine-uptime identity, and a root-only credential store.
+3. `proxy_provisioning.py`: genuine create/renew/suspend/activate/delete for
+   Trojan, VLESS and VMess, with config and engine rollback on failure and the
+   same audit/operation records as SSH.
+4. `proxy_usage.py`: per-identity counter deltas, replay protection, cross-protocol
+   isolation and engine-restart handling, feeding the existing quota code.
+5. CLI, menu and screens: `create/list/show/renew/suspend/activate/delete` with
+   `--protocol`, `deizzen xray status|setup`, protocol menus, receipts and client
+   configuration, and dashboard ports read from the managed inbound.
+
+## What Phase 3 delivered
 
 1. Migration 4: `usage_sockets`, `usage_daily`, `usage_samples` and the quota
    columns on `accounts` (`used_down_bytes`, `used_up_bytes`, `usage_sampled_at`,

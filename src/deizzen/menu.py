@@ -22,25 +22,31 @@ from . import console, navigation, screens
 from .commands import (
     AppContext,
     account_detail,
+    activate_proxy_account,
     activate_ssh_account,
     change_ssh_password,
     collect_usage,
+    create_proxy_account,
     create_ssh_account,
     dashboard_text,
+    delete_proxy_account,
     delete_ssh_account,
     diagnostics_report,
     domain_set,
     domain_show,
     prompt_password,
+    proxy_connection_info,
+    renew_proxy_account,
     renew_ssh_account,
     reset_account_usage,
     run_expiry_sweep,
     set_account_quota,
     set_connection_limit,
+    suspend_proxy_account,
     suspend_ssh_account,
 )
 from .errors import DeizzenError
-from .models import Account, AccountStatus
+from .models import Account, AccountStatus, Protocol
 from .protocols import ProtocolKey
 from .validation import validate_username
 
@@ -105,9 +111,9 @@ class InteractiveMenu:
         """Every selectable action of the main menu, with the callable behind it."""
         return {
             "ssh": self.ssh_menu,
-            "protocol:trojan": partial(self.show_protocol, ProtocolKey.TROJAN),
-            "protocol:vless": partial(self.show_protocol, ProtocolKey.VLESS),
-            "protocol:vmess": partial(self.show_protocol, ProtocolKey.VMESS),
+            "protocol:trojan": partial(self.protocol_menu, Protocol.TROJAN),
+            "protocol:vless": partial(self.protocol_menu, Protocol.VLESS),
+            "protocol:vmess": partial(self.protocol_menu, Protocol.VMESS),
             "engagement": self.show_engagement,
             "server": self.show_server,
             "bandwidth": self.show_bandwidth,
@@ -207,6 +213,29 @@ class InteractiveMenu:
 
     def ssh_menu(self) -> None:
         self._submenu("SSH ACCOUNT MANAGEMENT", navigation.SSH_MENU, self.ssh_actions())
+
+    def protocol_actions(self, protocol: Protocol) -> dict[str, Callable[[], object]]:
+        return {
+            "proxy.create": partial(self.create_proxy, protocol),
+            "proxy.renew": partial(self.renew_proxy, protocol),
+            "proxy.suspend": partial(self.suspend_proxy, protocol),
+            "proxy.activate": partial(self.activate_proxy, protocol),
+            "proxy.delete": partial(self.delete_proxy, protocol),
+            "proxy.list": partial(self.show_proxy_accounts, protocol),
+            "proxy.detail": partial(self.show_proxy_detail, protocol),
+            "proxy.bandwidth": partial(self.show_proxy_bandwidth, protocol),
+            "proxy.quota": partial(self.change_proxy_quota, protocol),
+            "proxy.reset": partial(self.reset_proxy_usage, protocol),
+            "proxy.config": partial(self.show_proxy_config, protocol),
+            "proxy.status": partial(self.show_protocol, ProtocolKey(protocol.value)),
+        }
+
+    def protocol_menu(self, protocol: Protocol) -> None:
+        self._submenu(
+            f"{protocol.label} MANAGEMENT",
+            navigation.protocol_options(protocol.label),
+            self.protocol_actions(protocol),
+        )
 
     def run_more_menu(self) -> None:
         while True:
@@ -366,6 +395,128 @@ class InteractiveMenu:
                 max_connections=_connection_input(connections),
             )
         )
+
+    def create_proxy(self, protocol: Protocol) -> None:
+        username = _ask("Username (account label): ")
+        validate_username(username)
+        password = None
+        if protocol is Protocol.TROJAN:
+            password = prompt_password(username)
+        expiry = _ask("Expiry (days, e.g. 30, or YYYY-MM-DD): ")
+        quota = _ask("Bandwidth quota (GB, or 0 for unlimited): ") or "unlimited"
+        notes = _ask("Note (optional): ")
+        self.context.refresh_time()
+        self.say(
+            create_proxy_account(
+                self.context,
+                protocol,
+                username=username,
+                password=password,
+                expiry=_expiry_input(expiry),
+                quota=_quota_input(quota),
+                notes=notes,
+            )
+        )
+
+    def renew_proxy(self, protocol: Protocol) -> None:
+        username = _ask("Username: ")
+        expiry = _ask("New expiry (days, e.g. 30, or YYYY-MM-DD): ")
+        self.context.refresh_time()
+        account = renew_proxy_account(self.context, protocol, username, _expiry_input(expiry))
+        self.say(f"{account.username}: expires {account.expires_on or 'never'}")
+
+    def suspend_proxy(self, protocol: Protocol) -> None:
+        account = suspend_proxy_account(self.context, protocol, _ask("Username: "))
+        self.say(f"{account.username}: {account.status.value}")
+
+    def activate_proxy(self, protocol: Protocol) -> None:
+        account = activate_proxy_account(self.context, protocol, _ask("Username: "))
+        self.say(f"{account.username}: {account.status.value}")
+
+    def delete_proxy(self, protocol: Protocol) -> None:
+        username = _ask("Username: ")
+        if _ask(f"Delete {username} and its Xray identity? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        account = delete_proxy_account(self.context, protocol, username)
+        self.say(f"{account.username}: {account.status.value}")
+
+    def show_proxy_accounts(self, protocol: Protocol) -> None:
+        status = _ask("Status filter (active/suspended/expired, blank for all): ")
+        statuses: list[AccountStatus] | None = None
+        if status:
+            try:
+                statuses = [AccountStatus(status.lower())]
+            except ValueError:
+                self.say(self.theme.yellow(f"Unknown status {status!r}."))
+                return
+        page = 1
+        while True:
+            listing = screens.account_list_page(
+                self.context,
+                statuses,
+                page=page,
+                theme=self.theme,
+                width=self.width,
+                protocol=protocol,
+            )
+            self.say(listing.text)
+            if listing.pages <= 1:
+                return
+            choice = _ask("Page [N]ext, [P]revious, or [B]ack: ").upper()
+            if choice in {"B", "BACK", ""}:
+                return
+            if choice in {"N", "NEXT"} and listing.has_next:
+                page = listing.page + 1
+            elif choice in {"P", "PREV", "PREVIOUS"} and listing.has_previous:
+                page = listing.page - 1
+            else:
+                self.say(self.theme.yellow("No page in that direction."))
+
+    def show_proxy_detail(self, protocol: Protocol) -> None:
+        self.say(account_detail(self.context, _ask("Username: "), protocol))
+
+    def show_proxy_bandwidth(self, protocol: Protocol) -> None:
+        self.say(screens.protocol_bandwidth_screen(self.context, protocol, self.theme, self.width))
+        if _ask("\nTake a usage sample and enforce exhausted quotas now? [y/N]: ").lower() in {
+            "y",
+            "yes",
+        }:
+            self.context.refresh_time()
+            self.say(collect_usage(self.context).summary())
+
+    def change_proxy_quota(self, protocol: Protocol) -> None:
+        username = _ask("Username: ")
+        validate_username(username)
+        quota = _ask("New bandwidth quota (GB, or 0 for unlimited): ")
+        if not quota:
+            self.say("unchanged")
+            return
+        self.say(f"About to set the bandwidth quota for {username} to {quota}.")
+        if _ask("Apply this change? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        account = set_account_quota(self.context, username, _quota_input(quota), protocol=protocol)
+        self.say(f"{account.username}: quota {account.quota_label}")
+        self.say(_reactivation_hint(account))
+
+    def reset_proxy_usage(self, protocol: Protocol) -> None:
+        username = _ask("Username: ")
+        validate_username(username)
+        self.say(
+            "This clears the bandwidth counted against the quota for "
+            f"{username}. The daily usage history is kept."
+        )
+        if _ask("Reset the usage counters? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        account = reset_account_usage(self.context, username, protocol=protocol)
+        self.say(f"{account.username}: quota usage cleared")
+        self.say(_reactivation_hint(account))
+
+    def show_proxy_config(self, protocol: Protocol) -> None:
+        self.say(proxy_connection_info(self.context, protocol, _ask("Username: ")))
 
     def renew_account(self) -> None:
         username = _ask("Username: ")

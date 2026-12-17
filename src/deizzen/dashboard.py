@@ -362,9 +362,9 @@ def render_dashboard(
         "\n".join(
             console.wrap(
                 theme.dim(
-                    "Server traffic is measured from interface counters; the account "
-                    "figures below it are measured per SSH connection and never "
-                    "derived from the server total. 'deizzen diagnose' runs the "
+                    "Server traffic is measured from interface counters. Account figures "
+                    "come from SSH connection counters and the Xray StatsService, and are "
+                    "never derived from the server total. 'deizzen diagnose' runs the "
                     "detailed checks."
                 ),
                 width,

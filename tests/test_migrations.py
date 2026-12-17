@@ -16,7 +16,7 @@ from deizzen.models import AccountStatus, Protocol
 def test_migrate_creates_the_schema(tmp_path: Path) -> None:
     database = Database(tmp_path / "deizzen.db")
     report = database.migrate()
-    assert report.applied == (1, 2, 3, 4)
+    assert report.applied == (1, 2, 3, 4, 5)
     assert report.version == migrations.latest_version()
     assert database.quick_check() == "ok"
 
@@ -49,6 +49,8 @@ def test_expected_tables_exist(tmp_path: Path) -> None:
         "usage_daily",
         "usage_sockets",
         "usage_samples",
+        "xray_account_map",
+        "xray_counters",
         "schema_migrations",
     } <= names
 
@@ -157,7 +159,7 @@ def test_schema_two_database_upgrades_without_losing_accounts(tmp_path: Path) ->
             "VALUES ('alice', 'ssh', 'active', '2026-01-01T00:00:00+00:00')"
         )
     report = database.migrate()
-    assert report.applied == (3, 4)
+    assert report.applied == (3, 4, 5)
     with database.session() as connection:
         account = AccountRepository(connection).require("alice")
     assert account.username == "alice"
@@ -183,7 +185,7 @@ def test_migration_four_upgrades_an_existing_account(tmp_path: Path) -> None:
             "VALUES ('legacy', 'ssh', 'active', 1024, 42, 2, '2026-01-01T00:00:00+00:00')"
         )
     report = database.migrate()
-    assert report.applied == (4,)
+    assert report.applied == (4, 5)
     with database.session() as connection:
         row = connection.execute(
             "SELECT quota_bytes, used_bytes, used_down_bytes, used_up_bytes, "
@@ -239,4 +241,76 @@ def test_the_same_sample_key_cannot_be_recorded_twice(tmp_path: Path) -> None:
         connection.execute(
             "INSERT INTO usage_samples (sample_key, sampled_at, source) "
             "VALUES ('abc', '2026-01-01T00:01:00+00:00', 'ss')"
+        )
+
+
+def test_migration_five_preserves_phase_three_data(tmp_path: Path) -> None:
+    """A schema-4 database keeps its accounts and usage when the Xray tables arrive."""
+    database = Database(tmp_path / "deizzen.db")
+    with database.session() as connection:
+        migrations.ensure_migration_table(connection)
+        for migration in migrations.MIGRATIONS[:4]:
+            for statement in migration.statements:
+                connection.execute(statement)
+            connection.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) "
+                "VALUES (?, ?, '2026-01-01T00:00:00+00:00')",
+                (migration.version, migration.name),
+            )
+        connection.execute(
+            "INSERT INTO accounts (username, protocol, status, quota_bytes, used_bytes, "
+            "used_down_bytes, used_up_bytes, created_at) "
+            "VALUES ('legacy', 'ssh', 'active', 1024, 42, 30, 12, '2026-01-01T00:00:00+00:00')"
+        )
+        account_id = int(connection.execute("SELECT id FROM accounts").fetchone()[0])
+        connection.execute(
+            "INSERT INTO usage_daily (day, protocol, account_id, username, down_bytes, up_bytes) "
+            "VALUES ('2026-01-01', 'ssh', ?, 'legacy', 30, 12)",
+            (account_id,),
+        )
+    report = database.migrate()
+    assert report.applied == (5,)
+    with database.session() as connection:
+        row = connection.execute(
+            "SELECT quota_bytes, used_bytes, used_down_bytes FROM accounts"
+        ).fetchone()
+        usage = connection.execute(
+            "SELECT down_bytes, up_bytes FROM usage_daily WHERE account_id = ?", (account_id,)
+        ).fetchone()
+        tables = {
+            item[0]
+            for item in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+    assert (row["quota_bytes"], row["used_bytes"], row["used_down_bytes"]) == (1024, 42, 30)
+    assert (usage["down_bytes"], usage["up_bytes"]) == (30, 12)
+    assert {"xray_account_map", "xray_counters"} <= tables
+
+
+def test_xray_email_maps_to_one_account(tmp_path: Path) -> None:
+    database = Database(tmp_path / "deizzen.db")
+    database.migrate()
+    with database.session() as connection:
+        connection.execute(
+            "INSERT INTO accounts (username, protocol, status, created_at) "
+            "VALUES ('one', 'vless', 'active', '2026-01-01T00:00:00+00:00')"
+        )
+        connection.execute(
+            "INSERT INTO accounts (username, protocol, status, created_at) "
+            "VALUES ('two', 'vless', 'active', '2026-01-01T00:00:00+00:00')"
+        )
+        ids = [int(row[0]) for row in connection.execute("SELECT id FROM accounts").fetchall()]
+        connection.execute(
+            "INSERT INTO xray_account_map (account_id, protocol, email, inbound_tag, created_at) "
+            "VALUES (?, 'vless', 'orbit-vless-same', 'deizzen-vless', "
+            "'2026-01-01T00:00:00+00:00')",
+            (ids[0],),
+        )
+    with pytest.raises(sqlite3.IntegrityError), database.session() as connection:
+        connection.execute(
+            "INSERT INTO xray_account_map (account_id, protocol, email, inbound_tag, created_at) "
+            "VALUES (?, 'vless', 'orbit-vless-same', 'deizzen-vless', "
+            "'2026-01-01T00:00:00+00:00')",
+            (ids[1],),
         )

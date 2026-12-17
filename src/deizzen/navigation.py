@@ -37,6 +37,26 @@ class MenuOption:
 
 BACK = MenuOption(BACK_KEY, "BACK TO MAIN MENU", "back")
 
+
+def protocol_options(label: str) -> tuple[MenuOption, ...]:
+    """The account menu shared by Trojan, VLESS and VMess."""
+    return (
+        MenuOption("1", f"CREATE {label} ACCOUNT", "proxy.create"),
+        MenuOption("2", "RENEW ACCOUNT", "proxy.renew"),
+        MenuOption("3", "SUSPEND ACCOUNT", "proxy.suspend"),
+        MenuOption("4", "ACTIVATE ACCOUNT", "proxy.activate"),
+        MenuOption("5", "DELETE ACCOUNT", "proxy.delete"),
+        MenuOption("6", "ACCOUNT LIST", "proxy.list"),
+        MenuOption("7", "ACCOUNT DETAILS", "proxy.detail"),
+        MenuOption("8", "BANDWIDTH USAGE", "proxy.bandwidth"),
+        MenuOption("9", "CHANGE QUOTA", "proxy.quota"),
+        MenuOption("10", "RESET USAGE", "proxy.reset"),
+        MenuOption("11", "SHOW CLIENT CONFIGURATION", "proxy.config"),
+        MenuOption("12", "PROTOCOL STATUS", "proxy.status"),
+        BACK,
+    )
+
+
 MAIN_MENU: tuple[MenuOption, ...] = (
     MenuOption("1", "SSH ACCOUNT MANAGEMENT", "ssh"),
     MenuOption("2", "TROJAN MANAGEMENT", "protocol:trojan"),

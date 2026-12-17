@@ -202,6 +202,46 @@ MIGRATIONS: tuple[Migration, ...] = (
             "CREATE INDEX usage_samples_sampled_idx ON usage_samples (sampled_at)",
         ),
     ),
+    Migration(
+        version=5,
+        name="xray_proxy_accounts",
+        statements=(
+            # The database stores the mapping from an ORBIT account to one Xray
+            # identity (the client ``email``). The credential itself lives in the
+            # root-only secret store and in the engine configuration, never in an
+            # ordinary database column.
+            """
+            CREATE TABLE xray_account_map (
+                account_id INTEGER PRIMARY KEY
+                    REFERENCES accounts (id) ON DELETE CASCADE,
+                protocol TEXT NOT NULL
+                    CHECK (protocol IN ('trojan', 'vless', 'vmess')),
+                email TEXT NOT NULL UNIQUE,
+                inbound_tag TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX xray_account_map_email_idx ON xray_account_map (email)",
+            # Cumulative Xray counters as last seen. A delta is only the increase,
+            # so a replayed query adds nothing; a counter that went backwards is a
+            # restarted engine and is counted from zero.
+            """
+            CREATE TABLE xray_counters (
+                protocol TEXT NOT NULL,
+                email TEXT NOT NULL,
+                account_id INTEGER NOT NULL
+                    REFERENCES accounts (id) ON DELETE CASCADE,
+                down_bytes INTEGER NOT NULL DEFAULT 0
+                    CHECK (down_bytes >= 0),
+                up_bytes INTEGER NOT NULL DEFAULT 0
+                    CHECK (up_bytes >= 0),
+                engine_id TEXT NOT NULL DEFAULT '',
+                sampled_at TEXT NOT NULL,
+                PRIMARY KEY (protocol, email)
+            )
+            """,
+        ),
+    ),
 )
 
 

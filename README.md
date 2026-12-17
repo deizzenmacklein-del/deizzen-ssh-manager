@@ -1,16 +1,15 @@
 # DEIZZEN ORBIT VPS management system
 
 DEIZZEN ORBIT is a terminal management console for a Linux VPS. It creates and
-manages real Linux accounts for SSH access, enforces account expiry on the host,
-enforces per-account simultaneous login limits through PAM, measures each
-account's bandwidth, enforces bandwidth quotas, and reports the state of the
-server from measurements rather than from database records.
+manages real Linux accounts for SSH access, manages Trojan, VLESS and VMess
+clients inside a real Xray engine, enforces account expiry, enforces per-account
+simultaneous login limits through PAM, measures each account's bandwidth, and
+enforces bandwidth quotas.
 
 The project is built in phases and this document only describes what exists.
-**Phase 3 (measured bandwidth and quota enforcement) is implemented.** Proxy
-protocols (Trojan, VLESS, VMess), the SSH-WebSocket relay, welcome messages, the
-installer and backups are **not implemented**; and per-account bandwidth is only
-measured for SSH, because the proxy protocols have no counter source yet.
+**Phase 4 (Xray proxy protocols and accounting) is implemented.** The
+SSH-WebSocket relay, welcome messages, the installer, backups and administrator
+authentication are **not implemented**.
 [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) classifies every
 requirement of the master specification, and
 [`docs/OUTSTANDING_REQUIREMENTS.md`](docs/OUTSTANDING_REQUIREMENTS.md) tracks the
@@ -27,6 +26,8 @@ open work by ID so it cannot disappear between phases.
   terminal.
 * Twelve numbered main functions, `[L] MORE ACTIONS` for everything else, and
   `B` to go back. No number is spent on navigation and no option is decorative.
+* Trojan, VLESS and VMess each have their own account menu with the same
+  lifecycle operations as SSH.
 
 **SSH accounts**
 
@@ -40,41 +41,61 @@ open work by ID so it cannot disappear between phases.
   copy-ready HTTP Custom connection field, the Nginx `CONNECT` payload and the
   HTTP Custom WebSocket payload. Payloads are built from the configured domain
   and the actual ports; they are marked reference-only until the relay runs.
-* Each account carries a traffic quota (unlimited with `0`). It is stored,
-  displayed and **enforced** (see below).
-* Each account can carry a simultaneous-login limit. It is enforced by PAM
-  `maxlogins`, written to one marked block in
-  `/etc/security/limits.d/deizzen.conf`, and verified after writing. DEIZZEN
-  refuses to store a limit when `pam_limits.so` is not in the sshd PAM chain,
-  because a stored-only limit would look like protection that does not exist.
+* Each account carries a traffic quota (unlimited with `0`) and a simultaneous
+  login limit enforced by PAM `maxlogins`.
+
+**Xray proxy accounts**
+
+* `deizzen xray setup trojan|vless|vmess` explicitly creates a managed inbound
+  and the loopback API/stats plumbing in the Xray configuration. It validates
+  the candidate with `xray run -test`, keeps the previous file as a backup, and
+  never installs Xray. Trojan setup requires TLS certificate paths.
+* `create trojan|vless|vmess` creates a genuine Xray client identity and adds it
+  to the running engine through the HandlerService. The credential is written to
+  a root-only file (`/etc/deizzen/secrets/xray`, mode 0600) and never to the
+  database. VLESS and VMess get a generated UUID; Trojan uses the password the
+  administrator chose.
+* `list`, `show`, `renew`, `suspend`, `activate` and `delete` change both the
+  configuration and the live engine. The API change is verified by reading the
+  inbound user back; "Added 0 users" is a failure, not a success.
+* A database identifier is not an account: the engine identity is the Xray
+  `email`, stored in `xray_account_map` and generated once. Renewal keeps it; a
+  new account never reuses it.
+* Connection receipts contain the server, port, transport, security, SNI/host
+  and path from the actual inbound, plus a VLESS/Trojan share link or a VMess
+  JSON link. A later `SHOW CLIENT CONFIGURATION` reads the root-only credential
+  again instead of pretending it can be guessed.
 
 **Bandwidth**
 
-* Per-account traffic is measured from the kernel's per-connection TCP counters
-  (`ss` with `tcp_info`), attributed through the uid that owns the sshd session
-  process. Download, upload, today, this month, lifetime and the quota period
-  are kept in SQLite, so a restart loses nothing.
+* SSH per-account traffic is measured from the kernel's per-connection TCP
+  counters (`ss` with `tcp_info`), attributed through the uid that owns the sshd
+  session process.
+* Xray per-account traffic comes from the engine's StatsService through the
+  official `xray api statsquery` command on loopback. The counters are
+  cumulative; the database stores the last reading per identity and adds only
+  the increase. The engine uptime comes from `statssys`, so an engine restart is
+  detected even when the new counter has already passed the old baseline.
 * Upload, download and total are never inferred from the server-wide total, and
-  a protocol with no counter source stays `not measured` instead of `0`.
+  a protocol whose collector has not run stays `not measured` instead of `0`.
 * Quotas are `NORMAL`, `WARNING` (80% by default), `EXHAUSTED` or `UNKNOWN`;
-  thresholds are configurable. An exhausted quota locks the account on the host
-  **and** ends its open sessions, so a tunnel cannot keep transferring; the event
-  is audited and shown in the console. Repeated sweeps are idempotent.
+  thresholds are configurable. An exhausted SSH account is locked on the host
+  and its open sessions are ended. An exhausted proxy account is removed from
+  the engine, so its next connection is refused; the engine does not terminate
+  an already established proxy connection, and the documentation says so.
 * `usage reset` clears the counters that count against the quota; the daily
   history is never deleted. `usage set` changes the quota. Restoring access
   after a quota lock stays an explicit `activate`.
 * [`docs/BANDWIDTH_ACCOUNTING.md`](docs/BANDWIDTH_ACCOUNTING.md) documents the
-  source, the attribution, what is and is not counted, and the known limits.
+  sources, attribution, restart handling and known limits.
 
 **Reporting**
 
 * Server-wide traffic is measured from interface counters and stored in a
   persistent ledger, so daily, monthly and lifetime totals survive a restart.
-  The first sample is only a baseline and a counter reset (a reboot) never
-  produces a nonsense total. The dashboard keeps this visibly apart from the
-  per-account figures.
-* Online accounts are counted from authenticated logins (`who`), never from open
-  TCP connections. The screen says "sessions", not "devices".
+* Online SSH accounts are counted from authenticated logins (`who`), never from
+  open TCP connections. Proxy sessions have no per-account source in this
+  release and are shown as `not measured`.
 * Protocol status distinguishes `ACTIVE`, `INACTIVE` and `UNKNOWN`, and never
   treats a configuration file as proof that a service runs.
 * `deizzen diagnose` runs the read-only health checks with `ok`, `warn`, `fail`
@@ -89,31 +110,37 @@ open work by ID so it cannot disappear between phases.
   into the system interpreter).
 * Timezone data (`tzdata`). `zoneinfo` reads it; a minimal image without it
   cannot resolve the `timezone` setting.
-* Root privileges for account and login-limit changes.
+* Root privileges for account, login-limit and Xray configuration changes.
+* For proxy protocols: an Xray binary and an existing configuration. DEIZZEN
+  does **not** install Xray, enable a service, or open a firewall port. The
+  engine must have a loopback API inbound with `StatsService` and
+  `HandlerService`; `deizzen xray setup` adds that plumbing explicitly.
 
 ## Verification status
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest` (563 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.12 and 3.12.3 |
+| Tests, lint, format, strict typing | `pytest` (616 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5), 3.10.22 and 3.12.16 |
 | Real Linux account lifecycle | create, renew, suspend, activate, password change, connection limit, expiry revocation (twice, second run a no-op), delete with home directory, verified with `getent`, `chage --list` and `getent shadow` on Amazon Linux 2023, and again inside a real Ubuntu 22.04.5 root filesystem |
 | Ubuntu 22.04 LTS | 22.04.5 userspace from the official Ubuntu base image: full test suite green on its Python 3.10.12, `diagnose` reports OS/Python/database/PAM/commands `ok`, account lifecycle run, real SSH login stopped by a limit |
 | Ubuntu 24.04 LTS | 24.04.5 userspace from the official Ubuntu base image: full test suite green on its Python 3.12.3, same `diagnose` result, real SSH login stopped by a limit, limit removal lets the login through |
-| What the Ubuntu runs were not | a booted server: no systemd, so service start/stop, timers and reboot behaviour are unverified |
+| What the Ubuntu runs were not | a booted server: no systemd, so service start/stop, timers, Xray unit management and reboot behaviour are unverified |
 | PAM `maxlogins` enforcement | proven with real `sshd` logins: limit 1 refused the second session (`There were too many logins for '<user>'`, exit 254), limit 2 refused the third, removal let it through - on Amazon Linux 2023, Ubuntu 22.04.5 and Ubuntu 24.04.5 |
-| What a limit counts | interactive login sessions only. `pam_limits` counts `utmp` records and OpenSSH writes one only for sessions with a terminal, so `ssh host command` and port-forward-only sessions are not counted; a host without `/run/utmp` enforces nothing, and DEIZZEN then refuses to store a limit |
+| Real Xray engine | Xray 26.11.9 on this development host: setup, config validation, backup, add/remove user through the API, inbound-user verification, and a full create/suspend/activate/renew/delete lifecycle for all three protocols |
+| Real proxy traffic | Xray clients through VLESS, VMess and Trojan transferred a known HTTPS page; StatsService reported each identity separately (`~5.4 KiB` down and `~0.9 KiB` up per connection) and the ledger stored exactly those deltas; a replay added nothing |
+| Xray restart | After restarting the engine, a new sample counted the new counter in full instead of subtracting the pre-restart baseline; the engine-uptime identity changed as expected |
+| Proxy quota enforcement | Removing the VLESS client made the next VLESS connection fail; a VMess client on the same engine still connected. An already established VLESS connection continued after removal - a documented limitation |
 | Real HTTP Custom client | **not tested**: the field shape is documented by independent guides, but no Android client was driven and no SSH-WebSocket relay exists yet (ORB-007) |
-| Proxy-protocol bandwidth | **not measured**: Trojan, VLESS and VMess need the Xray statistics API; their quotas stay `UNKNOWN` (ORB-001) |
 | SSH-WS bandwidth separately | **not available**: an SSH-WS login is the same sshd connection and is counted as SSH (ORB-002) |
-| Automatic sampling and reboot recovery | **not implemented or verified**: sampling is manual and no booted Ubuntu host was available; a process restart is proven, a machine reboot is not (ORB-004, ORB-005) |
-| Per-account bandwidth on a real host | Ubuntu 22.04.5 with a real `sshd` and a real SSH client: a 4 MiB transfer was attributed to the right account to the byte (`bytes_acked:5681942` stored as `5681942`), a second sample added `0 B`, and 6 unrelated connections on the host were excluded |
-| Quota enforcement on a real host | the same host: setting a 1 MiB quota and sampling produced `1 suspended`, the shell became `/usr/sbin/nologin`, the password was locked, both open sessions were terminated, and a fresh login was refused (`Permission denied`, exit 5). Raising the quota and activating restored login |
+| Automatic sampling and reboot recovery | **not implemented or verified**: sampling is manual and no booted Ubuntu host was available (ORB-004, ORB-005) |
+| Third-party proxy clients | **not tested**: an Xray client is a real protocol client, but no Android/desktop VPN application was driven |
+| Proxy sessions and connection limits | **not implemented**: Xray exposes no per-account simultaneous-connection limit here, so DEIZZEN refuses to store one (ORB-013) |
 
-DEIZZEN has therefore proven Linux account automation, the login-limit file, live
-PAM enforcement and measured bandwidth with real quota enforcement on the
-supported Ubuntu release it was run on. It has not proven a booted Ubuntu host,
-a timed maintenance run, account bandwidth for any proxy protocol, or a client
-connection. Test one real client before handing accounts to customers;
+DEIZZEN has therefore proven Linux account automation, PAM limits, measured SSH
+bandwidth, and a real Xray lifecycle with measured proxy bandwidth and credential
+revocation. It has not proven a booted Ubuntu host, automatic scheduling,
+third-party phone clients, or termination of an established proxy connection.
+Test one real client before handing accounts to customers;
 `docs/CLIENT_COMPATIBILITY.md` states exactly which format is verified and which
 is not, and `docs/VERIFICATION.md` records the commands used and how to repeat
 them.
@@ -146,10 +173,25 @@ from `sshd_config` rather than assumed to be 22. `ssh_ws_port` only affects
 receipts and the dashboard: the relay that would use it is not implemented, so
 the generated payloads are marked reference-only and cannot connect yet.
 
-`limits_file` (default `/etc/security/limits.d/deizzen.conf`), `pam_dir`
-(default `/etc/pam.d`) and `utmp_file` (default `/run/utmp`) can be redirected
-for a lab machine; all three are validated config keys, and the limits file must
-end in `.conf` so a typo cannot point the rewrite at an unrelated system file.
+Xray settings are optional until you manage a proxy protocol:
+
+```yaml
+xray_binary: /usr/local/bin/xray
+xray_config: /usr/local/etc/xray/config.json
+xray_unit: deizzen-xray
+xray_api: 127.0.0.1:10085       # must be loopback
+xray_trojan_port: 443
+xray_vless_port: 443
+xray_vmess_port: 443
+xray_tls_cert: /etc/deizzen/tls/fullchain.pem
+xray_tls_key: /etc/deizzen/tls/privkey.pem
+```
+
+`deizzen xray setup` adds a `deizzen-trojan`, `deizzen-vless` or `deizzen-vmess`
+inbound, plus the API/statistics plumbing, after asking the engine to validate
+the result. It never installs or starts Xray. Review the generated inbounds;
+change the tags/ports in `deizzen.yaml` if your existing configuration uses
+different ones. An inbound that DEIZZEN does not own is left untouched.
 
 The quota settings are optional:
 
@@ -165,110 +207,63 @@ quota_enforcement: true    # false = measure, never lock
 sudo deizzen status                              # dashboard
 sudo deizzen menu                                # interactive console
 sudo deizzen create ssh -u alice -e 30d -q 100G --max-connections 2
-sudo deizzen list ssh
-sudo deizzen show alice
-sudo deizzen limits                              # stored and host limits
-sudo deizzen limits alice --max 3                # enforce 3 simultaneous logins
-sudo deizzen limits alice --unlimited
-sudo deizzen renew alice -e 90d
-sudo deizzen suspend alice
-sudo deizzen activate alice
-sudo deizzen passwd alice
-sudo deizzen delete alice
-sudo deizzen expire                              # safe to run from a timer
-sudo deizzen usage                               # server traffic and per-account usage
-sudo deizzen usage show alice                    # one account: quota, day, month, lifetime
-sudo deizzen usage sample                        # measure now, lock accounts over quota
-sudo deizzen usage set alice 50G                 # change a quota (0 removes it)
-sudo deizzen usage reset alice --yes             # clear the quota counters
+sudo deizzen create vless -u alice -e 30d -q 100G
+sudo deizzen create trojan -u alice -e 30d -q 100G   # prompts for the password
+sudo deizzen create vmess -u alice -e 30d
+sudo deizzen list vless
+sudo deizzen show alice --protocol vless
+sudo deizzen renew alice -e 90d --protocol vless
+sudo deizzen suspend alice --protocol vless
+sudo deizzen activate alice --protocol vless
+sudo deizzen delete alice --protocol vless --yes
+sudo deizzen xray status
+sudo deizzen xray setup vless --restart
+sudo deizzen usage                               # server traffic and every account
+sudo deizzen usage sample                        # measure now, lock over-quota accounts
+sudo deizzen usage set alice 50G --protocol vless
+sudo deizzen usage reset alice --yes --protocol vless
 sudo deizzen diagnose
 sudo deizzen db migrate
 ```
 
 Add `--dry-run` to any command to see what it would do without touching the
 host. Passwords are never accepted as a command-line argument; use the prompt or
-`--password-stdin`.
+`--password-stdin` (Trojan/SSH).
 
 ## Account creation and connection formats
 
-The interactive form asks for the username, password, expiry in days, bandwidth
-quota and maximum simultaneous connections. Expiry is calculated from the chosen
-number of days; the receipt shows both "Expiry: 30 day(s)" and the resulting
-date.
+The interactive form asks for the username, password where the protocol uses
+one, expiry in days, bandwidth quota and, for SSH, maximum simultaneous
+connections. Expiry is calculated from the chosen number of days.
 
-The password is the administrator's choice. DEIZZEN enforces only what
-`chpasswd` cannot represent (no colon, carriage return, newline or NUL, and no
-more than 128 characters); weak choices are warned about on the receipt rather
-than rejected. Passwords are never stored by DEIZZEN.
+SSH receipts contain the account details, the detected public address, the
+configured domain and actual SSH/SSH-WS ports, the `host:port@user:password`
+field used by HTTP Custom, and the Nginx/HTTP Custom payloads.
+`docs/CLIENT_COMPATIBILITY.md` records what was verified.
 
-The receipt contains:
-
-* account information: username, password (once), expiry, quota, maximum
-  connections, status;
-* connection information: detected public address, configured domain, actual
-  SSH port and configured SSH-WS port;
-* `host:port@username:password`, the field HTTP Custom uses for its SSH screen;
-* a `CONNECT` Nginx payload and a WebSocket HTTP Custom payload with `[crlf]`
-  tokens.
-
-`docs/CLIENT_COMPATIBILITY.md` records exactly which format was verified and
-which was not. No importable `.hc` profile is produced, and no client
-compatibility is claimed beyond the published format description.
-
-## Connection limits
-
-A limit is enforced at login time by PAM `maxlogins`. Consequences stated in the
-console and receipt:
-
-* it counts authenticated login sessions, not physical devices;
-* it counts sessions that have a terminal. `pam_limits` reads `utmp`, and
-  OpenSSH records a session there only when it allocates a terminal, so
-  `ssh host command` and `-N` port-forwarding sessions are not counted;
-* lowering a limit does not disconnect sessions that are already open;
-* DEIZZEN refuses to set a limit when the host cannot enforce one: no
-  `pam_limits.so` in the sshd PAM session stack, or no `/run/utmp` for
-  `pam_limits` to count in. It never reports a limit it cannot apply.
-
-Ubuntu's `openssh-server` package ships the needed line
-(`session required pam_limits.so`) in `/etc/pam.d/sshd`, so both supported
-releases enforce limits without any change. The Red Hat family reaches the same
-module through `session include password-auth`; DEIZZEN follows both styles. If
-the limits screen says `not confirmed`, it prints the exact line to add to
-`/etc/pam.d/sshd` after taking a backup, then re-checks.
-
-DEIZZEN deliberately does not edit PAM configuration itself: a mistake there can
-lock every administrator out of the server.
-
-The limits screen compares the stored limit with the entry in the DEIZZEN-managed
-block and flags `stored, not enforced`, `host only` and `mismatch`.
+Proxy receipts contain the account label, protocol, UUID or password, expiry,
+quota, engine identity, inbound tag/port/transport/security, a share link and
+the individual client fields. The share link is generated from the configured
+inbound, not from a template with guessed values. It was exercised with an Xray
+client; no third-party application was driven.
 
 ## Bandwidth and quotas
 
-Per-account usage is measured, not estimated: DEIZZEN reads the kernel's
-per-connection TCP byte counters (`bytes_acked` for download, `bytes_received`
-for upload) from `ss` and attributes each connection to the account whose uid
-owns the sshd session process. Server-wide traffic from interface counters stays
-separate and is never divided between accounts.
-
-What that means in practice:
-
-* a session's traffic is counted while the connection lives; the part a
-  connection carries between the last sample and its close is not seen, so sample
-  often (`deizzen usage sample` from cron or a timer, every few minutes);
-* SSH-WebSocket logins are the same sshd connection and are counted here;
-* Trojan, VLESS and VMess have no counter source yet and stay `not measured`;
-* traffic inside `-L`/`-R`/`-D` tunnels *is* counted, because it crosses the
-  same connection;
-* the counters include SSH framing, so they are a few percent above the file
-  size a client reports.
-
-When a quota is exhausted the account is locked on the host (password locked,
-non-login shell) and its open sessions are ended, then the action is audited.
-Restoring access is explicit: raise the quota or reset the usage, then
-`deizzen activate`. `quota_enforcement: false` measures without locking.
-[`docs/BANDWIDTH_ACCOUNTING.md`](docs/BANDWIDTH_ACCOUNTING.md) has the full
-explanation, including why sampling is not an exact byte cutoff and what remains
-open (ORB-001 to ORB-005).
+* SSH: per-connection `tcp_info` counters, attributed through the sshd session
+  uid. A session's traffic is counted while the connection lives; the part
+  between the last sample and its close is not seen.
+* Proxy: Xray StatsService per-user uplink/downlink counters, matched through
+  the stable engine email. The last cumulative reading is stored; a replay adds
+  nothing, a counter reset is counted from zero, and an Xray restart is detected
+  through its uptime.
+* SSH-WebSocket logins are the same sshd connection and are counted as SSH.
+* Trojan, VLESS and VMess usage is never mixed; each `usage_daily` row carries
+  the protocol and account id.
+* An exhausted SSH quota locks the host account and ends its sessions. An
+  exhausted proxy quota removes the Xray client, so new connections are refused.
+  Xray keeps established connections alive after the client is removed; that is
+  a limitation, not a claim of exact cutoff. `quota_enforcement: false` measures
+  without locking.
 
 ## The dashboard
 
@@ -276,32 +271,34 @@ open (ORB-001 to ORB-005).
 | --- | --- |
 | Server information | OS, kernel, CPU model and cores, domain, IPv4 and IPv6 address, uptime, load, virtualisation |
 | System performance | CPU, RAM and storage bars with used/total and percentage, plus active sessions |
-| Network performance | Daily download/upload/total, monthly and lifetime totals, interface names, then the per-account figures: accounts measured, near quota, over quota |
-| Protocol & service status | SSH, SSH-WS, Trojan, VLESS, VMess: ACTIVE/INACTIVE/UNKNOWN, account count, port, online sessions |
+| Network performance | Daily download/upload/total, monthly and lifetime totals, interface names, then account figures: accounts measured, near quota, over quota |
+| Protocol & service status | SSH, SSH-WS, Trojan, VLESS, VMess: ACTIVE/INACTIVE/UNKNOWN, account count, actual port from the managed inbound, online sessions where measured |
 | Main menu | Twelve numbered functions and `[L] MORE ACTIONS` |
 
-Addresses come from the host's own routing table, so a NATed server shows the
-address it believes it has; DEIZZEN does not call an external service. Anything
-that cannot be measured is printed as `unavailable` with the reason, and a
-`COLLECTION PROBLEMS` panel lists whatever that run could not read.
+Anything that cannot be measured is printed as `unavailable` with the reason,
+and a `COLLECTION PROBLEMS` panel lists whatever that run could not read.
 
 ## Safety rules the code enforces
 
 * The Linux account is created before the database record, and removed again if
   the record cannot be written; a limit written in between is removed too.
-* Everything runs through argv lists, never a shell; passwords travel on stdin.
+* A proxy credential is saved before the engine change; a failed engine add
+  restores the previous Xray configuration, removes the live user and deletes
+  the credential.
+* A proxy deletion removes the engine client before the database tombstone; a
+  database failure re-adds the engine user and restores the configuration.
+* Everything runs through argv lists, never a shell; passwords travel on stdin
+  or in a root-only file, never in argv, logs or SQLite.
+* Xray configuration is validated with the engine's own test mode and the
+  previous file is kept as a backup. The API must be loopback.
 * Status changes follow an explicit transition table.
 * Dry-run mode cannot reach the host, even if a privileged runner is supplied.
 * A failed change is recorded as failed; nothing is reported as done that the
-  host does not confirm.
+  host or engine does not confirm.
 * The login-limit file is replaced atomically, preserves every line outside the
   DEIZZEN block, refuses a malformed block, and refuses to duplicate a
   `maxlogins` rule the administrator wrote elsewhere.
-* No number appears on the dashboard without a measurement behind it, and no
-  menu option opens a screen that pretends an unimplemented feature works.
-* A quota sweep locks only the account whose measured usage reached its quota; it
-  signals only processes whose uid and name identify an SSH session of that
-  account, and it is safe to repeat.
+* A quota sweep locks only the account whose measured usage reached its quota.
 * `usage reset` clears the counters that count against the quota, never the daily
   usage history.
 
@@ -315,15 +312,17 @@ pytest
 ```
 
 The suite runs without root and without touching the host: privileged commands
-go to a simulated machine (`tests/conftest.py`). CI runs the same checks on
-Python 3.10 and 3.12.
+go to a simulated machine (`tests/conftest.py`) and Xray tests use a simulated
+engine. CI runs the same checks on Python 3.10 and 3.12.
 
 Documentation:
 
 * [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) - layers, database, privileged
-  operations, failure handling, login limits, bandwidth measurement.
+  operations, failure handling, login limits, Xray integration, bandwidth.
 * [`docs/BANDWIDTH_ACCOUNTING.md`](docs/BANDWIDTH_ACCOUNTING.md) - how traffic is
   measured and attributed, how quotas are enforced, and the known limits.
+* [`docs/XRAY_INTEGRATION.md`](docs/XRAY_INTEGRATION.md) - engine setup, API,
+  identity mapping, config staging and rollback.
 * [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) - every requirement of
   the master specification with its real status.
 * [`docs/OUTSTANDING_REQUIREMENTS.md`](docs/OUTSTANDING_REQUIREMENTS.md) - the

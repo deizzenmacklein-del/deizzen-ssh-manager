@@ -56,9 +56,14 @@ def test_registry_covers_the_five_reported_protocols() -> None:
     assert titles[1] == "SSH-WS"
 
 
-def test_only_ssh_manages_accounts_in_this_release() -> None:
+def test_ssh_and_the_three_xray_families_manage_accounts() -> None:
     managed = [spec.key for spec in REGISTRY if spec.manages_accounts]
-    assert managed == [ProtocolKey.SSH]
+    assert managed == [
+        ProtocolKey.SSH,
+        ProtocolKey.TROJAN,
+        ProtocolKey.VLESS,
+        ProtocolKey.VMESS,
+    ]
     # The proxy families own their rows; SSH-WS shares the SSH family.
     assert REGISTRY[0].account_protocol is Protocol.SSH
     assert REGISTRY[1].account_protocol is None

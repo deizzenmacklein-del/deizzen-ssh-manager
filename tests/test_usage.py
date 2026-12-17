@@ -468,19 +468,24 @@ def test_overview_without_samples_reports_no_measurement(database: Database) -> 
     assert overview.measured_accounts == 0
 
 
-def test_only_ssh_has_a_measurement_source() -> None:
-    ssh_source = usage.source_for(Protocol.SSH)
-    assert ssh_source is not None
-    assert ssh_source.measured
-    for protocol in (Protocol.TROJAN, Protocol.VLESS, Protocol.VMESS):
+def test_ssh_and_the_xray_families_have_a_measurement_source() -> None:
+    for protocol in (Protocol.SSH, Protocol.TROJAN, Protocol.VLESS, Protocol.VMESS):
         source = usage.source_for(protocol)
         assert source is not None
-        assert not source.measured
-        assert "Xray" in source.detail
-    assert usage.measurable_protocols() == {Protocol.SSH}
+        assert source.measured
+    trojan = usage.source_for(Protocol.TROJAN)
+    assert trojan is not None
+    assert trojan.source == "xray StatsService"
+    assert "Xray" in trojan.detail
+    assert usage.measurable_protocols() == {
+        Protocol.SSH,
+        Protocol.TROJAN,
+        Protocol.VLESS,
+        Protocol.VMESS,
+    }
 
 
-def test_managed_usage_accounts_skip_deleted_and_unmeasured(database: Database) -> None:
+def test_managed_usage_accounts_skip_deleted_records(database: Database) -> None:
     ssh = make_account(database, "alice")
     with database.session() as connection:
         reporter = AccountRepository(connection)
@@ -488,7 +493,10 @@ def test_managed_usage_accounts_skip_deleted_and_unmeasured(database: Database) 
         gone = reporter.add("carol", NOW)
         reporter.set_status(gone.id, AccountStatus.DELETED)
         accounts = reporter.list()
-    assert [account.username for account in usage.managed_usage_accounts(accounts)] == ["alice"]
+    assert [account.username for account in usage.managed_usage_accounts(accounts)] == [
+        "bob",
+        "alice",
+    ]
     assert ssh.id != proxy.id
 
 
