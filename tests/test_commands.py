@@ -67,7 +67,26 @@ def context(
         Config, "load", classmethod(lambda cls, path=None, environ=None: configured)
     )
     return commands.AppContext.build(
-        runner=fake_host, actor="tester", clock=NOW, lookup=fake_host.lookup
+        runner=fake_host,
+        actor="tester",
+        clock=NOW,
+        lookup=fake_host.lookup,
+        proc_root=make_proc(tmp_path),
+    )
+
+
+def make_proc(tmp_path: Path) -> Path:
+    """A /proc lookalike the tests can add process entries to."""
+    root = tmp_path / "proc"
+    root.mkdir(exist_ok=True)
+    return root
+
+
+def add_process(context: commands.AppContext, pid: int, uid: int, name: str = "sshd") -> None:
+    directory = context.proc_root / str(pid)
+    directory.mkdir(exist_ok=True)
+    (directory / "status").write_text(
+        f"Name:\t{name}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n", encoding="utf-8"
     )
 
 
@@ -219,3 +238,214 @@ def test_set_connection_limit_command_changes_the_host_and_audits(
     with context.database.session() as connection:
         actions = [row["action"] for row in connection.execute("SELECT action FROM audit_events")]
     assert "ssh.connection_limit" in actions
+
+
+# --------------------------------------------------------------------------- #
+# Per-account usage and quotas
+# --------------------------------------------------------------------------- #
+
+
+def record_usage(context: commands.AppContext, username: str, down: int, up: int = 0) -> None:
+    """Put measured traffic in the ledger, as a real sample would."""
+    account = context.service().get_account(username)
+    with context.database.session() as connection:
+        connection.execute(
+            "UPDATE accounts SET used_down_bytes = used_down_bytes + ?, "
+            "used_up_bytes = used_up_bytes + ?, used_bytes = used_bytes + ? + ?, "
+            "usage_sampled_at = ? WHERE id = ?",
+            (down, up, down, up, "2026-01-01T12:00:00+00:00", account.id),
+        )
+        connection.execute(
+            "INSERT INTO usage_daily (day, protocol, account_id, username, down_bytes, up_bytes) "
+            "VALUES ('2026-01-01', 'ssh', ?, ?, ?, ?)",
+            (account.id, username, down, up),
+        )
+        # A real sample always records its run, which is what makes the
+        # collector "available" for the status screens.
+        connection.execute(
+            "INSERT OR IGNORE INTO usage_samples "
+            "(sample_key, sampled_at, source, connections, down_bytes, up_bytes) "
+            "VALUES ('test-sample', '2026-01-01T12:00:00+00:00', 'ss', 1, ?, ?)",
+            (down, up),
+        )
+
+
+def test_collect_usage_records_the_attributed_traffic(
+    context: commands.AppContext, fake_host: FakeHost
+) -> None:
+    commands.create_ssh_account(context, "alice", PASSWORD, "30d", "10G")
+    uid = fake_host.users["alice"].uid
+    fake_host.ss_output = (
+        'ESTAB 0 0 203.0.113.10:22 198.51.100.7:41000 users:(("sshd",pid=4242,fd=4))\n'
+        "\t bytes_acked:2000 bytes_received:500\n"
+    )
+    original = context.service()
+
+    # Attribute through the uid the fake host assigned, without touching /proc.
+    from deizzen import usage
+    from deizzen.ssh_manager import SessionProcess
+
+    snapshot = usage.parse_ss(fake_host.ss_output)
+    with context.database.session() as connection:
+        result = usage.attribute(
+            snapshot,
+            usage.accounts_by_uid(connection),
+            22,
+            owner=lambda pid: SessionProcess(pid=pid, name="sshd", uid=uid),
+        )
+        outcome = usage.record_sample(
+            connection, result.sockets, sampled_at=NOW, tz=context.config.tz, boot_id="boot"
+        )
+    assert outcome.total_down == 2000
+    assert outcome.total_up == 500
+    assert original.get_account("alice").used_bytes == 2500
+
+
+def test_collect_usage_reports_a_missing_measurement_source(
+    context: commands.AppContext, fake_host: FakeHost
+) -> None:
+    commands.create_ssh_account(context, "alice", PASSWORD, "30d", "10G")
+    fake_host.ss_missing = True
+    run = commands.collect_usage(context)
+    assert not run.available
+    assert "ss: not found" in run.detail
+    assert run.quotas is None
+    assert run.summary().startswith("Usage sampling unavailable")
+
+
+def test_collect_usage_locks_an_account_that_used_its_quota(
+    context: commands.AppContext,
+) -> None:
+    commands.create_ssh_account(context, "alice", PASSWORD, "30d", "1G")
+    record_usage(context, "alice", 2 * 1024**3)
+
+    run = commands.collect_usage(context)
+
+    assert run.quotas is not None
+    assert run.quotas.suspended == ("alice",)
+    assert "locked alice: quota exhausted" in run.summary()
+    account = context.service().get_account("alice")
+    assert account.status is AccountStatus.SUSPENDED
+    assert account.suspended_for_quota
+    with context.database.session() as connection:
+        actions = [row["action"] for row in connection.execute("SELECT action FROM audit_events")]
+    assert "ssh.quota_suspend" in actions
+
+
+def test_a_sample_that_crosses_the_quota_locks_in_the_same_run(
+    context: commands.AppContext, fake_host: FakeHost
+) -> None:
+    """The reading must include the traffic the run just recorded."""
+    commands.create_ssh_account(context, "alice", PASSWORD, "30d", "1M")
+    uid = fake_host.users["alice"].uid
+    add_process(context, 4243, uid)
+    fake_host.ss_output = (
+        'ESTAB 0 0 203.0.113.10:22 198.51.100.7:41001 users:(("sshd",pid=4243,fd=4))\n'
+        "\t bytes_acked:5000000 bytes_received:1000\n"
+    )
+
+    run = commands.collect_usage(context)
+
+    assert run.quotas is not None
+    assert run.quotas.suspended == ("alice",)
+    assert context.service().get_account("alice").status is AccountStatus.SUSPENDED
+
+
+def test_a_second_sweep_does_not_lock_the_account_again(
+    context: commands.AppContext,
+) -> None:
+    commands.create_ssh_account(context, "alice", PASSWORD, "30d", "1G")
+    record_usage(context, "alice", 2 * 1024**3)
+    commands.collect_usage(context)
+    again = commands.collect_usage(context)
+    assert again.quotas is not None
+    assert again.quotas.suspended == ()
+    assert again.quotas.already_suspended == ("alice",)
+
+
+def test_enforcement_can_be_turned_off_in_the_configuration(
+    context: commands.AppContext,
+) -> None:
+    from dataclasses import replace
+
+    context.config = replace(context.config, quota_enforcement=False)
+    commands.create_ssh_account(context, "alice", PASSWORD, "30d", "1G")
+    record_usage(context, "alice", 2 * 1024**3)
+    run = commands.collect_usage(context)
+    assert run.quotas is not None
+    assert run.quotas.suspended == ()
+    assert context.service().get_account("alice").status is AccountStatus.ACTIVE
+
+
+def test_an_unlimited_account_is_never_locked(context: commands.AppContext) -> None:
+    commands.create_ssh_account(context, "alice", PASSWORD, "30d", "0")
+    record_usage(context, "alice", 10 * 1024**4)
+    run = commands.collect_usage(context)
+    assert run.quotas is not None
+    assert run.quotas.suspended == ()
+    assert context.service().get_account("alice").status is AccountStatus.ACTIVE
+
+
+def test_set_quota_and_reset_usage_through_the_command_layer(
+    context: commands.AppContext,
+) -> None:
+    commands.create_ssh_account(context, "alice", PASSWORD, "30d", "1G")
+    record_usage(context, "alice", 1024)
+
+    account = commands.set_account_quota(context, "alice", "5G")
+    assert account.quota_bytes == 5 * 1024**3
+    assert commands.set_account_quota(context, "alice", "0").quota_bytes is None
+
+    reset = commands.reset_account_usage(context, "alice")
+    assert reset.used_bytes == 0
+    assert reset.usage_reset_at is not None
+
+
+def test_account_detail_shows_measured_usage(context: commands.AppContext) -> None:
+    commands.create_ssh_account(context, "alice", PASSWORD, "30d", "1G")
+    record_usage(context, "alice", 512 * 1024**2)
+    detail = commands.account_detail(context, "alice")
+    assert "Quota state" in detail
+    assert "50%" in detail
+    assert "Used today" in detail
+    assert "512.0 MiB" in detail
+
+
+def test_account_list_shows_used_and_remaining(context: commands.AppContext) -> None:
+    commands.create_ssh_account(context, "alice", PASSWORD, "30d", "1G")
+    record_usage(context, "alice", 256 * 1024**2)
+    listing = commands.list_ssh_accounts(context)
+    assert "USED" in listing
+    assert "LEFT" in listing
+    assert "256.0 MiB" in listing
+    assert "768.0 MiB" in listing
+    assert "25%" in listing
+
+
+def test_bandwidth_screen_separates_server_and_account_traffic(
+    context: commands.AppContext,
+) -> None:
+    from deizzen import screens
+
+    commands.create_ssh_account(context, "alice", PASSWORD, "30d", "1G")
+    record_usage(context, "alice", 1024)
+    text = screens.bandwidth_screen(context)
+    assert "SERVER BANDWIDTH" in text
+    assert "ACCOUNT BANDWIDTH" in text
+    assert "alice" in text
+    assert "NORMAL" in text
+
+
+def test_a_dry_run_sweep_says_it_would_lock_but_did_not() -> None:
+    from deizzen import quotas
+    from deizzen.usage import SampleOutcome
+
+    run = commands.UsageRun(
+        sampled_at=NOW,
+        available=True,
+        sample=SampleOutcome(sampled_at=NOW),
+        quotas=quotas.QuotaReport(checked=1, suspended=("alice",)),
+        dry_run=True,
+    ).summary()
+    assert "would lock alice: quota exhausted" in run
+    assert "dry run: no account was changed" in run

@@ -21,10 +21,12 @@ from . import console, navigation
 from .config import Config
 from .console import PLAIN, Theme
 from .protocols import ProtocolStatus
+from .quotas import QuotaSummary
 from .sessions import SessionReading
 from .system_monitor import SystemSnapshot
 from .timeutil import format_local, human_duration
 from .traffic import TrafficSummary
+from .usage import UsageOverview
 from .validation import format_bytes
 
 UNAVAILABLE = "unavailable"
@@ -58,6 +60,9 @@ class DashboardData:
     traffic: TrafficSummary
     database: DatabaseInfo
     now: datetime
+    #: Measured per-account usage; separate from the server-wide traffic above.
+    usage: UsageOverview = UsageOverview()
+    quota: QuotaSummary = QuotaSummary()
 
 
 def _percent(ratio: float | None) -> str:
@@ -159,7 +164,7 @@ def _performance_rows(data: DashboardData, theme: Theme) -> list[tuple[str, str]
 def _network_rows(data: DashboardData, theme: Theme) -> list[tuple[str, str]]:
     traffic = data.traffic
     if not traffic.available:
-        return [
+        server_rows = [
             ("Daily Download", NOT_MEASURED),
             ("Daily Upload", NOT_MEASURED),
             ("Daily Total", NOT_MEASURED),
@@ -167,14 +172,33 @@ def _network_rows(data: DashboardData, theme: Theme) -> list[tuple[str, str]]:
             ("Lifetime Total", NOT_MEASURED),
             ("Interface", f"{UNAVAILABLE} ({traffic.detail or 'no sample taken yet'})"),
         ]
-    interface = ", ".join(traffic.interfaces) if traffic.interfaces else "baseline only"
+    else:
+        interface = ", ".join(traffic.interfaces) if traffic.interfaces else "baseline only"
+        server_rows = [
+            ("Daily Download", theme.value(format_bytes(traffic.today.down_bytes))),
+            ("Daily Upload", theme.value(format_bytes(traffic.today.up_bytes))),
+            ("Daily Total", theme.value(format_bytes(traffic.today.total_bytes))),
+            ("Monthly Total", theme.value(format_bytes(traffic.month.total_bytes))),
+            ("Lifetime Total", theme.value(format_bytes(traffic.lifetime.total_bytes))),
+            ("Interface", theme.value(interface)),
+        ]
+    return [*server_rows, *_account_rows(data, theme)]
+
+
+def _account_rows(data: DashboardData, theme: Theme) -> list[tuple[str, str]]:
+    """Per-account figures, kept visibly apart from the server-wide ones."""
+    usage = data.usage
+    if not usage.samples:
+        measured = NOT_MEASURED
+    else:
+        measured = theme.value(f"{usage.measured_accounts} account(s) measured")
+    near = data.quota.warning
+    over = data.quota.exhausted
+    over_cell = theme.red(f"{len(over)} over quota") if over else theme.value("0 over quota")
     return [
-        ("Daily Download", theme.value(format_bytes(traffic.today.down_bytes))),
-        ("Daily Upload", theme.value(format_bytes(traffic.today.up_bytes))),
-        ("Daily Total", theme.value(format_bytes(traffic.today.total_bytes))),
-        ("Monthly Total", theme.value(format_bytes(traffic.month.total_bytes))),
-        ("Lifetime Total", theme.value(format_bytes(traffic.lifetime.total_bytes))),
-        ("Interface", theme.value(interface)),
+        ("Accounts Measured", measured),
+        ("Near Quota", theme.yellow(f"{len(near)} near quota") if near else "0 near quota"),
+        ("Over Quota", over_cell),
     ]
 
 
@@ -274,12 +298,23 @@ def _status_bar(
     return "\n".join(console.boxed("", [theme.dim("  |  ".join(parts))], theme, width))
 
 
-def _problems(data: DashboardData) -> list[str]:
+def _problems(data: DashboardData, config: Config) -> list[str]:
     issues = list(data.snapshot.problems())
     if not data.sessions.available:
         issues.append(f"login sessions unavailable ({data.sessions.detail or 'unknown reason'})")
     if not data.traffic.available:
         issues.append("traffic ledger has no sample yet")
+    if data.quota.exhausted:
+        if config.quota_enforcement:
+            issues.append(
+                f"{len(data.quota.exhausted)} account(s) over their quota; "
+                "run 'deizzen usage sample' to lock them"
+            )
+        else:
+            issues.append(
+                f"{len(data.quota.exhausted)} account(s) over their quota; "
+                "quota enforcement is disabled in deizzen.yaml"
+            )
     if not data.database.healthy:
         issues.append(f"database integrity check reported {data.database.label()}")
     return issues
@@ -304,7 +339,7 @@ def render_dashboard(
     blocks.append("\n".join(network_panel(data, theme, width)))
     blocks.append("\n".join(protocol_table(data, theme, width)))
 
-    problems = _problems(data)
+    problems = _problems(data, config)
     if problems:
         blocks.append(
             "\n".join(
@@ -327,8 +362,10 @@ def render_dashboard(
         "\n".join(
             console.wrap(
                 theme.dim(
-                    "Account traffic per protocol is not measured in this release; "
-                    "'deizzen diagnose' runs the detailed checks."
+                    "Server traffic is measured from interface counters; the account "
+                    "figures below it are measured per SSH connection and never "
+                    "derived from the server total. 'deizzen diagnose' runs the "
+                    "detailed checks."
                 ),
                 width,
             )

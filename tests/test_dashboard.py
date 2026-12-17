@@ -26,6 +26,7 @@ from deizzen.protocols import (
     ProtocolKey,
     ProtocolStatus,
 )
+from deizzen.quotas import QuotaSummary
 from deizzen.receipt import (
     ReceiptContext,
     account_lines,
@@ -47,6 +48,7 @@ from deizzen.system_monitor import (
     TextReading,
 )
 from deizzen.traffic import TrafficSummary, TrafficTotals
+from deizzen.usage import AccountUsage, UsageOverview
 
 NOW = datetime(2026, 1, 15, 9, 30, tzinfo=timezone.utc)
 WIDTH = 78
@@ -268,7 +270,8 @@ def test_dashboard_wraps_long_values_instead_of_cutting_them(config: Config) -> 
     text = render_dashboard(make_data(snapshot=snapshot), config, PLAIN, 60)
     for line in text.splitlines():
         assert len(line) <= 60
-    assert text.count("q") == 120
+    # The value is wrapped, never cut: 120 consecutive q's survive in groups of 3.
+    assert text.count("qqq") == 40
 
 
 def test_database_info_label() -> None:
@@ -434,3 +437,74 @@ def test_account_lines_for_a_permanent_account(config: Config) -> None:
     assert rows["Remaining"] == "no expiry"
     assert rows["Quota"] == "unlimited"
     assert rows["Max connections"] == "unlimited"
+
+
+# --------------------------------------------------------------------------- #
+# Per-account usage on the dashboard
+# --------------------------------------------------------------------------- #
+
+
+def flat(text: str) -> str:
+    """Collapse frames so a wrapped label can be found."""
+    return " ".join(text.replace("|", " ").split())
+
+
+def make_usage(measured: int = 1, samples: int = 3) -> UsageOverview:
+    usages = tuple(
+        AccountUsage(
+            account_id=index,
+            username=f"user{index}",
+            today=TrafficTotals(down_bytes=1000),
+            month=TrafficTotals(down_bytes=1000),
+            lifetime=TrafficTotals(down_bytes=1000),
+            quota_used=TrafficTotals(down_bytes=1000),
+            last_sampled_at=NOW,
+        )
+        for index in range(1, measured + 1)
+    )
+    return UsageOverview(
+        usages=usages, collector_available=True, samples=samples, last_sample_at=NOW
+    )
+
+
+def test_dashboard_shows_account_usage_next_to_server_traffic(config: Config) -> None:
+    text = rendered(config, usage=make_usage(measured=2))
+    flattened = flat(text)
+    assert "Daily Total" in flattened  # the server-wide measurement
+    assert "Accounts Measured" in flattened
+    assert "2 account(s) measured" in flattened
+    assert "0 over quota" in flattened
+
+
+def test_dashboard_flags_accounts_over_their_quota(config: Config) -> None:
+    quota = QuotaSummary(warning=("bob",), exhausted=("alice",))
+    text = rendered(config, usage=make_usage(), quota=quota)
+    flattened = flat(text)
+    assert "1 near quota" in flattened
+    assert "1 over quota" in flattened
+    assert "1 account(s) over their quota" in flattened
+    assert "deizzen usage sample" in flattened
+
+
+def test_dashboard_says_account_usage_is_not_measured_yet(config: Config) -> None:
+    text = rendered(config, usage=UsageOverview())
+    assert "not measured yet" in flat(text)
+
+
+def test_dashboard_keeps_server_and_account_traffic_apart(config: Config) -> None:
+    text = rendered(config, usage=make_usage())
+    footer = flat(text)
+    assert "measured from interface counters" in footer
+    assert "never derived from the server total" in footer
+
+
+def test_dashboard_reports_disabled_quota_enforcement_honestly(config: Config) -> None:
+    from dataclasses import replace as replace_config
+
+    quota = QuotaSummary(exhausted=("alice",))
+    disabled = replace_config(config, quota_enforcement=False)
+    text = render_dashboard(make_data(usage=make_usage(), quota=quota), disabled, PLAIN, 78)
+    flattened = flat(text)
+    assert "1 account(s) over their quota" in flattened
+    assert "quota enforcement is disabled" in flattened
+    assert "deizzen usage sample" not in flattened

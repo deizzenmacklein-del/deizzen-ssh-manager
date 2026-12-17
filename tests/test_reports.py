@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from deizzen import reports
+from deizzen import quotas, reports
 from deizzen.accounts import AccountRepository
 from deizzen.audit import OperationLog, OperationResult
 from deizzen.console import PLAIN
@@ -15,6 +15,7 @@ from deizzen.protocols import REGISTRY, PortReading, ProtocolStatus
 from deizzen.services import ServiceState, ServiceStatus
 from deizzen.sessions import LoginSession, SessionReading
 from deizzen.traffic import TrafficSummary, TrafficTotals
+from deizzen.usage import AccountUsage, UsageOverview
 
 
 def flat_text(text: str) -> str:
@@ -144,11 +145,14 @@ def test_render_bandwidth_never_invents_per_account_usage() -> None:
     empty = TrafficSummary(
         today=TrafficTotals(), month=TrafficTotals(), lifetime=TrafficTotals(), available=False
     )
-    text = reports.render_bandwidth(empty, accounts, UTC, PLAIN, WIDTH)
+    overview = UsageOverview(collector_available=False)
+    readings = {1: quotas.reading_for(accounts[0], None, measurable=False)}
+    text = reports.render_bandwidth(empty, accounts, overview, readings, UTC, PLAIN, WIDTH)
     assert "not measured yet" in text
     assert "10.0 GiB" in text
     assert "not measured" in text  # the Used column
-    assert "not divided between accounts" in flat_text(text)
+    assert "UNKNOWN" in text  # a quota on unmeasured usage is never "NORMAL"
+    assert "never divided between accounts" in flat_text(text)
 
 
 def test_render_bandwidth_shows_measured_totals() -> None:
@@ -160,11 +164,76 @@ def test_render_bandwidth_shows_measured_totals() -> None:
         last_sample=NOW,
         available=True,
     )
-    text = reports.render_bandwidth(traffic, [], UTC, PLAIN, WIDTH)
+    text = reports.render_bandwidth(traffic, [], UsageOverview(samples=1), {}, UTC, PLAIN, WIDTH)
     assert "1.0 GiB" in text
     assert "3.0 GiB" in text
     assert "eth0" in text
     assert "not measured yet" not in text
+    assert "SERVER BANDWIDTH" in text
+    assert "ACCOUNT BANDWIDTH" in text
+
+
+def test_render_bandwidth_shows_measured_account_usage() -> None:
+    account = Account(
+        id=1,
+        username="alice",
+        protocol=Protocol.SSH,
+        status=AccountStatus.ACTIVE,
+        created_at=NOW,
+        quota_bytes=4 * 1024**3,
+        used_bytes=1024**3,
+        used_down_bytes=1024**3,
+    )
+    usage = AccountUsage(
+        account_id=1,
+        username="alice",
+        today=TrafficTotals(down_bytes=1024**3),
+        month=TrafficTotals(down_bytes=1024**3),
+        lifetime=TrafficTotals(down_bytes=1024**3),
+        quota_used=TrafficTotals(down_bytes=1024**3),
+        last_sampled_at=NOW,
+    )
+    overview = UsageOverview(
+        usages=(usage,), collector_available=True, samples=2, last_sample_at=NOW
+    )
+    readings = {1: quotas.reading_for(account, usage)}
+    empty = TrafficSummary(today=TrafficTotals(), month=TrafficTotals(), lifetime=TrafficTotals())
+    text = reports.render_bandwidth(empty, [account], overview, readings, UTC, PLAIN, WIDTH)
+    assert "25%" in flat_text(text)
+    assert "1.0 GiB" in flat_text(text)
+    assert "3.0 GiB" in text  # remaining
+    assert "NORMAL" in text
+    assert "2 sample(s)" in text
+
+
+def test_render_account_usage_lists_the_history() -> None:
+    account = Account(
+        id=7,
+        username="alice",
+        protocol=Protocol.SSH,
+        status=AccountStatus.ACTIVE,
+        created_at=NOW,
+        quota_bytes=2 * 1024**3,
+        used_bytes=2 * 1024**3,
+        used_down_bytes=2 * 1024**3,
+    )
+    usage = AccountUsage(
+        account_id=7,
+        username="alice",
+        today=TrafficTotals(down_bytes=100),
+        month=TrafficTotals(down_bytes=200),
+        lifetime=TrafficTotals(down_bytes=300, up_bytes=50),
+        quota_used=TrafficTotals(down_bytes=2 * 1024**3),
+        last_sampled_at=NOW,
+        history=(),
+    )
+    reading = quotas.reading_for(account, usage)
+    text = reports.render_account_usage(account, usage, reading, UTC, PLAIN, WIDTH)
+    flat = flat_text(text)
+    assert "USAGE - ALICE" in text
+    assert "EXHAUSTED" in text
+    assert "Download (all time)" in flat
+    assert "300 B" in flat
 
 
 def test_protocol_detail_states_the_capability_honestly() -> None:

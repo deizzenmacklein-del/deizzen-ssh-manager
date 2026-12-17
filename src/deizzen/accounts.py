@@ -12,12 +12,20 @@ from collections.abc import Sequence
 from datetime import date, datetime
 
 from .errors import AccountExistsError, AccountNotFoundError
-from .models import Account, AccountStatus, Protocol, SshAccountLink, ensure_transition
+from .models import (
+    Account,
+    AccountStatus,
+    Protocol,
+    SshAccountLink,
+    SshUidEntry,
+    ensure_transition,
+)
 from .timeutil import format_date, format_timestamp, parse_date, parse_timestamp
 
 _ACCOUNT_COLUMNS = (
     "id, username, protocol, status, quota_bytes, max_connections, used_bytes, "
-    "created_at, expires_on, last_seen_at, notes"
+    "used_down_bytes, used_up_bytes, usage_sampled_at, usage_reset_at, "
+    "suspended_reason, created_at, expires_on, last_seen_at, notes"
 )
 
 
@@ -32,6 +40,11 @@ def _row_to_account(row: sqlite3.Row) -> Account:
             int(row["max_connections"]) if row["max_connections"] is not None else None
         ),
         used_bytes=int(row["used_bytes"]),
+        used_down_bytes=int(row["used_down_bytes"]),
+        used_up_bytes=int(row["used_up_bytes"]),
+        usage_sampled_at=parse_timestamp(row["usage_sampled_at"]),
+        usage_reset_at=parse_timestamp(row["usage_reset_at"]),
+        suspended_reason=str(row["suspended_reason"] or ""),
         created_at=parse_timestamp(row["created_at"]) or datetime.min,
         expires_on=parse_date(row["expires_on"]),
         last_seen_at=parse_timestamp(row["last_seen_at"]),
@@ -58,8 +71,9 @@ class AccountRepository:
     ) -> Account:
         try:
             self._connection.execute(
-                f"INSERT INTO accounts ({_ACCOUNT_COLUMNS}) "
-                "VALUES (NULL, ?, ?, ?, ?, ?, 0, ?, ?, NULL, ?)",
+                "INSERT INTO accounts (username, protocol, status, quota_bytes, "
+                "max_connections, created_at, expires_on, notes) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     username,
                     protocol.value,
@@ -149,6 +163,53 @@ class AccountRepository:
             "UPDATE accounts SET max_connections = ? WHERE id = ?", (limit, account_id)
         )
 
+    def set_quota(self, account_id: int, quota_bytes: int | None) -> None:
+        self._connection.execute(
+            "UPDATE accounts SET quota_bytes = ? WHERE id = ?", (quota_bytes, account_id)
+        )
+
+    def add_usage(
+        self, account_id: int, down_bytes: int, up_bytes: int, sampled_at: datetime
+    ) -> None:
+        """Add measured traffic to the quota counters and the last sample time."""
+        self._connection.execute(
+            """
+            UPDATE accounts SET
+                used_down_bytes = used_down_bytes + ?,
+                used_up_bytes = used_up_bytes + ?,
+                used_bytes = used_bytes + ? + ?,
+                usage_sampled_at = ?
+            WHERE id = ?
+            """,
+            (
+                down_bytes,
+                up_bytes,
+                down_bytes,
+                up_bytes,
+                format_timestamp(sampled_at),
+                account_id,
+            ),
+        )
+
+    def reset_usage(self, account_id: int, when: datetime) -> None:
+        """Zero the quota counters; the daily ledger keeps the history."""
+        self._connection.execute(
+            """
+            UPDATE accounts SET
+                used_bytes = 0,
+                used_down_bytes = 0,
+                used_up_bytes = 0,
+                usage_reset_at = ?
+            WHERE id = ?
+            """,
+            (format_timestamp(when), account_id),
+        )
+
+    def set_suspended_reason(self, account_id: int, reason: str) -> None:
+        self._connection.execute(
+            "UPDATE accounts SET suspended_reason = ? WHERE id = ?", (reason, account_id)
+        )
+
     def count_by_status(self) -> dict[AccountStatus, int]:
         rows = self._connection.execute(
             "SELECT status, COUNT(*) AS total FROM accounts GROUP BY status"
@@ -228,3 +289,25 @@ class SshAccountMapRepository:
             "UPDATE ssh_account_map SET expiry_applied_on = ? WHERE account_id = ?",
             (format_date(expires_on), account_id),
         )
+
+    def by_uid(self) -> dict[int, SshUidEntry]:
+        """The Linux uid of every managed account, for traffic attribution.
+
+        A deleted account is not a login that can be measured any more, so its
+        mapping is left out rather than attributed to a tombstone.
+        """
+        rows = self._connection.execute(
+            """
+            SELECT m.account_id, m.linux_uid, a.username
+            FROM ssh_account_map AS m
+            JOIN accounts AS a ON a.id = m.account_id
+            WHERE m.linux_uid IS NOT NULL AND a.status != ?
+            """,
+            (AccountStatus.DELETED.value,),
+        ).fetchall()
+        return {
+            int(row["linux_uid"]): SshUidEntry(
+                account_id=int(row["account_id"]), username=str(row["username"])
+            )
+            for row in rows
+        }

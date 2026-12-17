@@ -16,7 +16,7 @@ from deizzen.models import AccountStatus, Protocol
 def test_migrate_creates_the_schema(tmp_path: Path) -> None:
     database = Database(tmp_path / "deizzen.db")
     report = database.migrate()
-    assert report.applied == (1, 2, 3)
+    assert report.applied == (1, 2, 3, 4)
     assert report.version == migrations.latest_version()
     assert database.quick_check() == "ok"
 
@@ -46,6 +46,9 @@ def test_expected_tables_exist(tmp_path: Path) -> None:
         "audit_events",
         "traffic_daily",
         "traffic_counters",
+        "usage_daily",
+        "usage_sockets",
+        "usage_samples",
         "schema_migrations",
     } <= names
 
@@ -154,8 +157,86 @@ def test_schema_two_database_upgrades_without_losing_accounts(tmp_path: Path) ->
             "VALUES ('alice', 'ssh', 'active', '2026-01-01T00:00:00+00:00')"
         )
     report = database.migrate()
-    assert report.applied == (3,)
+    assert report.applied == (3, 4)
     with database.session() as connection:
         account = AccountRepository(connection).require("alice")
     assert account.username == "alice"
     assert account.max_connections is None
+
+
+def test_migration_four_upgrades_an_existing_account(tmp_path: Path) -> None:
+    """An account created before the usage ledger keeps its data and gets the new columns."""
+    database = Database(tmp_path / "deizzen.db")
+    with database.session() as connection:
+        migrations.ensure_migration_table(connection)
+        for migration in migrations.MIGRATIONS[:3]:
+            for statement in migration.statements:
+                connection.execute(statement)
+            connection.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) "
+                "VALUES (?, ?, '2026-01-01T00:00:00+00:00')",
+                (migration.version, migration.name),
+            )
+        connection.execute(
+            "INSERT INTO accounts (username, protocol, status, quota_bytes, used_bytes, "
+            "max_connections, created_at) "
+            "VALUES ('legacy', 'ssh', 'active', 1024, 42, 2, '2026-01-01T00:00:00+00:00')"
+        )
+    report = database.migrate()
+    assert report.applied == (4,)
+    with database.session() as connection:
+        row = connection.execute(
+            "SELECT quota_bytes, used_bytes, used_down_bytes, used_up_bytes, "
+            "suspended_reason, usage_sampled_at FROM accounts"
+        ).fetchone()
+    assert row["quota_bytes"] == 1024
+    assert row["used_bytes"] == 42
+    assert row["used_down_bytes"] == 0
+    assert row["used_up_bytes"] == 0
+    assert row["suspended_reason"] == ""
+    assert row["usage_sampled_at"] is None
+
+
+def test_usage_ledger_survives_a_deleted_account_row(tmp_path: Path) -> None:
+    """Traffic history is keyed by account id, so removing a tombstone keeps it."""
+    database = Database(tmp_path / "deizzen.db")
+    database.migrate()
+    with database.session() as connection:
+        connection.execute(
+            "INSERT INTO accounts (username, protocol, status, created_at) "
+            "VALUES ('alice', 'ssh', 'deleted', '2026-01-01T00:00:00+00:00')"
+        )
+        account_id = int(connection.execute("SELECT id FROM accounts").fetchone()[0])
+        connection.execute(
+            "INSERT INTO usage_daily (day, protocol, account_id, username, down_bytes, up_bytes) "
+            "VALUES ('2026-01-01', 'ssh', ?, 'alice', 10, 5)",
+            (account_id,),
+        )
+        connection.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+        rows = connection.execute("SELECT username, down_bytes FROM usage_daily").fetchall()
+    assert [(row["username"], row["down_bytes"]) for row in rows] == [("alice", 10)]
+
+
+def test_zero_usage_columns_are_rejected_by_the_schema(tmp_path: Path) -> None:
+    database = Database(tmp_path / "deizzen.db")
+    database.migrate()
+    with pytest.raises(sqlite3.IntegrityError), database.session() as connection:
+        connection.execute(
+            "INSERT INTO accounts (username, protocol, status, created_at, used_down_bytes) "
+            "VALUES ('alice', 'ssh', 'active', '2026-01-01T00:00:00+00:00', -1)"
+        )
+
+
+def test_the_same_sample_key_cannot_be_recorded_twice(tmp_path: Path) -> None:
+    database = Database(tmp_path / "deizzen.db")
+    database.migrate()
+    with database.session() as connection:
+        connection.execute(
+            "INSERT INTO usage_samples (sample_key, sampled_at, source) "
+            "VALUES ('abc', '2026-01-01T00:00:00+00:00', 'ss')"
+        )
+    with pytest.raises(sqlite3.IntegrityError), database.session() as connection:
+        connection.execute(
+            "INSERT INTO usage_samples (sample_key, sampled_at, source) "
+            "VALUES ('abc', '2026-01-01T00:01:00+00:00', 'ss')"
+        )

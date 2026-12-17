@@ -247,3 +247,69 @@ def test_account_list_pages_when_the_estate_is_large(
     assert "ACCOUNT LIST (PAGE 1 OF 2)" in out
     assert "ACCOUNT LIST (PAGE 2 OF 2)" in out
     assert "Showing 11-12 of 12 accounts" in out
+
+
+# --------------------------------------------------------------------------- #
+# Bandwidth usage and quotas
+# --------------------------------------------------------------------------- #
+
+
+def test_change_quota_prompts_confirms_and_applies(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands.create_ssh_account(context, "alice", "correct-horse-battery", "30d", "1G")
+    # SSH menu -> change quota -> username -> quota -> confirm -> back -> exit
+    code, out = drive(context, monkeypatch, ["1", "15", "alice", "5", "y", "B", "12"])
+    assert code == 0
+    assert "About to set the bandwidth quota for alice to 5" in out
+    assert "quota 5.0 GiB" in out
+    assert context.service().get_account("alice").quota_bytes == 5 * 1024**3
+
+
+def test_change_quota_cancelled_changes_nothing(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands.create_ssh_account(context, "alice", "correct-horse-battery", "30d", "1G")
+    code, out = drive(context, monkeypatch, ["1", "15", "alice", "5", "n", "B", "12"])
+    assert code == 0
+    assert "cancelled" in out
+    assert context.service().get_account("alice").quota_bytes == 1024**3
+
+
+def test_reset_usage_asks_before_clearing_the_counters(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands.create_ssh_account(context, "alice", "correct-horse-battery", "30d", "1G")
+    account = context.service().get_account("alice")
+    with context.database.session() as connection:
+        connection.execute(
+            "UPDATE accounts SET used_bytes = 100, used_down_bytes = 100 WHERE id = ?",
+            (account.id,),
+        )
+    code, out = drive(context, monkeypatch, ["1", "16", "alice", "y", "B", "12"])
+    assert code == 0
+    assert "The daily usage history is kept" in out
+    assert context.service().get_account("alice").used_bytes == 0
+
+
+def test_account_usage_screen_reports_a_measured_account(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands.create_ssh_account(context, "alice", "correct-horse-battery", "30d", "1G")
+    code, out = drive(context, monkeypatch, ["1", "14", "alice", "B", "12"])
+    assert code == 0
+    assert "USAGE - ALICE" in out
+    assert "Usage source" in out
+    assert "ss tcp_info" in out
+
+
+def test_bandwidth_screen_offers_a_quota_sweep(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands.create_ssh_account(context, "alice", "correct-horse-battery", "30d", "1G")
+    # Server menu -> bandwidth usage -> take a sample -> back -> exit
+    code, out = drive(context, monkeypatch, ["7", "y", "12"])
+    assert code == 0
+    assert "SERVER BANDWIDTH" in out
+    assert "ACCOUNT BANDWIDTH" in out
+    assert "Usage sample" in out or "Usage sampling unavailable" in out

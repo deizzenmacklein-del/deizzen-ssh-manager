@@ -10,8 +10,11 @@ import pytest
 from deizzen.accounts import AccountRepository, SshAccountMapRepository
 from deizzen.database import Database
 from deizzen.errors import AccountExistsError, AccountNotFoundError, InvalidTransitionError
-from deizzen.models import AccountStatus, Protocol, SshAccountLink
+from deizzen.models import QUOTA_SUSPEND_REASON, AccountStatus, Protocol, SshAccountLink
 from deizzen.timeutil import utcnow
+
+# Timestamps are stored without microseconds, so the fixture has none either.
+NOW = utcnow().replace(microsecond=0)
 
 
 def test_add_and_read_back(tmp_path: Path) -> None:
@@ -182,3 +185,69 @@ def test_ssh_map_round_trip(tmp_path: Path) -> None:
         # unchanged fields survive a targeted update
         assert updated.linux_uid == 1001
         assert updated.home_dir == "/home/alice"
+
+
+# --------------------------------------------------------------------------- #
+# Usage counters and quotas
+# --------------------------------------------------------------------------- #
+
+
+def test_add_usage_keeps_the_total_equal_to_both_directions(database: Database) -> None:
+    with database.session() as connection:
+        repository = AccountRepository(connection)
+        account = repository.add("alice", NOW)
+        repository.add_usage(account.id, 300, 100, NOW)
+        repository.add_usage(account.id, 200, 50, NOW)
+        stored = repository.require("alice")
+    assert stored.used_down_bytes == 500
+    assert stored.used_up_bytes == 150
+    assert stored.used_bytes == 650
+    assert stored.usage_sampled_at is not None
+
+
+def test_reset_usage_clears_the_counters_and_remembers_when(database: Database) -> None:
+    with database.session() as connection:
+        repository = AccountRepository(connection)
+        account = repository.add("alice", NOW)
+        repository.add_usage(account.id, 1000, 0, NOW)
+        repository.reset_usage(account.id, NOW)
+        stored = repository.require("alice")
+    assert stored.used_bytes == 0
+    assert stored.usage_reset_at == NOW
+
+
+def test_set_quota_updates_only_the_quota(database: Database) -> None:
+    with database.session() as connection:
+        repository = AccountRepository(connection)
+        account = repository.add("alice", NOW, quota_bytes=1024)
+        repository.set_quota(account.id, 4096)
+        stored = repository.require("alice")
+        repository.set_quota(account.id, None)
+        unlimited = repository.require("alice")
+    assert stored.quota_bytes == 4096
+    assert unlimited.quota_bytes is None
+
+
+def test_suspension_reason_is_stored_and_read_back(database: Database) -> None:
+    with database.session() as connection:
+        repository = AccountRepository(connection)
+        account = repository.add("alice", NOW)
+        repository.set_suspended_reason(account.id, QUOTA_SUSPEND_REASON)
+        suspended = repository.require("alice")
+        repository.set_suspended_reason(account.id, "")
+        cleared = repository.require("alice")
+    assert suspended.suspended_for_quota
+    assert not cleared.suspended_for_quota
+
+
+def test_uid_map_lists_managed_accounts_only(database: Database) -> None:
+    with database.session() as connection:
+        repository = AccountRepository(connection)
+        links = SshAccountMapRepository(connection)
+        alice = repository.add("alice", NOW)
+        links.upsert(SshAccountLink(account_id=alice.id, linux_uid=1001))
+        bob = repository.add("bob", NOW)
+        links.upsert(SshAccountLink(account_id=bob.id, linux_uid=1002))
+        repository.set_status(bob.id, AccountStatus.DELETED)
+        mapping = links.by_uid()
+    assert {uid: entry.username for uid, entry in mapping.items()} == {1001: "alice"}

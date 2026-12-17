@@ -471,3 +471,101 @@ def test_limits_command_lists_and_changes_an_account(
     assert code == 0
     assert "unlimited" in out
     assert "alice" not in (installation / "limits.d" / "deizzen.conf").read_text()
+
+
+# --------------------------------------------------------------------------- #
+# Usage and quotas
+# --------------------------------------------------------------------------- #
+
+
+def make_account(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, quota: str = "1G"
+) -> None:
+    """Create one account through the CLI, against the simulated host."""
+    monkeypatch.setattr("sys.stdin", io.StringIO("correct-horse-battery\n"))
+    code, _, err = run(
+        capsys, "create", "ssh", "-u", "alice", "-e", "30d", "--quota", quota, "--password-stdin"
+    )
+    assert code == 0, err
+
+
+def test_usage_show_without_accounts(
+    installation: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = run(capsys, "usage")
+    assert code == 0
+    assert "SERVER BANDWIDTH" in out
+    assert "ACCOUNT BANDWIDTH" in out
+
+
+def test_usage_show_for_one_account(
+    installation: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_account(capsys, monkeypatch)
+    code, out, _ = run(capsys, "usage", "show", "alice")
+    assert code == 0
+    assert "USAGE - ALICE" in out
+
+
+def test_usage_set_changes_the_quota(
+    installation: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_account(capsys, monkeypatch)
+    code, out, err = run(capsys, "usage", "set", "alice", "5G")
+    assert code == 0, err
+    assert "quota 5.0 GiB" in out
+
+    code, out, err = run(capsys, "usage", "set", "alice", "0")
+    assert code == 0, err
+    assert "quota unlimited" in out
+
+
+def test_usage_set_rejects_a_bad_quota(
+    installation: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_account(capsys, monkeypatch)
+    code, _, err = run(capsys, "usage", "set", "alice", "10 bananas")
+    assert code == 1
+    assert "unknown quota unit" in err
+
+
+def test_usage_reset_asks_for_confirmation(
+    installation: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_account(capsys, monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    code, out, _ = run(capsys, "usage", "reset", "alice")
+    assert code == 1
+    assert "cancelled" in out
+
+
+def test_usage_reset_with_yes_clears_the_counters(
+    installation: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_account(capsys, monkeypatch)
+    code, out, err = run(capsys, "usage", "reset", "alice", "--yes")
+    assert code == 0, err
+    assert "quota usage cleared" in out
+
+
+def test_usage_sample_reports_the_measurement_state(
+    installation: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_account(capsys, monkeypatch)
+    code, out, _ = run(capsys, "usage", "sample", "--no-enforce")
+    assert code == 0
+    # The simulated host has no sockets, so the sample records zero and says so.
+    assert "Usage sample" in out
+
+
+def test_usage_sample_says_why_it_cannot_measure(
+    installation: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    host: FakeHost,
+) -> None:
+    make_account(capsys, monkeypatch)
+    host.ss_missing = True
+    code, out, _ = run(capsys, "usage", "sample")
+    assert code == 0
+    assert "Usage sampling unavailable" in out

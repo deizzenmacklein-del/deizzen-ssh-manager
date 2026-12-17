@@ -29,6 +29,12 @@ from .validation import validate_password, validate_username
 LOGIN_SHELL = "/bin/bash"
 NON_LOGIN_SHELL = "/usr/sbin/nologin"
 MAX_INCLUDE_DEPTH = 5
+PROC_ROOT = Path("/proc")
+
+#: Process names that own an SSH login session. OpenSSH 9.7 and older run the
+#: connection inside ``sshd``; 9.8 and later use a separate ``sshd-session``
+#: binary, so both spellings are accepted.
+SSH_SESSION_PROCESS_NAMES = frozenset({"sshd", "sshd-session"})
 
 log = get_logger("ssh_manager")
 
@@ -64,6 +70,61 @@ def passwd_lookup(name: str) -> LinuxUser | None:
         home=entry.pw_dir,
         shell=entry.pw_shell,
     )
+
+
+@dataclass(frozen=True)
+class SessionProcess:
+    """One running SSH session process, as the kernel reports it."""
+
+    pid: int
+    name: str
+    uid: int
+
+
+def read_session_process(pid: int, proc_root: Path = PROC_ROOT) -> SessionProcess | None:
+    """Read the name and real uid of one process from ``/proc``."""
+    try:
+        text = (proc_root / str(pid) / "status").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    uid: int | None = None
+    name = ""
+    for raw in text.splitlines():
+        if raw.startswith("Uid:"):
+            fields = raw.split()
+            if len(fields) > 1 and fields[1].isdigit():
+                uid = int(fields[1])
+        elif raw.startswith("Name:"):
+            name = raw.partition(":")[2].strip()
+        if uid is not None and name:
+            break
+    if uid is None:
+        return None
+    return SessionProcess(pid=pid, name=name, uid=uid)
+
+
+def session_processes(uid: int, proc_root: Path = PROC_ROOT) -> tuple[SessionProcess, ...]:
+    """SSH session processes owned by one uid.
+
+    Used to end an already authenticated login, which locking the password
+    cannot do. Both the uid and the process name have to match, so a process
+    that merely belongs to the account (a shell, a daemon) is never signalled.
+    """
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return ()
+    found: list[SessionProcess] = []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        process = read_session_process(int(entry.name), proc_root)
+        if process is None or process.uid != uid:
+            continue
+        if process.name not in SSH_SESSION_PROCESS_NAMES:
+            continue
+        found.append(process)
+    return tuple(found)
 
 
 # --------------------------------------------------------------------------- #
@@ -186,11 +247,13 @@ class LinuxAccountBackend:
         lookup: LookupFn = passwd_lookup,
         login_shell: str = LOGIN_SHELL,
         non_login_shell: str = NON_LOGIN_SHELL,
+        proc_root: Path = PROC_ROOT,
     ) -> None:
         self._runner = runner
         self._lookup = lookup
         self._login_shell = login_shell
         self._non_login_shell = non_login_shell
+        self._proc_root = proc_root
 
     # -- reads ------------------------------------------------------------- #
 
@@ -303,6 +366,32 @@ class LinuxAccountBackend:
         )
         result.raise_for_failure()
         return parse_chage_expiry(result.stdout)
+
+    def terminate_sessions(self, username: str) -> tuple[int, ...]:
+        """End the account's open login sessions now.
+
+        Locking the password stops the *next* login; a session that is already
+        authenticated keeps running. Quota enforcement has to stop the traffic
+        that is flowing right now, so the session processes are signalled after
+        the account is locked. Only processes whose uid matches this account and
+        whose name is an SSH session process are killed.
+        """
+        user = self.get(username)
+        if user is None:
+            return ()
+        processes = session_processes(user.uid, self._proc_root)
+        if not processes:
+            return ()
+        pids = tuple(process.pid for process in processes)
+        self._run(
+            Command.of(
+                "kill",
+                "-TERM",
+                *(str(pid) for pid in pids),
+                description=f"end {len(pids)} open session(s)",
+            )
+        )
+        return pids
 
     # -- helpers ----------------------------------------------------------- #
 

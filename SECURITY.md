@@ -34,7 +34,8 @@ Do not include passwords, keys or host details in a public report.
 * Usernames are validated against a strict lowercase pattern, a reserved-name
   list and the 32 character `useradd` limit before any command runs.
 * Only a fixed set of commands is used: `useradd`, `usermod`, `userdel`,
-  `chage`, `chpasswd`, plus read-only `ip`, `systemctl` and `who`.
+  `chage`, `chpasswd`, `kill -TERM` for a quota lock, plus read-only `ip`,
+  `systemctl`, `who` and `ss`.
 * `deizzen.run.SubprocessRunner` is the only place that starts a process.
 * Login limits are written to one marked block in
   `/etc/security/limits.d/deizzen.conf`. The file is replaced atomically with
@@ -65,13 +66,17 @@ The dashboard and the report screens are read-only, and every source is named:
 * `ip` for the host's own addresses - no external service is contacted, so no
   address, hostname or identifier ever leaves the machine;
 * `systemctl is-active` / `is-failed` / `list-unit-files` for service state;
-* `who` for authenticated logins.
+* `who` for authenticated logins;
+* `ss -H -t -n -p -i` for per-connection byte counters, and
+  `/proc/<pid>/status` for the owning process's name and uid.
 
-The only write a dashboard render performs is a traffic sample: the interface
-counters are stored in `traffic_counters` and the increase is added to
-`traffic_daily`. It contains byte counts per interface and day, never traffic
-content, addresses or users. Per-account traffic is not measured, so no
-per-account figure can leak.
+The writes a dashboard render performs are traffic samples: interface counters
+go to `traffic_counters` and the increase to `traffic_daily`, while the
+per-connection counters go to `usage_sockets` and the increase to `usage_daily`.
+Both contain byte counts per interface or account and day, never traffic content,
+addresses or protocol payloads. Reading the sockets of *other* users requires
+root; without it DEIZZEN reports the measurement as unavailable rather than
+guessing.
 
 ## Data protection
 
@@ -105,6 +110,29 @@ layer. The consequences are part of the policy, not a bug:
   chain is missing the module, the operation is refused and the console shows
   the exact line to add after a backup.
 
+## Bandwidth measurement and quota enforcement
+
+* Measurement is read-only: one `ss` invocation and reads of `/proc`. Nothing is
+  captured, no packet contents are inspected, and no firewall rule is added.
+* Attribution uses kernel facts (the uid that owns the sshd session process), not
+  a username parsed from a log line, so a crafted log entry cannot move traffic
+  from one account to another.
+* Only connections on the SSH service port, owned by an `sshd` session process,
+  are counted. The account's other processes are not.
+* A quota lock needs root. It runs the same revocation as a manual suspension
+  (locked password, non-login shell) and then signals the account's open
+  sessions. It signals **only** processes whose real uid is that account's and
+  whose name is an SSH session process, so no other account or service is
+  touched. The action is audited as `ssh.quota_suspend` and is idempotent.
+* An account whose usage cannot be measured (`UNKNOWN`) is never locked, and an
+  unlimited account is never restricted.
+* `usage reset` clears only the counters that count against the quota; the daily
+  usage history is not deleted, so a reset cannot hide consumption.
+* The quota is enforced at sampling time. This is a sampling mechanism, not a
+  per-packet shaper: an SSH session can overshoot by the traffic of one sampling
+  interval, and `docs/BANDWIDTH_ACCOUNTING.md` states that instead of promising a
+  byte-exact ceiling.
+
 ## Audit trail
 
 Every administrative action writes a row to `audit_events` and a JSON line to
@@ -115,10 +143,10 @@ not erase the record of what happened.
 
 These are real and must be closed before the affected feature is advertised:
 
-1. **Ubuntu 22.04 and 24.04 are still unverified.** The Linux account
-   lifecycle has been exercised on a real host, but that host was not Ubuntu
-   (see `docs/REQUIREMENTS_MAP.md`). Account creation, expiry and deletion must
-   be re-verified on both target releases before the first production use.
+1. **A booted Ubuntu host is unverified.** The account lifecycle, PAM login
+   limits, bandwidth measurement and quota locking were run inside real Ubuntu
+   22.04.5 and 24.04.5 root filesystems, but without systemd. Service control,
+   timers and reboot recovery still have to be proven on a disposable VPS.
 2. **No authentication.** The interface is a local terminal command wrapped in
    `sudo`. There is no administrator login, role or permission model, so anyone
    able to run `deizzen` with `sudo` can manage accounts. Access control is
@@ -130,13 +158,16 @@ These are real and must be closed before the affected feature is advertised:
    account and the `sudoers` rule are documented, not enforced by tooling.
 5. **No rate limiting or lockout protection** for repeated failed commands; this
    becomes relevant when the interface stops being a local CLI.
-6. **Quotas are stored, not enforced.** Only server-wide traffic is measured, so
-   a per-account quota is metadata today, not a limit, and the UI says so.
-   Connection limits are separate and are enforced through PAM.
-7. **Live PAM enforcement is unverified.** The limits file is written and read
-   back, and the PAM chain is checked, but no real SSH login was blocked by it in
-   the development environment (no sshd/systemd PAM session). Verify on the
-   target Ubuntu host before relying on it.
+6. **Quotas are sampled, not shaped.** Per-account usage is measured from the
+   kernel's connection counters at sampling time, so enforcement stops an account
+   only when the sweep sees the overshoot. There is no per-packet rate limiter and
+   no byte-exact ceiling; `docs/BANDWIDTH_ACCOUNTING.md` states the accuracy.
+   Per-account measurement exists for SSH only - Trojan, VLESS and VMess need the
+   Xray statistics API and are reported as not measured.
+7. **Live PAM enforcement is proven on the hosts that were tested, not on a
+   booted Ubuntu server.** Real `sshd` logins were refused by a stored limit on
+   Ubuntu 22.04.5, Ubuntu 24.04.5 and Amazon Linux 2023; a systemd-booted Ubuntu
+   VPS was not available. Re-check with `deizzen limits` after installation.
 8. **No connection formats are client-tested.** The quick field and payloads are
    documented in `docs/CLIENT_COMPATIBILITY.md` as unverified. The SSH-WebSocket
    relay does not exist yet.

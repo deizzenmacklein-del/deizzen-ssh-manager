@@ -70,6 +70,9 @@ SSH_MENU: tuple[MenuOption, ...] = (
     MenuOption("11", "ACCOUNT HISTORY", "ssh.history"),
     MenuOption("12", "ACCOUNT DETAILS", "ssh.detail"),
     MenuOption("13", "CHANGE PASSWORD", "ssh.password"),
+    MenuOption("14", "ACCOUNT USAGE", "ssh.usage", "Measured traffic and daily history"),
+    MenuOption("15", "CHANGE QUOTA", "ssh.quota", "Set or remove a bandwidth quota"),
+    MenuOption("16", "RESET USAGE", "ssh.reset", "Clear the quota counters, keep the history"),
     BACK,
 )
 

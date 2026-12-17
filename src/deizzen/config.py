@@ -37,6 +37,9 @@ ALLOWED_KEYS = frozenset(
         "limits_file",
         "pam_dir",
         "utmp_file",
+        "quota_warn_percent",
+        "quota_alert_percent",
+        "quota_enforcement",
     }
 )
 
@@ -56,6 +59,13 @@ class Config:
     environment: str = "lab"
     dry_run: bool = False
     database_path: Path | None = None
+    #: Quota warning thresholds, as a percentage of the configured quota. The
+    #: first is the point where an account is flagged, the second is the alert.
+    quota_warn_percent: int = 80
+    quota_alert_percent: int = 90
+    #: Whether an exhausted quota locks the account. Measurement still happens
+    #: when this is off; only the host change is skipped.
+    quota_enforcement: bool = True
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -123,8 +133,13 @@ class Config:
             environment=_environment(raw.get("environment")),
             dry_run=_boolean(raw.get("dry_run"), "dry_run"),
             database_path=_optional_path(raw.get("database_path"), "database_path"),
+            quota_warn_percent=_percent(raw.get("quota_warn_percent"), "quota_warn_percent", 80),
+            quota_alert_percent=_percent(raw.get("quota_alert_percent"), "quota_alert_percent", 90),
+            quota_enforcement=_boolean(raw.get("quota_enforcement"), "quota_enforcement", True),
             warnings=tuple(warnings),
         )
+        if config.quota_warn_percent >= config.quota_alert_percent:
+            raise ConfigError("quota_warn_percent must be lower than quota_alert_percent")
         override = paths.database_override(env)
         if override is not None:
             config = replace(config, database_path=override)
@@ -161,6 +176,9 @@ class Config:
             "limits_file": str(self.paths.limits_file),
             "pam_dir": str(self.paths.pam_dir),
             "utmp_file": str(self.paths.utmp_file),
+            "quota_warn_percent": self.quota_warn_percent,
+            "quota_alert_percent": self.quota_alert_percent,
+            "quota_enforcement": self.quota_enforcement,
         }
 
 
@@ -207,11 +225,21 @@ def _environment(value: Any) -> str:
     return value
 
 
-def _boolean(value: Any, key: str) -> bool:
+def _boolean(value: Any, key: str, default: bool = False) -> bool:
     if value in (None, ""):
-        return False
+        return default
     if not isinstance(value, bool):
         raise ConfigError(f"{key} must be true or false")
+    return value
+
+
+def _percent(value: Any, key: str, default: int) -> int:
+    if value in (None, ""):
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"{key} must be a whole percentage between 1 and 99")
+    if not 1 <= value <= 99:
+        raise ConfigError(f"{key} must be between 1 and 99 percent")
     return value
 
 

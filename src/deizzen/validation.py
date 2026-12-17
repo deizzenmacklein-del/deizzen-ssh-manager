@@ -223,6 +223,19 @@ def parse_quota(value: str) -> int | None:
     return total
 
 
+def parse_quota_input(value: str) -> int | None:
+    """A quota as an administrator types it into a form.
+
+    The account form says ``0`` means unlimited, so that spelling is accepted at
+    this boundary. :func:`parse_quota` stays strict for everything else, so a
+    value that means "no allowance at all" can never reach the database.
+    """
+    text = (value or "").strip().lower().replace(" ", "")
+    if text in {"0", "0b", "0k", "0m", "0g", "0t"}:
+        return None
+    return parse_quota(value)
+
+
 def parse_connections(value: str | int | None) -> int | None:
     """Parse a simultaneous-login limit; ``None`` means unlimited.
 
@@ -306,7 +319,7 @@ class AccountRequest:
             username=name,
             password=password,
             expires_on=expires_on,
-            quota_bytes=parse_quota(quota),
+            quota_bytes=parse_quota_input(quota),
             notes=notes.strip(),
             max_connections=parse_connections(max_connections),
         )

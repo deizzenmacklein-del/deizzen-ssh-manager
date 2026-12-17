@@ -39,7 +39,11 @@ def build_service(
     dry_run: bool = False,
     runner: CommandRunner | None = None,
     limit_store: LoginLimitStore | None = None,
+    proc_root: Path | None = None,
 ) -> SshAccountService:
+    arguments: dict[str, object] = {}
+    if proc_root is not None:
+        arguments["proc_root"] = proc_root
     return SshAccountService(
         config=config,
         database=database,
@@ -49,6 +53,7 @@ def build_service(
         clock=lambda: FIXED_NOW,
         dry_run=dry_run,
         limit_store=limit_store,
+        **arguments,  # type: ignore[arg-type]
     )
 
 
@@ -623,3 +628,187 @@ def test_create_without_a_limit_clears_a_stale_entry(
     service.create(make_request())
 
     assert limits.get("alice") is None
+
+
+# --------------------------------------------------------------------------- #
+# Bandwidth quotas and measured usage
+# --------------------------------------------------------------------------- #
+
+
+def fake_proc(tmp_path: Path, processes: dict[int, tuple[str, int]]) -> Path:
+    """A /proc lookalike holding the process identities a test needs."""
+    root = tmp_path / "proc"
+    root.mkdir(parents=True, exist_ok=True)
+    for pid, (name, uid) in processes.items():
+        directory = root / str(pid)
+        directory.mkdir()
+        (directory / "status").write_text(
+            f"Name:\t{name}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n", encoding="utf-8"
+        )
+    return root
+
+
+def test_suspend_for_quota_locks_the_account_and_ends_its_sessions(
+    config: Config, database: Database, fake_host: FakeHost, tmp_path: Path
+) -> None:
+    proc = fake_proc(
+        tmp_path,
+        {
+            900: ("sshd", 1001),  # the session process of alice
+            901: ("bash", 1001),  # alice's shell: not an SSH session process
+            902: ("sshd", 1002),  # somebody else's session
+        },
+    )
+    service = build_service(config, database, fake_host, proc_root=proc)
+    service.create(make_request(quota="1G"))
+
+    account = service.suspend_for_quota("alice", "quota exhausted: 1.0 GiB of 1.0 GiB used")
+
+    assert account.status is AccountStatus.SUSPENDED
+    assert account.suspended_reason == "quota"
+    assert account.suspended_for_quota
+    assert fake_host.users["alice"].locked
+    assert fake_host.users["alice"].shell != "/bin/bash"
+    kills = [command for command in fake_host.commands if command.argv[0] == "kill"]
+    assert len(kills) == 1
+    assert kills[0].argv == ("kill", "-TERM", "900")
+    with database.session() as connection:
+        events = connection.execute("SELECT action, outcome FROM audit_events").fetchall()
+        operation = connection.execute(
+            "SELECT detail FROM operations ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    assert ("ssh.quota_suspend", "success") in [(row["action"], row["outcome"]) for row in events]
+    assert "1 open session(s) ended" in operation["detail"]
+
+
+def test_a_quota_suspension_is_recorded_with_its_own_action(
+    config: Config, database: Database, fake_host: FakeHost, tmp_path: Path
+) -> None:
+    service = build_service(config, database, fake_host, proc_root=fake_proc(tmp_path, {}))
+    service.create(make_request())
+    service.suspend_for_quota("alice", "quota exhausted")
+    with database.session() as connection:
+        rows = connection.execute(
+            "SELECT action, detail, result FROM operations ORDER BY id"
+        ).fetchall()
+    assert rows[-1]["action"] == "quota_suspend"
+    assert rows[-1]["result"] == "succeeded"
+    assert "quota exhausted" in rows[-1]["detail"]
+
+
+def test_activate_clears_a_quota_suspension(
+    config: Config, database: Database, fake_host: FakeHost, tmp_path: Path
+) -> None:
+    service = build_service(config, database, fake_host, proc_root=fake_proc(tmp_path, {}))
+    service.create(make_request())
+    service.suspend_for_quota("alice", "quota exhausted")
+
+    account = service.activate("alice")
+
+    assert account.status is AccountStatus.ACTIVE
+    assert account.suspended_reason == ""
+    assert not account.suspended_for_quota
+
+
+def test_a_manual_suspension_has_no_reason(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request())
+    account = service.suspend("alice")
+    assert account.suspended_reason == ""
+    assert not account.suspended_for_quota
+
+
+def test_set_quota_changes_the_record_and_the_audit_trail(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request(quota="10G"))
+
+    account = service.set_quota("alice", 20 * 1024**3)
+
+    assert account.quota_bytes == 20 * 1024**3
+    with database.session() as connection:
+        rows = connection.execute(
+            "SELECT action FROM audit_events WHERE action = 'ssh.quota'"
+        ).fetchall()
+    assert len(rows) == 1
+
+
+def test_set_quota_to_unlimited(config: Config, database: Database, fake_host: FakeHost) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request(quota="10G"))
+    assert service.set_quota("alice", None).quota_bytes is None
+
+
+def test_dry_run_set_quota_changes_nothing(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request(quota="10G"))
+    from deizzen.run import DryRunRunner
+
+    dry = build_service(config, database, fake_host, dry_run=True, runner=DryRunRunner())
+    projected = dry.set_quota("alice", 999)
+    assert projected.quota_bytes == 999
+    assert service.get_account("alice").quota_bytes == 10 * 1024**3
+
+
+def test_reset_usage_zeroes_the_counters_and_keeps_history(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request(quota="10G"))
+    account = service.get_account("alice")
+    with database.session() as connection:
+        AccountRepository(connection).add_usage(account.id, 500, 100, FIXED_NOW)
+        connection.execute(
+            "INSERT INTO usage_daily (day, protocol, account_id, username, down_bytes, up_bytes) "
+            "VALUES ('2026-01-01', 'ssh', ?, 'alice', 500, 100)",
+            (account.id,),
+        )
+
+    reset = service.reset_usage("alice")
+
+    assert reset.used_bytes == 0
+    assert reset.used_down_bytes == 0
+    assert reset.used_up_bytes == 0
+    assert reset.usage_reset_at is not None
+    with database.session() as connection:
+        rows = connection.execute("SELECT down_bytes FROM usage_daily").fetchall()
+    assert int(rows[0]["down_bytes"]) == 500
+
+
+def test_quota_actions_refuse_a_deleted_account(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request())
+    service.delete("alice")
+    with pytest.raises(ValidationError, match="has been deleted"):
+        service.set_quota("alice", 1024)
+    with pytest.raises(ValidationError, match="has been deleted"):
+        service.reset_usage("alice")
+
+
+def test_a_failed_session_termination_does_not_hide_the_lock(
+    config: Config, database: Database, fake_host: FakeHost, tmp_path: Path
+) -> None:
+    """The account is already locked; a kill failure must be reported, not fatal."""
+    proc = fake_proc(tmp_path, {900: ("sshd", 1001)})
+    service = build_service(config, database, fake_host, proc_root=proc)
+    service.create(make_request())
+    fake_host.failing.add("kill")
+
+    account = service.suspend_for_quota("alice", "quota exhausted")
+
+    assert account.status is AccountStatus.SUSPENDED
+    assert account.suspended_for_quota
+    assert fake_host.users["alice"].shell != "/bin/bash"
+    with database.session() as connection:
+        operation = connection.execute(
+            "SELECT detail, result FROM operations ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    assert operation["result"] == "succeeded"
+    assert "could not be ended" in operation["detail"]

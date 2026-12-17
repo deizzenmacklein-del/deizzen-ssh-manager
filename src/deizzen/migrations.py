@@ -136,6 +136,72 @@ MIGRATIONS: tuple[Migration, ...] = (
             "CHECK (max_connections IS NULL OR max_connections > 0)",
         ),
     ),
+    Migration(
+        version=4,
+        name="account_traffic_usage",
+        statements=(
+            # Usage counted against the current quota period. ``reset usage``
+            # zeroes these; the immutable daily ledger below keeps the history.
+            "ALTER TABLE accounts ADD COLUMN used_down_bytes INTEGER NOT NULL DEFAULT 0 "
+            "CHECK (used_down_bytes >= 0)",
+            "ALTER TABLE accounts ADD COLUMN used_up_bytes INTEGER NOT NULL DEFAULT 0 "
+            "CHECK (used_up_bytes >= 0)",
+            "ALTER TABLE accounts ADD COLUMN usage_sampled_at TEXT",
+            "ALTER TABLE accounts ADD COLUMN usage_reset_at TEXT",
+            # Why an account is suspended, so a quota suspension can be told
+            # apart from one the administrator made by hand.
+            "ALTER TABLE accounts ADD COLUMN suspended_reason TEXT NOT NULL DEFAULT ''",
+            # Last byte counters seen per TCP connection. The next sample only
+            # counts the increase, which is what makes repeated collection safe.
+            """
+            CREATE TABLE usage_sockets (
+                protocol TEXT NOT NULL,
+                boot_id TEXT NOT NULL,
+                connection TEXT NOT NULL,
+                account_id INTEGER NOT NULL,
+                username TEXT NOT NULL,
+                down_bytes INTEGER NOT NULL DEFAULT 0
+                    CHECK (down_bytes >= 0),
+                up_bytes INTEGER NOT NULL DEFAULT 0
+                    CHECK (up_bytes >= 0),
+                first_sampled_at TEXT NOT NULL,
+                sampled_at TEXT NOT NULL,
+                PRIMARY KEY (protocol, boot_id, connection)
+            )
+            """,
+            # Immutable per-account ledger, one row per local day. It has no
+            # foreign key on purpose: deleting an account must not delete the
+            # traffic it used, and a reused username must not inherit it.
+            """
+            CREATE TABLE usage_daily (
+                day TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                account_id INTEGER NOT NULL,
+                username TEXT NOT NULL,
+                down_bytes INTEGER NOT NULL DEFAULT 0
+                    CHECK (down_bytes >= 0),
+                up_bytes INTEGER NOT NULL DEFAULT 0
+                    CHECK (up_bytes >= 0),
+                PRIMARY KEY (day, protocol, account_id)
+            )
+            """,
+            "CREATE INDEX usage_daily_account_idx ON usage_daily (account_id)",
+            # One row per collection run. The primary key is how a replayed
+            # measurement is rejected instead of counted twice.
+            """
+            CREATE TABLE usage_samples (
+                sample_key TEXT PRIMARY KEY,
+                sampled_at TEXT NOT NULL,
+                source TEXT NOT NULL,
+                connections INTEGER NOT NULL DEFAULT 0,
+                down_bytes INTEGER NOT NULL DEFAULT 0,
+                up_bytes INTEGER NOT NULL DEFAULT 0,
+                detail TEXT NOT NULL DEFAULT ''
+            )
+            """,
+            "CREATE INDEX usage_samples_sampled_idx ON usage_samples (sampled_at)",
+        ),
+    ),
 )
 
 

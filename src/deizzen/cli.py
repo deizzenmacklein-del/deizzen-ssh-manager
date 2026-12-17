@@ -21,6 +21,7 @@ from .commands import (
     account_detail,
     activate_ssh_account,
     change_ssh_password,
+    collect_usage,
     create_ssh_account,
     dashboard_text,
     delete_ssh_account,
@@ -35,11 +36,13 @@ from .commands import (
     recent_audit,
     recent_operations,
     renew_ssh_account,
+    reset_account_usage,
     run_expiry_sweep,
+    set_account_quota,
     set_connection_limit,
     suspend_ssh_account,
 )
-from .errors import DeizzenError
+from .errors import DeizzenError, ValidationError
 from .logsetup import configure_logging
 from .models import AccountStatus
 
@@ -149,6 +152,31 @@ def build_parser() -> argparse.ArgumentParser:
     domain_set_parser = domain_subparsers.add_parser("set", help="set the primary domain")
     domain_set_parser.add_argument("domain")
 
+    traffic_usage = subparsers.add_parser(
+        "usage", help="per-account bandwidth usage, sampling and quotas"
+    )
+    usage_subparsers = traffic_usage.add_subparsers(dest="action")
+    usage_show = usage_subparsers.add_parser(
+        "show", help="measured usage for every account, or for one account"
+    )
+    usage_show.add_argument("username", nargs="?")
+    usage_sample = usage_subparsers.add_parser(
+        "sample", help="take a usage sample and lock accounts over their quota"
+    )
+    usage_sample.add_argument(
+        "--no-enforce",
+        action="store_true",
+        help="only record the measurement; do not lock accounts over quota",
+    )
+    usage_set = usage_subparsers.add_parser("set", help="change one account's bandwidth quota")
+    usage_set.add_argument("username")
+    usage_set.add_argument("quota", help="quota such as 50G, or 'unlimited'")
+    usage_reset = usage_subparsers.add_parser(
+        "reset", help="clear one account's quota counters, keeping the history"
+    )
+    usage_reset.add_argument("username")
+    usage_reset.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+
     database = subparsers.add_parser("db", help="database maintenance")
     database_subparsers = database.add_subparsers(dest="action", required=True)
     database_subparsers.add_parser("migrate", help="apply pending schema migrations")
@@ -192,6 +220,49 @@ def _print_dry_run_notice(context: AppContext) -> None:
     print("DRY RUN: no change was made to the host or the database.")
     for command in context.service().last_commands:
         print(f"  would run: {command}")
+
+
+def _dispatch_usage(args: argparse.Namespace, context: AppContext) -> int:
+    action = args.action or "show"
+    if action == "show":
+        from .screens import account_usage_screen, bandwidth_screen
+
+        username = getattr(args, "username", None)
+        if username:
+            print(account_usage_screen(context, username, width=console.terminal_width()))
+        else:
+            print(bandwidth_screen(context, width=console.terminal_width()))
+        return EXIT_OK
+    if action == "sample":
+        print(collect_usage(context, enforce=not args.no_enforce).summary())
+        if context.dry_run:
+            _print_dry_run_notice(context)
+        return EXIT_OK
+    if action == "set":
+        account = set_account_quota(context, args.username, args.quota)
+        print(f"{account.username}: quota {account.quota_label}")
+        if account.status is AccountStatus.SUSPENDED:
+            print("The account is still suspended; run 'deizzen activate' to restore login.")
+        return EXIT_OK
+    if action == "reset":
+        if not context.dry_run and not args.yes:
+            try:
+                answer = input(
+                    f"Reset the bandwidth counters of {args.username}? "
+                    "The daily history is kept. [y/N] "
+                )
+            except EOFError:
+                print("deizzen: no confirmation available; re-run with --yes", file=sys.stderr)
+                return EXIT_ERROR
+            if answer.strip().lower() not in {"y", "yes"}:
+                print("cancelled")
+                return EXIT_ERROR
+        account = reset_account_usage(context, args.username)
+        print(f"{account.username}: quota usage cleared")
+        if account.status is AccountStatus.SUSPENDED:
+            print("The account is still suspended; run 'deizzen activate' to restore login.")
+        return EXIT_OK
+    raise ValidationError(f"unknown usage action {action!r}")
 
 
 def _dispatch(
@@ -320,6 +391,9 @@ def _dispatch(
         else:
             print(domain_set(context, args.domain))
         return EXIT_OK
+
+    if args.command == "usage":
+        return _dispatch_usage(args, context)
 
     if args.command == "db":
         print(migrate(context) if args.action == "migrate" else migration_status(context))

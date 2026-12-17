@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .accounts import AccountRepository, SshAccountMapRepository
@@ -33,11 +34,18 @@ from .errors import (
 )
 from .login_limits import LimitSupport, LoginLimitStore
 from .logsetup import get_logger
-from .models import Account, AccountStatus, Protocol, SshAccountLink, ensure_transition
+from .models import (
+    QUOTA_SUSPEND_REASON,
+    Account,
+    AccountStatus,
+    Protocol,
+    SshAccountLink,
+    ensure_transition,
+)
 from .run import CommandRunner, DryRunRunner, RecordingRunner
-from .ssh_manager import LinuxAccountBackend, LinuxUser, LookupFn, passwd_lookup
+from .ssh_manager import PROC_ROOT, LinuxAccountBackend, LinuxUser, LookupFn, passwd_lookup
 from .timeutil import utcnow
-from .validation import AccountRequest, validate_password, validate_username
+from .validation import AccountRequest, format_bytes, validate_password, validate_username
 
 log = get_logger("provisioning")
 
@@ -65,6 +73,7 @@ class SshAccountService:
         clock: Callable[[], datetime] = utcnow,
         dry_run: bool | None = None,
         limit_store: LoginLimitStore | None = None,
+        proc_root: Path = PROC_ROOT,
     ) -> None:
         self._config = config
         self._database = database
@@ -81,7 +90,7 @@ class SshAccountService:
         # runner: the commands are recorded instead of executed.
         effective_runner: CommandRunner = DryRunRunner() if self._dry_run else runner
         self._recorder = RecordingRunner(inner=effective_runner)
-        self._backend = LinuxAccountBackend(self._recorder, lookup=lookup)
+        self._backend = LinuxAccountBackend(self._recorder, lookup=lookup, proc_root=proc_root)
 
     # -- reads ------------------------------------------------------------- #
 
@@ -203,7 +212,27 @@ class SshAccountService:
     def suspend(self, username: str) -> Account:
         """Disable an account on operator request."""
         return self._revoke(
-            username, action="suspend", target=AccountStatus.SUSPENDED, detail="login disabled"
+            username,
+            action="suspend",
+            target=AccountStatus.SUSPENDED,
+            detail="login disabled",
+            reason="",
+        )
+
+    def suspend_for_quota(self, username: str, detail: str) -> Account:
+        """Lock an account whose measured usage reached its quota.
+
+        The password and shell change stop the next login; the open sessions are
+        terminated as well, because an authenticated session keeps transferring
+        traffic through the locked account.
+        """
+        return self._revoke(
+            username,
+            action="quota_suspend",
+            target=AccountStatus.SUSPENDED,
+            detail=detail,
+            reason=QUOTA_SUSPEND_REASON,
+            terminate_sessions=True,
         )
 
     def expire(self, username: str) -> Account:
@@ -213,6 +242,7 @@ class SshAccountService:
             action="expire",
             target=AccountStatus.EXPIRED,
             detail="access revoked after expiry",
+            reason="",
         )
 
     def activate(self, username: str) -> Account:
@@ -229,7 +259,9 @@ class SshAccountService:
             self._record_dry_run(operation_id, username, "activate")
             return account
         with self._database.session() as connection:
-            AccountRepository(connection).set_status(account.id, AccountStatus.ACTIVE)
+            repository = AccountRepository(connection)
+            repository.set_status(account.id, AccountStatus.ACTIVE)
+            repository.set_suspended_reason(account.id, "")
             SshAccountMapRepository(connection).set_shell(
                 account.id, self._backend.current_shell(username)
             )
@@ -260,6 +292,7 @@ class SshAccountService:
             repository = AccountRepository(connection)
             repository.set_expiry(account.id, expires_on)
             repository.set_status(account.id, AccountStatus.ACTIVE)
+            repository.set_suspended_reason(account.id, "")
             SshAccountMapRepository(connection).set_expiry(account.id, expires_on)
         self._succeed(operation_id, username, "renew", f"expires {expires_on or 'never'}")
         return self.get_account(username)
@@ -347,8 +380,60 @@ class SshAccountService:
         self._succeed(operation_id, username, "connection_limit", detail)
         return self.get_account(username)
 
-    # -- internals --------------------------------------------------------- #
+    def set_quota(self, username: str, quota_bytes: int | None) -> Account:
+        """Change the stored bandwidth quota.
 
+        Only the record changes: the quota is enforced by the measurement sweep,
+        not by a host setting, so an exhausted account stays locked until it is
+        activated again. That keeps a quota change from silently restoring access.
+        """
+        account = self.get_account(username)
+        if account.status is AccountStatus.DELETED:
+            raise ValidationError(f"account {username!r} has been deleted")
+        operation_id = self._start_operation(username, "quota", account.id)
+        if self._dry_run:
+            self._record_dry_run(operation_id, username, "quota")
+            return replace(account, quota_bytes=quota_bytes)
+        try:
+            with self._database.session() as connection:
+                AccountRepository(connection).set_quota(account.id, quota_bytes)
+        except Exception as exc:
+            self._fail(operation_id, username, "quota", f"database write failed: {exc}")
+            raise
+        detail = (
+            "unlimited"
+            if quota_bytes is None
+            else f"{format_bytes(quota_bytes)} from "
+            f"{format_bytes(account.quota_bytes) if account.quota_bytes else 'unlimited'}"
+        )
+        self._succeed(operation_id, username, "quota", detail)
+        return self.get_account(username)
+
+    def reset_usage(self, username: str) -> Account:
+        """Zero the quota counters of one account. The ledger keeps the history."""
+        account = self.get_account(username)
+        if account.status is AccountStatus.DELETED:
+            raise ValidationError(f"account {username!r} has been deleted")
+        operation_id = self._start_operation(username, "usage_reset", account.id)
+        if self._dry_run:
+            self._record_dry_run(operation_id, username, "usage_reset")
+            return replace(account, used_bytes=0, used_down_bytes=0, used_up_bytes=0)
+        try:
+            with self._database.session() as connection:
+                AccountRepository(connection).reset_usage(account.id, self._clock())
+        except Exception as exc:
+            self._fail(operation_id, username, "usage_reset", f"database write failed: {exc}")
+            raise
+        self._succeed(
+            operation_id,
+            username,
+            "usage_reset",
+            f"{format_bytes(account.used_bytes)} of quota usage cleared; "
+            "the daily usage history is unchanged",
+        )
+        return self.get_account(username)
+
+    # -- internals --------------------------------------------------------- #
     def _require_limit_support(self) -> None:
         support = self._limits.support()
         if support.enforced:
@@ -401,18 +486,38 @@ class SshAccountService:
         except DeizzenError as exc:
             log.error("manual cleanup required for %s: %s", username, exc)
 
-    def _revoke(self, username: str, action: str, target: AccountStatus, detail: str) -> Account:
+    def _revoke(
+        self,
+        username: str,
+        action: str,
+        target: AccountStatus,
+        detail: str,
+        reason: str = "",
+        terminate_sessions: bool = False,
+    ) -> Account:
         """Lock the Linux account and record the status change.
 
-        Used by both ``suspend`` and ``expire``: the host side is identical, only
-        the recorded DEIZZEN status differs.
+        Used by ``suspend``, ``expire`` and the quota sweep: the host side is
+        identical, only the recorded DEIZZEN status and reason differ.
         """
         account = self.get_account(username)
         ensure_transition(account.status, target)
         operation_id = self._start_operation(username, action, account.id)
+        ended = 0
+        session_error = ""
         try:
             self._backend.suspend(username)
             self._verify_shell(username, expect_login=False)
+            if terminate_sessions:
+                # Ending the open sessions is a second step, not the revocation
+                # itself: if it fails the account is still locked, so the status
+                # change is recorded and the failure is reported in the detail
+                # instead of leaving the record out of step with the host.
+                try:
+                    ended = len(self._backend.terminate_sessions(username))
+                except DeizzenError as exc:
+                    session_error = str(exc)
+                    log.error("could not end the open sessions of %s: %s", username, session_error)
         except DeizzenError as exc:
             self._fail(operation_id, username, action, str(exc))
             raise
@@ -420,10 +525,16 @@ class SshAccountService:
             self._record_dry_run(operation_id, username, action)
             return account
         with self._database.session() as connection:
-            AccountRepository(connection).set_status(account.id, target)
+            repository = AccountRepository(connection)
+            repository.set_status(account.id, target)
+            repository.set_suspended_reason(account.id, reason)
             SshAccountMapRepository(connection).set_shell(
                 account.id, self._backend.current_shell(username)
             )
+        if ended:
+            detail = f"{detail}; {ended} open session(s) ended"
+        if session_error:
+            detail = f"{detail}; open sessions could not be ended: {session_error}"
         self._succeed(operation_id, username, action, detail)
         return self.get_account(username)
 

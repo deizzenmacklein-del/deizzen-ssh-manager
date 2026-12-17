@@ -40,6 +40,10 @@ class FakeHost:
     commands: list[Command] = field(default_factory=list)
     failing: set[str] = field(default_factory=set)
     next_uid: int = 1001
+    #: Canned ``ss -H -t -n -p -i`` output; empty means "nothing is connected".
+    ss_output: str = ""
+    #: Set to make ``ss`` fail, as it would for a missing iproute2 package.
+    ss_missing: bool = False
 
     # -- runner interface -------------------------------------------------- #
 
@@ -54,6 +58,8 @@ class FakeHost:
             "usermod": self._usermod,
             "chage": self._chage,
             "userdel": self._userdel,
+            "ss": self._ss,
+            "kill": self._kill,
         }
         handler = handlers.get(binary)
         if handler is None:
@@ -139,6 +145,14 @@ class FakeHost:
             )
         value = argv[argv.index("--expiredate") + 1]
         user.expires_on = None if value == "-1" else value
+        return CommandResult(command=command, returncode=0)
+
+    def _ss(self, command: Command) -> CommandResult:
+        if self.ss_missing:
+            return CommandResult(command=command, returncode=127, stderr="ss: not found")
+        return CommandResult(command=command, returncode=0, stdout=self.ss_output)
+
+    def _kill(self, command: Command) -> CommandResult:
         return CommandResult(command=command, returncode=0)
 
     def _userdel(self, command: Command) -> CommandResult:

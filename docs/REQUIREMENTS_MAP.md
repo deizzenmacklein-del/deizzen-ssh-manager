@@ -21,21 +21,25 @@ row names the check that was run.
 | Item | Fact |
 | --- | --- |
 | Machine used for real-host testing | **Amazon Linux 2023** (kernel 6.18) and real **Ubuntu 22.04.5** / **24.04.5** root filesystems from the official Ubuntu base images |
-| Interpreter | Python 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5), 3.10.22 and 3.12.16 (development) |
+| Interpreter | Python 3.10.12 (Ubuntu 22.04.5) and 3.12.3 (Ubuntu 24.04.5); both were used for the whole test suite, the lint/type checks and the real-host runs |
 | Real host, exercised with root | `useradd`, `chpasswd`, `chage`, `usermod`, `userdel` through DEIZZEN: create, renew, suspend, activate, password change, connection-limit write/remove, expiry revocation, delete |
 | Login limit enforcement | Real `sshd` + `pam_limits` on all three hosts: limit 1 refused the second login (`There were too many logins for '<user>'`, exit 254), limit 2 refused the third, removal let it through. A host without `/run/utmp` enforces nothing, so DEIZZEN refuses to store a limit there |
 | Client connection formats | Checked against published HTTP Custom guides; **no Android client was driven** |
+| Per-account bandwidth | Measured on a real Ubuntu 22.04.5 root filesystem with a real `sshd` and a real SSH client: 4 MiB transferred, `bytes_acked:5681942` stored as `5681942` down and `5929` up; a second sample 3 s later added `0 B`; the host's unrelated connections at that moment (7 in the sample) were excluded |
+| Quota enforcement | Same host: quota 1 MiB, sample -> `1 suspended`; shell `/usr/sbin/nologin`, password locked, both open sessions terminated, next login refused (`Permission denied`, exit 5); raising the quota plus `activate` restored login |
 | Real host, verified independently | `getent passwd`, `getent shadow`, `chage --list` after every step; `/home/<user>` gone after delete |
 | Simulated | systemd unit states and the simulated host used by the test suite. The Ubuntu runs are userspace-only: no systemd, so service start/stop, timers and reboot recovery are unverified |
-| Ubuntu 22.04 / 24.04 LTS | **Tested** (22.04.5, 24.04.5 userspaces): full suite on the distro Python, `deizzen diagnose`, account lifecycle, live PAM-enforced login |
-| Ubuntu 22.04 LTS | **Not tested** |
+| Ubuntu 22.04 / 24.04 LTS | **Tested** (22.04.5, 24.04.5 userspaces): full suite on the distro Python, `deizzen diagnose`, account lifecycle, live PAM-enforced login, real bandwidth measurement and a live quota lock |
+| Ubuntu 22.04 LTS specifically for bandwidth | **Tested**: the bandwidth and quota verification ran inside 22.04.5 with its own `iproute2` 5.15, whose `ss` output is the one the parser is tested against |
+| What is still not Ubuntu | a booted Ubuntu host: services, timers, reboot recovery |
 | Browser QA | Not applicable: the interface is a terminal application |
 
-The previous report claimed a real Linux lifecycle test *and* said Ubuntu was
-unavailable. Both statements were true but were not explained: the lifecycle ran
-on the sandbox above, not on Ubuntu. DEIZZEN therefore has proven Linux account
-automation and **unproven Ubuntu compatibility**. `deizzen diagnose` reports any
-non-Ubuntu host as `WARN` for exactly this reason.
+The earlier discrepancy is resolved: the first lifecycle ran on the development
+sandbox, not on Ubuntu. Later phases ran the account lifecycle, PAM login limits,
+bandwidth measurement and a live quota lock inside real Ubuntu 22.04.5 and
+24.04.5 root filesystems, so userspace Ubuntu behaviour is proven. A booted
+Ubuntu host - services, timers, reboot recovery - is still unverified, and
+`deizzen diagnose` keeps reporting a non-Ubuntu host as `WARN` for that reason.
 
 ## §2 Supported protocols and default ports
 
@@ -82,12 +86,13 @@ non-Ubuntu host as `WARN` for exactly this reason.
 | Requirement | Status | Evidence |
 | --- | --- | --- |
 | Create / renew / suspend / activate / delete | `IMPLEMENTED AND VERIFIED` | Real host lifecycle, verified with `getent`/`chage` |
-| Account list with creation, expiry, status, quota, used, limit, online | `PARTIALLY IMPLEMENTED` | `screens.account_list_page` shows all columns; `Used` remains `not measured` because no per-account traffic source exists. Limit and online columns are real |
+| Account list with creation, expiry, status, quota, used, limit, online | `IMPLEMENTED AND VERIFIED` for SSH | `screens.account_list_page` shows every column; `Used` is the measured quota-period usage with its share of the quota. A protocol without a counter source still shows `not measured` |
 | Online accounts / devices | `IMPLEMENTED AND VERIFIED` | `reports.render_sessions` from `who` |
 | Expired accounts | `IMPLEMENTED AND VERIFIED` | Filter over the account records |
-| Bandwidth usage | `PARTIALLY IMPLEMENTED` | Server-wide measured; per-account `not measured` |
+| Bandwidth usage | `IMPLEMENTED AND VERIFIED` for SSH | Server-wide from interface counters, per-account from kernel per-connection counters; the bandwidth screen keeps them in separate panels |
 | Connection limits | `IMPLEMENTED AND VERIFIED` | `login_limits.py` writes PAM `maxlogins`; the limits screen compares the record with the host. Ubuntu 22.04/24.04 ship `session required pam_limits.so` in `/etc/pam.d/sshd`, and a real second login is refused while the limit is 1. It counts sessions with a terminal; see the limits screen and README |
-| Account history | `IMPLEMENTED AND VERIFIED` | `operations` and `audit_events` rendered by the log screen |
+| Account history | `IMPLEMENTED AND VERIFIED` | `operations` and `audit_events` rendered by the log screen, plus the daily usage history per account |
+| Account-level bandwidth actions (view usage, day/month/lifetime, change quota, reset usage) | `IMPLEMENTED AND VERIFIED` | `deizzen usage show\|set\|reset` and SSH menu entries 14-16; a reset is audited and keeps the history |
 | Pagination for large lists | `IMPLEMENTED AND VERIFIED` | 10 rows per page, `N`/`P`/`B`, tested with 12 accounts (`tests/test_menu.py`) |
 | `B` returns to the main menu | `IMPLEMENTED AND VERIFIED` | `InteractiveMenu._submenu` |
 
@@ -136,8 +141,14 @@ non-Ubuntu host as `WARN` for exactly this reason.
 | --- | --- | --- |
 | Server-wide daily / monthly / lifetime, download and upload | `IMPLEMENTED AND VERIFIED` | `traffic.py` + `tests/test_traffic.py` (day and month boundaries, counter reset, persistence) |
 | Per-account quota stored and shown | `IMPLEMENTED AND VERIFIED` | `accounts.quota_bytes`, bandwidth screen |
-| Per-account usage attribution | `NOT IMPLEMENTED` | No source per protocol |
-| Quota enforcement | `NOT IMPLEMENTED` | Refused by design until a real accounting source exists; nothing is advertised as a hard limit |
+| Per-account usage attribution (SSH) | `IMPLEMENTED AND VERIFIED` | `usage.py`: `ss` `tcp_info` counters attributed via the sshd session uid; byte-exact on a real host, two accounts never mixed, replay and 4-tuple reuse handled (`tests/test_usage.py`) |
+| Per-account usage attribution (Trojan/VLESS/VMess) | `NOT IMPLEMENTED` | Needs the Xray statistics API, which arrives with the protocol integration. Reported as `not measured`, never as zero |
+| Per-account usage attribution (SSH-WS) | `PARTIALLY IMPLEMENTED` | An SSH-WS login is the same sshd connection, so it is counted; it cannot be separated from a direct SSH login and the docs say so |
+| Daily / monthly / lifetime per account | `IMPLEMENTED AND VERIFIED` | `usage_daily` ledger with the configured timezone; `tests/test_usage.py` covers the day and month boundaries |
+| Quota state and thresholds | `IMPLEMENTED AND VERIFIED` | `quotas.QuotaReading`: NORMAL/WARNING/EXHAUSTED/UNKNOWN with configurable 80%/90% defaults; an unmeasured protocol is `UNKNOWN`, never exhausted |
+| Quota enforcement | `IMPLEMENTED AND VERIFIED` for SSH | `quotas.enforce` locks the account **and** ends its sessions, audited as `ssh.quota_suspend`; proven on a real host. `UNKNOWN` usage is never locked; unlimited accounts are never restricted |
+| Quota measurement vs. hard limit | `PARTIALLY IMPLEMENTED` | Enforcement happens at sampling time, so a protocol without a source has no hard limit and the docs say so. An SSH session can overshoot between two samples by at most the traffic of that interval |
+| Usage survives restart / reboot | `IMPLEMENTED AND VERIFIED` for restart | SQLite ledger, proven across separate processes. A booted-host reboot test is still `BLOCKED` (no booted Ubuntu host) |
 
 ## §11 More Actions
 
@@ -168,7 +179,7 @@ non-Ubuntu host as `WARN` for exactly this reason.
 | --- | --- | --- |
 | Expiry enforcement, idempotent, verified per account | `IMPLEMENTED AND VERIFIED` | Real revocation on the sandbox; a second run reported `0 suspended` |
 | Reliable scheduler (systemd timer) | `NOT IMPLEMENTED` | Phase 6. `deizzen expire` is safe for cron/timer use today |
-| Bandwidth quota checks in the daily run | `NOT IMPLEMENTED` | Needs per-account accounting first |
+| Bandwidth quota checks in the daily run | `IMPLEMENTED AND VERIFIED` as a command | `deizzen usage sample` measures and enforces in one idempotent run and is safe from cron; the systemd timer itself is still `NOT IMPLEMENTED` (Phase 6) |
 | Health monitoring and maintenance logs | `PARTIALLY IMPLEMENTED` | Every attempt is recorded; no scheduled health run exists |
 
 ## §14 Administrative security
@@ -189,7 +200,8 @@ non-Ubuntu host as `WARN` for exactly this reason.
 | Migrations without destroying records | `IMPLEMENTED AND VERIFIED` | Migration 2 added the traffic tables; migration is idempotent (`tests/test_migrations.py`) |
 | Account, protocol, expiry, quota, connection limit, audit, maintenance records | `IMPLEMENTED AND VERIFIED` | `accounts` (migration 3 adds `max_connections`), `ssh_account_map`, `operations`, `audit_events` |
 | Domain, welcome-message and service settings stored | `PARTIALLY IMPLEMENTED` | Domain and ports live in `deizzen.yaml`, not the database; a welcome message is not stored at all |
-| Bandwidth records | `IMPLEMENTED AND VERIFIED` | `traffic_daily`, `traffic_counters` |
+| Bandwidth records | `IMPLEMENTED AND VERIFIED` | `traffic_daily`, `traffic_counters` (server) and `usage_daily`, `usage_sockets`, `usage_samples` (per account); migration 4 upgrades an existing database without losing a record (`tests/test_migrations.py`) |
+| Usage history survives account deletion | `IMPLEMENTED AND VERIFIED` | `usage_daily` is keyed by account id with no foreign key, so removing a tombstone keeps the traffic history |
 | Rollback of partially completed operations | `IMPLEMENTED AND VERIFIED` | A failed database write deletes the fresh Linux account |
 
 ## §16 Backup and restore
@@ -201,8 +213,8 @@ DEIZZEN, and the screen says exactly that.
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 (Phase 1) → 431 (Phase 2); every previous assertion kept except the ones whose specified behaviour changed |
-| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | Full suite run on 3.10.22 and 3.12.16 |
+| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 (Phase 1) → 431 (Phase 2) → 563 (Phase 3); every previous assertion kept except the ones whose specified behaviour changed |
+| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | Full suite run on 3.10.12 (Ubuntu 22.04.5) and 3.12.3 (Ubuntu 24.04.5) |
 | Lint, format, strict typing | `IMPLEMENTED AND VERIFIED` | `ruff check`, `ruff format --check`, `mypy --strict` |
 | SSH lifecycle on a real host | `IMPLEMENTED AND VERIFIED` | See the verification record |
 | Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` for userspace work; booted-host behaviour (services, timers, reboot) remains `BLOCKED` |
@@ -218,7 +230,7 @@ DEIZZEN, and the screen says exactly that.
 | Protocol account lifecycle tests | `BLOCKED` | Nothing to test until Phase 4 |
 | Domain-change tests | `PARTIALLY IMPLEMENTED` | The audit and file write are tested; the DNS check is not implemented |
 | Installation tests | `BLOCKED` | No installer |
-| Bandwidth quota enforcement tests | `NOT IMPLEMENTED` | No per-account traffic source exists |
+| Bandwidth and quota tests | `IMPLEMENTED AND VERIFIED` | `tests/test_usage.py` (parser against captured real output, attribution, deltas, replay, reuse, timezone buckets, persistence, pruning) and `tests/test_quotas.py` (thresholds, unlimited, unmeasured, idempotency, failures, disabled enforcement) |
 | Backup and restore tests | `BLOCKED` | No backup implementation |
 | Failure and rollback tests | `IMPLEMENTED AND VERIFIED` | `tests/test_provisioning.py` (database failure after `useradd`, command failures, dry run) |
 
@@ -239,9 +251,33 @@ DEIZZEN, and the screen says exactly that.
 | 2 — SSH account experience | `IMPLEMENTED BUT NOT FULLY VERIFIED` — credentials, expiry, receipts, formats, paging and PAM limits are in place and a live blocked login is proven; a real client connection is still open |
 | 3 — Domain and welcome messages | `PARTIALLY IMPLEMENTED` — domain change works; welcome message open |
 | 4 — Protocol integrations | `NOT IMPLEMENTED` (blocked on Xray) |
-| 5 — Bandwidth and connection monitoring | `PARTIALLY IMPLEMENTED` — server-wide accounting and sessions done; per-account accounting open |
+| 5 — Bandwidth and connection monitoring | `PARTIALLY IMPLEMENTED` — server-wide and per-account SSH accounting, quotas and sessions done; proxy-protocol accounting is open |
 | 6 — Automation and administration | `NOT IMPLEMENTED` |
 | 7 — Final verification | `BLOCKED` on Ubuntu access |
+
+## What Phase 3 delivered in this change
+
+1. Migration 4: `usage_sockets`, `usage_daily`, `usage_samples` and the quota
+   columns on `accounts` (`used_down_bytes`, `used_up_bytes`, `usage_sampled_at`,
+   `usage_reset_at`, `suspended_reason`). An existing database upgrades in place.
+2. `usage.py`: a tested parser for `ss -H -t -n -p -i`, attribution through the
+   sshd session uid, and a delta ledger that cannot double count (baseline per
+   connection, sample key per run, boot id in the key, replayed-snapshot
+   protection, pruning that never drops a live baseline).
+3. `quotas.py`: quota states with configurable thresholds, and an idempotent
+   sweep that locks only exhausted accounts and never guesses on unmeasured
+   usage.
+4. Enforcement that actually stops traffic: password lock, non-login shell and
+   the account's SSH session processes terminated, all verified on a real host.
+5. Account management integration: the list shows used, remaining and
+   percentage; the detail shows day, month, lifetime and the last measurement;
+   the SSH menu gains ACCOUNT USAGE, CHANGE QUOTA and RESET USAGE.
+6. Dashboard: measured server traffic stays separate from `Accounts Measured`,
+   `Near Quota` and `Over Quota`, with a problem line when an account is over.
+7. `deizzen usage show|sample|set|reset` and the bandwidth screen's explicit
+   sweep prompt.
+8. `docs/BANDWIDTH_ACCOUNTING.md` records the source, the attribution, what is
+   included, what is not, and the limits that remain.
 
 ## What Phase 2 delivered in this change
 

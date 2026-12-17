@@ -1,8 +1,8 @@
 # DEIZZEN architecture
 
-Phase 2 implements the application foundation, the ORBIT console, real SSH
-account management, the full account receipt and PAM-enforced simultaneous login
-limits. Everything in this document describes code that exists in
+Phase 3 implements the application foundation, the ORBIT console, real SSH
+account management, the full account receipt, PAM-enforced simultaneous login
+limits, measured per-account bandwidth and quota enforcement. Everything in this document describes code that exists in
 `src/deizzen`. Features that are planned but not implemented are listed in
 [`PHASED_PLAN.md`](PHASED_PLAN.md) and classified row by row in
 [`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md); none of them is presented as
@@ -53,6 +53,8 @@ result instead of a guessed value:
 | `protocols.py` | the five protocol rows: service state, port, account count |
 | `sessions.py` | authenticated logins from `who` |
 | `traffic.py` | interface counters plus the persistent ledger |
+| `usage.py` | per-connection counters from `ss`, attribution through `/proc` |
+| `quotas.py` | quota states and the enforcement sweep |
 | `diagnostics.py` | the checks behind `deizzen diagnose` |
 | `console.py` | nothing - it only renders text |
 | `dashboard.py`, `reports.py`, `screens.py` | nothing - they turn collected data into text |
@@ -74,10 +76,10 @@ result instead of a guessed value:
 | `validation.py` | Username, password, domain, expiry and quota rules |
 | `models.py` | Account model, status enum, allowed status transitions |
 | `database.py`, `migrations.py` | SQLite access and versioned schema |
-| `accounts.py` | Repositories for accounts and the SSH account mapping |
+| `accounts.py` | Repositories for accounts, usage counters and the SSH account mapping |
 | `audit.py` | Operation tracking and the audit trail |
 | `run.py` | Command objects, real runner, dry-run and recording runners |
-| `ssh_manager.py` | sshd port detection and the Linux account backend |
+| `ssh_manager.py` | sshd port detection, the Linux account backend, session processes |
 | `provisioning.py` | Create, renew, suspend, activate, expire, delete, set login limit |
 | `login_limits.py` | PAM `maxlogins` detection and the managed limits file block |
 | `expiry.py` | Timezone-aware expiry sweep |
@@ -86,6 +88,8 @@ result instead of a guessed value:
 | `services.py` | systemd unit inspection |
 | `diagnostics.py` | Read-only health checks |
 | `traffic.py` | Persistent server-wide traffic ledger |
+| `usage.py` | Per-account bandwidth: parse `ss`, attribute to an account, record deltas |
+| `quotas.py` | Quota thresholds, states and the sweep that locks exhausted accounts |
 | `dashboard.py` | Pure dashboard rendering |
 | `logsetup.py` | JSON application log and audit log |
 
@@ -95,12 +99,15 @@ SQLite in WAL mode, foreign keys enabled, one file per installation.
 
 | Table | Purpose |
 | --- | --- |
-| `accounts` | Username, protocol, status, quota, connection limit, expiry, notes; unique per protocol |
+| `accounts` | Username, protocol, status, quota, connection limit, expiry, notes, quota-period usage counters and suspension reason; unique per protocol |
 | `ssh_account_map` | Linux uid/gid, home, shell and applied expiry for each SSH account |
 | `operations` | One row per lifecycle attempt, with result and failure detail |
 | `audit_events` | Administrative actions with actor, target, outcome, environment |
 | `traffic_daily` | Server-wide bytes per local calendar day and interface |
 | `traffic_counters` | Last counter reading per interface, used for the next delta |
+| `usage_sockets` | Last byte counters per TCP connection, the baseline for the next sample |
+| `usage_daily` | Per-account traffic per local day, immutable, independent of the account row |
+| `usage_samples` | One row per collection run; the primary key rejects a replayed sample |
 | `schema_migrations` | Applied migration versions |
 
 Migrations are plain SQL with a version number and are applied in a
@@ -139,6 +146,8 @@ instant with the current UTC time, so a DST change cannot shift the boundary.
 | Delete | `userdel --remove` (or `userdel` with `--keep-home`) |
 | Read expiry | `chage --list` with `LC_ALL=C` |
 | Set login limit | Atomic rewrite of the marked block in `/etc/security/limits.d/deizzen.conf` |
+| Quota lock | `usermod --lock`, `usermod --shell /usr/sbin/nologin`, then `kill -TERM <session pids>` |
+| Read traffic | `ss -H -t -n -p -i` (read-only) plus `/proc/<pid>/status` (read-only) |
 
 Reachability is checked after each change: existence through `pwd.getpwnam`,
 login state through the account shell. Password hash state is not read back in
@@ -243,12 +252,23 @@ down); otherwise `INACTIVE`. SSH-WS has no separate account record because it
 authenticates the same Linux user over a different transport - the dashboard
 says so instead of inventing a second account list.
 
-**Traffic accounting.** `/proc/net/dev` counters are cumulative since boot, so
-`traffic.py` keeps a ledger: each sample stores the counters it saw and adds the
-increase since the previous sample to the bucket of the local day. The first
-sample is only a baseline, and a counter that went backwards (a reboot) adds
-nothing. Totals are therefore measured, never modelled, and the numbers are
-server-wide - per-account traffic has no source yet.
+**Server traffic accounting.** `/proc/net/dev` counters are cumulative since
+boot, so `traffic.py` keeps a ledger: each sample stores the counters it saw and
+adds the increase since the previous sample to the bucket of the local day. The
+first sample is only a baseline, and a counter that went backwards (a reboot)
+adds nothing. These totals are server-wide and are never divided between
+accounts.
+
+**Per-account traffic.** `usage.py` reads the kernel's per-connection TCP
+counters (`bytes_acked` for download, `bytes_received` for upload) with a single
+read-only `ss` call, and attributes each connection through the uid of the sshd
+session process that owns the socket (`/proc/<pid>/status`). The stored baseline
+per connection means each sample only adds the increase, so repeated collection
+cannot double count; a sample key makes an exact replay a no-op as well. Quota
+exhaustion is enforced by locking the account and ending its sessions
+(`quotas.enforce`), which is why a stored quota is protection rather than a
+display. The design, the included traffic types and the known blind spots are
+documented in [`BANDWIDTH_ACCOUNTING.md`](BANDWIDTH_ACCOUNTING.md).
 
 **Sessions.** `who` is the source, because a session only exists after a user
 authenticated. The UI calls the result a session count, not a device count, and
@@ -268,6 +288,7 @@ the build.
 | Real Linux account lifecycle | Amazon Linux 2023 and a real Ubuntu 22.04.5 root filesystem, verified with `getent`, `chage --list`, `getent shadow` and a real SSH login |
 | Login-limit file and PAM-chain check | both Ubuntu releases plus the development machine, with real `sshd` logins; see "Login limits" above |
 | Ubuntu 22.04 / 24.04 | official Ubuntu base images (22.04.5, 24.04.5): full suite on their own Python, `deizzen diagnose`, account lifecycle and PAM enforcement. No systemd, so services, timers and reboot behaviour are unverified |
+| Per-account bandwidth and quota enforcement | a real Ubuntu 22.04.5 root filesystem with a real `sshd` and client: byte-exact attribution, an idempotent second sample, and a quota lock that removed the shell, locked the password, terminated the open sessions and refused the next login |
 | Client connection formats | not tested; see `docs/CLIENT_COMPATIBILITY.md` |
 | Unit, integration and rendering tests | `pytest`, on Python 3.10 and 3.12 |
 | Lint, format, strict typing | `ruff check`, `ruff format --check`, `mypy` |
@@ -280,4 +301,7 @@ configuration; a mapping table for its credentials; a `commands` entry point
 guarded by the same audit and rollback rules; and flipping `manages_accounts`
 in its `ProtocolSpec` so the dashboard and the screens stop reporting that the
 lifecycle is unavailable. Its traffic and session sources are separate
-collectors, never a share of the server-wide counters.
+collectors, never a share of the server-wide counters. For Xray-based protocols
+that collector is its statistics API (`StatsService`, per-user uplink and
+downlink counters) reachable only on loopback, sampled into `usage_daily` with
+the same idempotency rules.

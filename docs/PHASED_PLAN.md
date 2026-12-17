@@ -36,7 +36,7 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | Primary domain stored once and reused on receipts | implemented and verified |
 | HTTP Custom payload generation | implemented and verified |
 | Tests, lint, type check, CI on Python 3.10 and 3.12 | implemented and verified |
-| Ubuntu 22.04 / 24.04 compatibility | **not verified** - no machine available |
+| Ubuntu 22.04 / 24.04 compatibility | userspace verified on the official 22.04.5 and 24.04.5 base images; a booted host is still unverified |
 
 ### SSH account experience (Phase 2, implemented)
 
@@ -54,6 +54,24 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | Client compatibility matrix | implemented as `docs/CLIENT_COMPATIBILITY.md`; it states what is unverified |
 | Ubuntu 22.04 / 24.04 for the above | userspace verified on the official 22.04.5 and 24.04.5 base images; booted-host behaviour (systemd services, timers, reboot) still unverified |
 
+### Measured bandwidth and quotas (delivered in this phase)
+
+| Feature | Status |
+| --- | --- |
+| Per-account download, upload and total for SSH | implemented and verified on a real host, byte-exact against the kernel counters |
+| Daily, monthly and lifetime per-account totals | implemented and verified, bucketed in the configured timezone |
+| Persistent usage across restarts and upgrades | implemented and verified across separate processes |
+| Duplicate and replayed measurements | impossible by construction (baseline per connection, sample key per run), tested |
+| Quota states with configurable 80% / 90% thresholds | implemented and verified |
+| Quota enforcement that stops traffic (lock + session termination) | implemented and verified on a real host: open sessions ended, next login refused |
+| Unlimited accounts never restricted | implemented and verified |
+| Unmeasured protocols never locked | implemented and verified (`UNKNOWN`, never `EXHAUSTED`) |
+| Change quota / reset usage, both audited | implemented and verified |
+| Usage history kept across a reset and an account deletion | implemented and verified |
+| Dashboard figures for measured / near-quota / over-quota accounts | implemented and verified |
+| Trojan, VLESS, VMess per-account usage | not implemented - needs the Xray statistics API (Phase 4) |
+| SSH-WS counted separately from SSH | not possible: it is the same sshd connection; documented |
+
 ### Not implemented
 
 | Feature | Phase |
@@ -68,7 +86,6 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | Port conflict detection and safe port changes | 3 |
 | Xray installation, managed configuration, staged activation | 4 |
 | VLESS, VMess, Trojan account families and client configuration | 4 |
-| Per-account traffic collection, aggregation, quota enforcement | 5 |
 | Proxy protocol session monitoring and forced disconnect | 5 |
 | Administrator accounts, roles, permissions | 6 |
 | Backup, restore, integrity checks, rollback | 6 |
@@ -79,8 +96,8 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 
 | Topic | Why it blocks design |
 | --- | --- |
-| Traffic accounting source per protocol | SSH logins carry no per-account byte counters; `iptables`/`nftables` accounting, `pam_exec` or relay logging must be chosen, and its accuracy documented, before quotas are advertised or enforced |
-| Quota enforcement | Sampling can never give a hard byte limit; the mechanism and its documented accuracy must be decided |
+| Traffic accounting source for the proxy protocols | Decided for SSH: the kernel's per-connection counters (`tcp_info` via `ss`), attributed through the sshd session uid. Trojan, VLESS and VMess still need the Xray Statistics API (per-user counters over the loopback API) before they can have quotas |
+| Quota enforcement | Decided: lock the account and end its sessions when a sample sees the quota exhausted, with the sampling accuracy documented in [`BANDWIDTH_ACCOUNTING.md`](BANDWIDTH_ACCOUNTING.md) |
 | "DNS plugin" and "UMS" | Both are names without a defined protocol, authentication method or server component |
 | Shadowsocks and multi-server profiles | Not in the primary specification; scope and credential storage need confirmation |
 | Client connection formats | The format is now documented, not guessed, but a real HTTP Custom test is still required before claiming compatibility; see `docs/CLIENT_COMPATIBILITY.md` |
@@ -90,6 +107,11 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 
 Each phase is frozen once its exit criteria are met: no rewrite of working code,
 no removal of working features, regression tests before every change.
+
+**Numbering note.** The owner's latest instruction calls the bandwidth work
+"Phase 3". The ordered plan below was written earlier and puts bandwidth in
+Phase 5, so the two numbers refer to the same work; the phase list keeps its own
+order and the feature tables above say what is actually delivered.
 
 ### Phase 1 - Foundation, console and SSH accounts (complete)
 
@@ -155,12 +177,16 @@ its own records, expiry and audit trail.
 
 ### Phase 5 - Measurement
 
-Scope: per-account traffic collection and aggregation, quota reporting and
-enforcement, proxy session monitoring.
+Done: SSH per-account collection and aggregation, quota reporting and
+enforcement, server-wide accounting, session reporting. See
+[`BANDWIDTH_ACCOUNTING.md`](BANDWIDTH_ACCOUNTING.md).
 
-Exit criteria: counters survive collector downtime without double counting;
-reported numbers match an independent measurement; quota enforcement is
-documented with its real accuracy.
+Remaining: proxy-protocol accounting (needs the Xray statistics API from Phase
+4) and proxy session monitoring with forced disconnect.
+
+Exit criteria for the remainder: counters survive collector downtime without
+double counting; reported numbers match an independent measurement; the accuracy
+of every enforcement mechanism is documented.
 
 ### Phase 6 - Automation and administration
 

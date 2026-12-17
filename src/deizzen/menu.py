@@ -24,6 +24,7 @@ from .commands import (
     account_detail,
     activate_ssh_account,
     change_ssh_password,
+    collect_usage,
     create_ssh_account,
     dashboard_text,
     delete_ssh_account,
@@ -32,12 +33,14 @@ from .commands import (
     domain_show,
     prompt_password,
     renew_ssh_account,
+    reset_account_usage,
     run_expiry_sweep,
+    set_account_quota,
     set_connection_limit,
     suspend_ssh_account,
 )
 from .errors import DeizzenError
-from .models import AccountStatus
+from .models import Account, AccountStatus
 from .protocols import ProtocolKey
 from .validation import validate_username
 
@@ -144,6 +147,9 @@ class InteractiveMenu:
             "ssh.history": self.show_history,
             "ssh.detail": self.show_detail,
             "ssh.password": self.change_password,
+            "ssh.usage": self.show_account_usage,
+            "ssh.quota": self.change_quota,
+            "ssh.reset": self.reset_usage,
         }
 
     # -- loops ------------------------------------------------------------- #
@@ -242,6 +248,12 @@ class InteractiveMenu:
 
     def show_bandwidth(self) -> None:
         self.say(screens.bandwidth_screen(self.context, self.theme, self.width))
+        if _ask("\nTake a usage sample and enforce exhausted quotas now? [y/N]: ").lower() in {
+            "y",
+            "yes",
+        }:
+            self.context.refresh_time()
+            self.say(collect_usage(self.context).summary())
 
     def show_sessions(self) -> None:
         self.say(screens.sessions_screen(self.context, self.theme, self.width))
@@ -293,6 +305,42 @@ class InteractiveMenu:
 
     def show_history(self) -> None:
         self.say(screens.logs_screen(self.context, self.theme, self.width))
+
+    def show_account_usage(self) -> None:
+        username = _ask("Username: ")
+        validate_username(username)
+        self.say(
+            screens.account_usage_screen(self.context, username, theme=self.theme, width=self.width)
+        )
+
+    def change_quota(self) -> None:
+        username = _ask("Username: ")
+        validate_username(username)
+        quota = _ask("New bandwidth quota (GB, or 0 for unlimited): ")
+        if not quota:
+            self.say("unchanged")
+            return
+        self.say(f"About to set the bandwidth quota for {username} to {quota}.")
+        if _ask("Apply this change? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        account = set_account_quota(self.context, username, _quota_input(quota))
+        self.say(f"{account.username}: quota {account.quota_label}")
+        self.say(_reactivation_hint(account))
+
+    def reset_usage(self) -> None:
+        username = _ask("Username: ")
+        validate_username(username)
+        self.say(
+            "This clears the bandwidth counted against the quota for "
+            f"{username}. The daily usage history is kept."
+        )
+        if _ask("Reset the usage counters? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        account = reset_account_usage(self.context, username)
+        self.say(f"{account.username}: quota usage cleared")
+        self.say(_reactivation_hint(account))
 
     # -- account actions --------------------------------------------------- #
 
@@ -425,6 +473,13 @@ def _connection_input(value: str) -> str:
     """Blank and ``0`` both remove the limit, as the prompt says."""
     text = value.strip()
     return "unlimited" if text in {"", "0"} else text
+
+
+def _reactivation_hint(account: Account) -> str:
+    """Tell the operator when a locked account still needs activating."""
+    if account.status is AccountStatus.SUSPENDED:
+        return "The account is still suspended; use ACTIVATE ACCOUNT to restore login."
+    return ""
 
 
 def run_menu(

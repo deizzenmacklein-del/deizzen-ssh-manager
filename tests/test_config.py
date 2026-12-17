@@ -129,4 +129,51 @@ def test_to_mapping_hides_nothing_secret_and_lists_settings(tmp_path: Path) -> N
         "limits_file",
         "pam_dir",
         "utmp_file",
+        "quota_warn_percent",
+        "quota_alert_percent",
+        "quota_enforcement",
     }
+
+
+# --------------------------------------------------------------------------- #
+# Quota settings
+# --------------------------------------------------------------------------- #
+
+
+def test_quota_defaults(tmp_path: Path) -> None:
+    config = Config.load(tmp_path / "deizzen.yaml", environ={})
+    assert config.quota_warn_percent == 80
+    assert config.quota_alert_percent == 90
+    assert config.quota_enforcement is True
+
+
+def test_quota_settings_are_read(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path / "deizzen.yaml",
+        "quota_warn_percent: 70\nquota_alert_percent: 95\nquota_enforcement: false\n",
+    )
+    config = Config.load(path, environ={})
+    assert config.quota_warn_percent == 70
+    assert config.quota_alert_percent == 95
+    assert config.quota_enforcement is False
+
+
+def test_warning_threshold_must_be_below_the_alert(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path / "deizzen.yaml", "quota_warn_percent: 95\nquota_alert_percent: 90\n"
+    )
+    with pytest.raises(ConfigError, match="quota_warn_percent must be lower"):
+        Config.load(path, environ={})
+
+
+@pytest.mark.parametrize("value", ["0", "100", "-5", "many"])
+def test_quota_percentages_are_validated(tmp_path: Path, value: str) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", f"quota_warn_percent: {value}\n")
+    with pytest.raises(ConfigError, match="quota_warn_percent"):
+        Config.load(path, environ={})
+
+
+def test_quota_enforcement_must_be_a_boolean(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", "quota_enforcement: yes please\n")
+    with pytest.raises(ConfigError, match="quota_enforcement must be true or false"):
+        Config.load(path, environ={})

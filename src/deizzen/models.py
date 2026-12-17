@@ -44,6 +44,11 @@ class AccountStatus(str, Enum):
     DELETED = "deleted"
 
 
+#: Stored in ``accounts.suspended_reason`` when the quota sweep revoked an
+#: account. Any other value is the administrator's own suspension.
+QUOTA_SUSPEND_REASON = "quota"
+
+
 #: Status changes the application is allowed to make. Anything else is a bug.
 ALLOWED_TRANSITIONS: dict[AccountStatus, frozenset[AccountStatus]] = {
     AccountStatus.PENDING: frozenset({AccountStatus.ACTIVE, AccountStatus.DELETED}),
@@ -83,6 +88,15 @@ class Account:
     expires_on: date | None = None
     last_seen_at: datetime | None = None
     notes: str = ""
+    #: Traffic measured since the last ``reset usage``, split by direction.
+    #: ``used_bytes`` is their sum, so one number never contradicts the other.
+    used_down_bytes: int = 0
+    used_up_bytes: int = 0
+    usage_sampled_at: datetime | None = None
+    usage_reset_at: datetime | None = None
+    #: ``quota`` when DEIZZEN suspended the account for using up its quota,
+    #: empty when the administrator suspended it by hand.
+    suspended_reason: str = ""
 
     @property
     def quota_label(self) -> str:
@@ -91,6 +105,14 @@ class Account:
     @property
     def connections_label(self) -> str:
         return format_connections(self.max_connections)
+
+    @property
+    def used_label(self) -> str:
+        return format_bytes(self.used_bytes)
+
+    @property
+    def suspended_for_quota(self) -> bool:
+        return self.suspended_reason == QUOTA_SUSPEND_REASON
 
     def expiry_at(self, tz: ZoneInfo) -> datetime | None:
         return expiry_moment(self.expires_on, tz)
@@ -118,3 +140,15 @@ class SshAccountLink:
     home_dir: str | None = None
     shell: str | None = None
     expiry_applied_on: date | None = None
+
+
+@dataclass(frozen=True)
+class SshUidEntry:
+    """A managed account behind one Linux uid.
+
+    Per-account traffic is attributed through the uid that owns the login
+    session, so the uid is the only fact needed to name the account.
+    """
+
+    account_id: int
+    username: str

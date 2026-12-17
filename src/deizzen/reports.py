@@ -12,7 +12,7 @@ instance - the screen says so instead of printing a zero.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -22,12 +22,15 @@ from .accounts import AccountRepository
 from .console import PLAIN, Theme
 from .models import Account, AccountStatus, Protocol
 from .protocols import ProtocolStatus
+from .quotas import QuotaReading, QuotaState
 from .sessions import SessionReading
 from .timeutil import format_local, format_timestamp
 from .traffic import TrafficSummary
+from .usage import AccountUsage, UsageOverview, source_for
 from .validation import format_bytes
 
 NOT_MEASURED = "not measured"
+UNKNOWN = "UNKNOWN"
 NO_SAMPLE = "not measured yet"
 
 
@@ -237,11 +240,17 @@ def render_sessions(
 def render_bandwidth(
     traffic: TrafficSummary,
     accounts: Sequence[Account],
+    usages: UsageOverview,
+    readings: Mapping[int, QuotaReading],
     tz: ZoneInfo,
     theme: Theme = PLAIN,
     width: int = console.DEFAULT_WIDTH,
 ) -> str:
-    """Server-wide traffic from the ledger, plus the stored account quotas."""
+    """Server-wide traffic from the interface ledger, then per-account usage.
+
+    The two are deliberately separate panels: the server total is measured from
+    network interfaces and is never divided between accounts.
+    """
     if traffic.available:
         interface = ", ".join(traffic.interfaces) or "baseline only"
         server_rows = [
@@ -266,37 +275,163 @@ def render_bandwidth(
             ("Interface", "no sample yet"),
             ("Last sample", "no sample yet"),
         ]
-    blocks = ["\n".join(console.panel("SERVER BANDWIDTH (MEASURED)", server_rows, theme, width))]
-    account_rows = [
-        [
-            account.username,
-            account.quota_label,
-            "not measured",
-            account.status.value,
-        ]
-        for account in accounts
+    blocks = [
+        "\n".join(console.panel("SERVER BANDWIDTH (INTERFACE COUNTERS)", server_rows, theme, width))
     ]
+
+    if usages.samples:
+        collector = theme.value(f"{usages.samples} sample(s), last {_when(usages, tz)}")
+    else:
+        collector = NO_SAMPLE
+    if not usages.collector_available and usages.collector_detail:
+        collector = theme.yellow(f"unavailable ({usages.collector_detail})")
+    account_rows = []
+    for account in accounts:
+        reading = readings.get(account.id)
+        usage = usages.for_account(account.id)
+        source = source_for(account.protocol)
+        measured = source is not None and source.measured
+        account_rows.append(
+            [
+                account.username,
+                account.quota_label,
+                (
+                    format_bytes(usage.quota_used.total_bytes)
+                    if measured and usage is not None
+                    else NOT_MEASURED
+                ),
+                reading.remaining_label() if reading is not None else "-",
+                reading.percent_label() if reading is not None else "-",
+                _quota_state(reading, theme),
+            ]
+        )
     blocks.append(
         "\n".join(
             console.table(
-                ["Account", "Quota", "Used", "Status"],
+                ["Account", "Quota", "Used", "Remaining", "Used %", "Quota state"],
                 account_rows,
                 theme,
                 width,
-                title="ACCOUNT QUOTA",
+                title="ACCOUNT BANDWIDTH",
                 notes=[
                     theme.dim(
-                        "Quotas are stored and shown; per-account traffic is not measured in "
-                        "this release, so 'Used' is never guessed."
+                        "Used counts measured traffic since the quota was last reset; the "
+                        "daily history is never reset."
                     ),
                     theme.dim(
-                        "Server bandwidth is measured from interface counters. It is not "
-                        "divided between accounts."
+                        "Source: kernel per-connection counters via ss, attributed through "
+                        f"the uid of the sshd session process. Sampling: {collector}."
+                    ),
+                    theme.dim(
+                        "Server bandwidth is measured from interface counters and is never "
+                        "divided between accounts. Trojan, VLESS and VMess have no "
+                        "measurement source yet and stay 'not measured'."
                     ),
                 ],
             )
         )
     )
+    return "\n\n".join(blocks)
+
+
+def _when(usages: UsageOverview, tz: ZoneInfo) -> str:
+    if usages.last_sample_at is None:
+        return "never"
+    return format_local(usages.last_sample_at, tz)
+
+
+def _quota_state(reading: QuotaReading | None, theme: Theme) -> str:
+    if reading is None:
+        return UNKNOWN
+    state = reading.state
+    if state is QuotaState.EXHAUSTED:
+        return theme.red(state.label)
+    if state is QuotaState.WARNING:
+        return theme.yellow(state.label)
+    if state is QuotaState.UNKNOWN:
+        return theme.yellow(state.label)
+    return theme.green(state.label)
+
+
+def render_account_usage(
+    account: Account,
+    usage: AccountUsage,
+    reading: QuotaReading,
+    tz: ZoneInfo,
+    theme: Theme = PLAIN,
+    width: int = console.DEFAULT_WIDTH,
+) -> str:
+    """One account's measured usage: quota period, day, month, lifetime, history."""
+    source = source_for(account.protocol)
+    measured = source is not None and source.measured
+    rows: list[tuple[str, str]] = [
+        ("Account", account.username),
+        ("Protocol", account.protocol.label),
+        ("Status", account.status.value),
+        ("Usage source", source.source if source else "no source for this protocol"),
+        ("Quota", account.quota_label),
+    ]
+    if measured:
+        rows += [
+            ("Used against quota", format_bytes(reading.used_bytes)),
+            ("Remaining", reading.remaining_label()),
+            ("Used of quota", reading.percent_label()),
+            ("Quota state", _quota_state(reading, theme)),
+            ("Download (all time)", format_bytes(usage.lifetime.down_bytes)),
+            ("Upload (all time)", format_bytes(usage.lifetime.up_bytes)),
+            ("Today", format_bytes(usage.today.total_bytes)),
+            ("This month", format_bytes(usage.month.total_bytes)),
+            (
+                "Last measured",
+                format_local(usage.last_sampled_at, tz)
+                if usage.last_sampled_at
+                else "no session measured yet",
+            ),
+            (
+                "Quota counters reset",
+                format_local(account.usage_reset_at, tz) if account.usage_reset_at else "never",
+            ),
+        ]
+    else:
+        rows.append(("Measured usage", "not measured for this protocol"))
+    blocks = ["\n".join(console.panel(f"USAGE - {account.username.upper()}", rows, theme, width))]
+    if measured and usage.history:
+        blocks.append(
+            "\n".join(
+                console.table(
+                    ["Day", "Download", "Upload", "Total"],
+                    [
+                        [
+                            entry.day,
+                            format_bytes(entry.totals.down_bytes),
+                            format_bytes(entry.totals.up_bytes),
+                            format_bytes(entry.totals.total_bytes),
+                        ]
+                        for entry in usage.history
+                    ],
+                    theme,
+                    width,
+                    title="DAILY USAGE HISTORY",
+                    notes=[
+                        theme.dim(
+                            "One row per measured day, newest first. 'Reset usage' clears "
+                            "the quota counters, never this history."
+                        )
+                    ],
+                )
+            )
+        )
+    if source is not None and not source.measured:
+        blocks.append(
+            "\n".join(
+                console.boxed(
+                    "NOT MEASURED",
+                    [theme.yellow(source.detail)],
+                    theme,
+                    width,
+                )
+            )
+        )
     return "\n\n".join(blocks)
 
 

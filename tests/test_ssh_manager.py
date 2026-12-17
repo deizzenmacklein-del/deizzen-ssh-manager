@@ -15,9 +15,11 @@ from deizzen.ssh_manager import (
     LinuxAccountBackend,
     parse_chage_expiry,
     parse_port_directive,
+    read_session_process,
     resolve_ssh_port,
+    session_processes,
 )
-from tests.conftest import FakeHost
+from tests.conftest import FakeHost, FakeUser
 
 
 class TestPortDirective:
@@ -196,3 +198,77 @@ class TestLinuxAccountBackend:
             assert isinstance(command, Command)
             assert all(isinstance(token, str) for token in command.argv)
             assert not any(token in {"sh", "bash", "-c"} for token in command.argv)
+
+
+# --------------------------------------------------------------------------- #
+# Session processes
+# --------------------------------------------------------------------------- #
+
+
+def make_proc(tmp_path: Path, processes: dict[int, tuple[str, int]]) -> Path:
+    """Write the /proc entries a test needs: pid -> (name, real uid)."""
+    root = tmp_path / "proc"
+    root.mkdir(exist_ok=True)
+    for pid, (name, uid) in processes.items():
+        directory = root / str(pid)
+        directory.mkdir()
+        (directory / "status").write_text(
+            f"Name:\t{name}\nState:\tS (sleeping)\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
+            encoding="utf-8",
+        )
+    return root
+
+
+def test_read_session_process_reads_name_and_uid(tmp_path: Path) -> None:
+    proc = make_proc(tmp_path, {321: ("sshd", 1005)})
+    process = read_session_process(321, proc)
+    assert process is not None
+    assert (process.name, process.uid) == ("sshd", 1005)
+
+
+def test_read_session_process_of_a_vanished_pid(tmp_path: Path) -> None:
+    assert read_session_process(999, tmp_path / "proc") is None
+
+
+def test_session_processes_match_uid_and_name_only(tmp_path: Path) -> None:
+    proc = make_proc(
+        tmp_path,
+        {
+            1: ("systemd", 0),
+            2: ("sshd", 1005),  # the login session of the account
+            3: ("sshd-session", 1005),  # OpenSSH >= 9.8 splits the session out
+            4: ("bash", 1005),  # the account's shell, never signalled
+            5: ("sshd", 1006),  # another account
+        },
+    )
+    pids = sorted(process.pid for process in session_processes(1005, proc))
+    assert pids == [2, 3]
+
+
+def test_terminate_sessions_signals_each_session(tmp_path: Path, fake_host: FakeHost) -> None:
+    proc = make_proc(tmp_path, {77: ("sshd", 1005), 78: ("bash", 1005)})
+    fake_host.users["alice"] = FakeUser(name="alice", uid=1005, gid=1005, home="/home/alice")
+    backend = LinuxAccountBackend(fake_host, lookup=fake_host.lookup, proc_root=proc)
+    killed = backend.terminate_sessions("alice")
+    assert killed == (77,)
+    assert fake_host.commands[-1].argv == ("kill", "-TERM", "77")
+
+
+def test_terminate_sessions_without_a_session_runs_nothing(
+    tmp_path: Path, fake_host: FakeHost
+) -> None:
+    proc = make_proc(tmp_path, {78: ("bash", 1005)})
+    fake_host.users["alice"] = FakeUser(name="alice", uid=1005, gid=1005, home="/home/alice")
+    backend = LinuxAccountBackend(fake_host, lookup=fake_host.lookup, proc_root=proc)
+    assert backend.terminate_sessions("alice") == ()
+    assert fake_host.commands == []
+
+
+def test_terminate_sessions_of_a_missing_user_is_a_no_op(
+    tmp_path: Path, fake_host: FakeHost
+) -> None:
+    backend = LinuxAccountBackend(
+        fake_host, lookup=fake_host.lookup, proc_root=make_proc(tmp_path, {})
+    )
+    assert backend.terminate_sessions("nobody-here") == ()
+    assert fake_host.commands == []

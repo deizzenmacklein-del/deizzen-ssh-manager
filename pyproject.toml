@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "deizzen"
-version = "0.2.0"
-description = "DEIZZEN VPS management system - SSH accounts, receipts and PAM login limits"
+version = "0.3.0"
+description = "DEIZZEN VPS management system - SSH accounts, login limits, measured bandwidth"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Proprietary" }

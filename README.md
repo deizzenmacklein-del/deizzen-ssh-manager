@@ -2,15 +2,17 @@
 
 DEIZZEN ORBIT is a terminal management console for a Linux VPS. It creates and
 manages real Linux accounts for SSH access, enforces account expiry on the host,
-enforces per-account simultaneous login limits through PAM, and reports the state
-of the server from measurements rather than from database records.
+enforces per-account simultaneous login limits through PAM, measures each
+account's bandwidth, enforces bandwidth quotas, and reports the state of the
+server from measurements rather than from database records.
 
 The project is built in phases and this document only describes what exists.
-**Phase 2 (SSH account experience) is implemented.** Proxy protocols (Trojan,
-VLESS, VMess), per-account traffic accounting, quota enforcement, the
-SSH-WebSocket relay, welcome messages, the installer and backups are **not
-implemented**; [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) classifies
-every requirement of the master specification.
+**Phase 3 (measured bandwidth and quota enforcement) is implemented.** Proxy
+protocols (Trojan, VLESS, VMess), the SSH-WebSocket relay, welcome messages, the
+installer and backups are **not implemented**; and per-account bandwidth is only
+measured for SSH, because the proxy protocols have no counter source yet.
+[`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) classifies every
+requirement of the master specification.
 
 ## What works today
 
@@ -36,21 +38,39 @@ every requirement of the master specification.
   copy-ready HTTP Custom connection field, the Nginx `CONNECT` payload and the
   HTTP Custom WebSocket payload. Payloads are built from the configured domain
   and the actual ports; they are marked reference-only until the relay runs.
-* Each account carries a traffic quota (unlimited with `0`) that is stored and
-  displayed. It is **not** enforced, because no per-account traffic source
-  exists yet.
+* Each account carries a traffic quota (unlimited with `0`). It is stored,
+  displayed and **enforced** (see below).
 * Each account can carry a simultaneous-login limit. It is enforced by PAM
   `maxlogins`, written to one marked block in
   `/etc/security/limits.d/deizzen.conf`, and verified after writing. DEIZZEN
   refuses to store a limit when `pam_limits.so` is not in the sshd PAM chain,
   because a stored-only limit would look like protection that does not exist.
 
+**Bandwidth**
+
+* Per-account traffic is measured from the kernel's per-connection TCP counters
+  (`ss` with `tcp_info`), attributed through the uid that owns the sshd session
+  process. Download, upload, today, this month, lifetime and the quota period
+  are kept in SQLite, so a restart loses nothing.
+* Upload, download and total are never inferred from the server-wide total, and
+  a protocol with no counter source stays `not measured` instead of `0`.
+* Quotas are `NORMAL`, `WARNING` (80% by default), `EXHAUSTED` or `UNKNOWN`;
+  thresholds are configurable. An exhausted quota locks the account on the host
+  **and** ends its open sessions, so a tunnel cannot keep transferring; the event
+  is audited and shown in the console. Repeated sweeps are idempotent.
+* `usage reset` clears the counters that count against the quota; the daily
+  history is never deleted. `usage set` changes the quota. Restoring access
+  after a quota lock stays an explicit `activate`.
+* [`docs/BANDWIDTH_ACCOUNTING.md`](docs/BANDWIDTH_ACCOUNTING.md) documents the
+  source, the attribution, what is and is not counted, and the known limits.
+
 **Reporting**
 
 * Server-wide traffic is measured from interface counters and stored in a
   persistent ledger, so daily, monthly and lifetime totals survive a restart.
   The first sample is only a baseline and a counter reset (a reboot) never
-  produces a nonsense total.
+  produces a nonsense total. The dashboard keeps this visibly apart from the
+  per-account figures.
 * Online accounts are counted from authenticated logins (`who`), never from open
   TCP connections. The screen says "sessions", not "devices".
 * Protocol status distinguishes `ACTIVE`, `INACTIVE` and `UNKNOWN`, and never
@@ -73,7 +93,7 @@ every requirement of the master specification.
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest` (437 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.12, 3.12.3 and 3.12.16 |
+| Tests, lint, format, strict typing | `pytest` (563 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.12 and 3.12.3 |
 | Real Linux account lifecycle | create, renew, suspend, activate, password change, connection limit, expiry revocation (twice, second run a no-op), delete with home directory, verified with `getent`, `chage --list` and `getent shadow` on Amazon Linux 2023, and again inside a real Ubuntu 22.04.5 root filesystem |
 | Ubuntu 22.04 LTS | 22.04.5 userspace from the official Ubuntu base image: full test suite green on its Python 3.10.12, `diagnose` reports OS/Python/database/PAM/commands `ok`, account lifecycle run, real SSH login stopped by a limit |
 | Ubuntu 24.04 LTS | 24.04.5 userspace from the official Ubuntu base image: full test suite green on its Python 3.12.3, same `diagnose` result, real SSH login stopped by a limit, limit removal lets the login through |
@@ -81,13 +101,17 @@ every requirement of the master specification.
 | PAM `maxlogins` enforcement | proven with real `sshd` logins: limit 1 refused the second session (`There were too many logins for '<user>'`, exit 254), limit 2 refused the third, removal let it through - on Amazon Linux 2023, Ubuntu 22.04.5 and Ubuntu 24.04.5 |
 | What a limit counts | interactive login sessions only. `pam_limits` counts `utmp` records and OpenSSH writes one only for sessions with a terminal, so `ssh host command` and port-forward-only sessions are not counted; a host without `/run/utmp` enforces nothing, and DEIZZEN then refuses to store a limit |
 | Real HTTP Custom client | **not tested**: the field shape is documented by independent guides, but no Android client was driven and no SSH-WebSocket relay exists yet |
+| Per-account bandwidth on a real host | Ubuntu 22.04.5 with a real `sshd` and a real SSH client: a 4 MiB transfer was attributed to the right account to the byte (`bytes_acked:5681942` stored as `5681942`), a second sample added `0 B`, and 6 unrelated connections on the host were excluded |
+| Quota enforcement on a real host | the same host: setting a 1 MiB quota and sampling produced `1 suspended`, the shell became `/usr/sbin/nologin`, the password was locked, both open sessions were terminated, and a fresh login was refused (`Permission denied`, exit 5). Raising the quota and activating restored login |
 
-DEIZZEN has therefore proven Linux account automation, the login-limit file and
-live PAM enforcement on the two supported Ubuntu releases. It has not proven a
-booted Ubuntu host, a timed maintenance run or a client connection. Test one real
-client before handing accounts to customers; `docs/CLIENT_COMPATIBILITY.md`
-states exactly which format is verified and which is not, and
-`docs/VERIFICATION.md` records the commands used and how to repeat them.
+DEIZZEN has therefore proven Linux account automation, the login-limit file, live
+PAM enforcement and measured bandwidth with real quota enforcement on the
+supported Ubuntu release it was run on. It has not proven a booted Ubuntu host,
+a timed maintenance run, account bandwidth for any proxy protocol, or a client
+connection. Test one real client before handing accounts to customers;
+`docs/CLIENT_COMPATIBILITY.md` states exactly which format is verified and which
+is not, and `docs/VERIFICATION.md` records the commands used and how to repeat
+them.
 
 ## Install (development)
 
@@ -122,6 +146,14 @@ the generated payloads are marked reference-only and cannot connect yet.
 for a lab machine; all three are validated config keys, and the limits file must
 end in `.conf` so a typo cannot point the rewrite at an unrelated system file.
 
+The quota settings are optional:
+
+```yaml
+quota_warn_percent: 80     # where an account is flagged
+quota_alert_percent: 90    # the second threshold shown in the console
+quota_enforcement: true    # false = measure, never lock
+```
+
 ## Use
 
 ```bash
@@ -139,6 +171,11 @@ sudo deizzen activate alice
 sudo deizzen passwd alice
 sudo deizzen delete alice
 sudo deizzen expire                              # safe to run from a timer
+sudo deizzen usage                               # server traffic and per-account usage
+sudo deizzen usage show alice                    # one account: quota, day, month, lifetime
+sudo deizzen usage sample                        # measure now, lock accounts over quota
+sudo deizzen usage set alice 50G                 # change a quota (0 removes it)
+sudo deizzen usage reset alice --yes             # clear the quota counters
 sudo deizzen diagnose
 sudo deizzen db migrate
 ```
@@ -200,13 +237,40 @@ lock every administrator out of the server.
 The limits screen compares the stored limit with the entry in the DEIZZEN-managed
 block and flags `stored, not enforced`, `host only` and `mismatch`.
 
+## Bandwidth and quotas
+
+Per-account usage is measured, not estimated: DEIZZEN reads the kernel's
+per-connection TCP byte counters (`bytes_acked` for download, `bytes_received`
+for upload) from `ss` and attributes each connection to the account whose uid
+owns the sshd session process. Server-wide traffic from interface counters stays
+separate and is never divided between accounts.
+
+What that means in practice:
+
+* a session's traffic is counted while the connection lives; the part a
+  connection carries between the last sample and its close is not seen, so sample
+  often (`deizzen usage sample` from cron or a timer, every few minutes);
+* SSH-WebSocket logins are the same sshd connection and are counted here;
+* Trojan, VLESS and VMess have no counter source yet and stay `not measured`;
+* traffic inside `-L`/`-R`/`-D` tunnels *is* counted, because it crosses the
+  same connection;
+* the counters include SSH framing, so they are a few percent above the file
+  size a client reports.
+
+When a quota is exhausted the account is locked on the host (password locked,
+non-login shell) and its open sessions are ended, then the action is audited.
+Restoring access is explicit: raise the quota or reset the usage, then
+`deizzen activate`. `quota_enforcement: false` measures without locking.
+[`docs/BANDWIDTH_ACCOUNTING.md`](docs/BANDWIDTH_ACCOUNTING.md) has the full
+explanation.
+
 ## The dashboard
 
 | Panel | Content |
 | --- | --- |
 | Server information | OS, kernel, CPU model and cores, domain, IPv4 and IPv6 address, uptime, load, virtualisation |
 | System performance | CPU, RAM and storage bars with used/total and percentage, plus active sessions |
-| Network performance | Daily download/upload/total, monthly and lifetime totals, interface names |
+| Network performance | Daily download/upload/total, monthly and lifetime totals, interface names, then the per-account figures: accounts measured, near quota, over quota |
 | Protocol & service status | SSH, SSH-WS, Trojan, VLESS, VMess: ACTIVE/INACTIVE/UNKNOWN, account count, port, online sessions |
 | Main menu | Twelve numbered functions and `[L] MORE ACTIONS` |
 
@@ -229,6 +293,11 @@ that cannot be measured is printed as `unavailable` with the reason, and a
   `maxlogins` rule the administrator wrote elsewhere.
 * No number appears on the dashboard without a measurement behind it, and no
   menu option opens a screen that pretends an unimplemented feature works.
+* A quota sweep locks only the account whose measured usage reached its quota; it
+  signals only processes whose uid and name identify an SSH session of that
+  account, and it is safe to repeat.
+* `usage reset` clears the counters that count against the quota, never the daily
+  usage history.
 
 ## Development
 
@@ -246,7 +315,9 @@ Python 3.10 and 3.12.
 Documentation:
 
 * [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) - layers, database, privileged
-  operations, failure handling, login limits.
+  operations, failure handling, login limits, bandwidth measurement.
+* [`docs/BANDWIDTH_ACCOUNTING.md`](docs/BANDWIDTH_ACCOUNTING.md) - how traffic is
+  measured and attributed, how quotas are enforced, and the known limits.
 * [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) - every requirement of
   the master specification with its real status.
 * [`docs/PHASED_PLAN.md`](docs/PHASED_PLAN.md) - phases and exit criteria.

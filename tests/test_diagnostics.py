@@ -8,8 +8,11 @@ and the code cannot drift apart.
 
 from __future__ import annotations
 
+import shutil
 from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 from deizzen import diagnostics
 from deizzen.config import Config
@@ -151,3 +154,28 @@ def test_login_limits_report_an_invalid_config_path_instead_of_crashing(
     assert checks[0].status is diagnostics.CheckStatus.WARN
     assert checks[1].status is diagnostics.CheckStatus.FAIL
     assert ".conf" in checks[1].detail
+
+
+def test_bandwidth_measurement_needs_ss(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    check = diagnostics.check_bandwidth_measurement()
+    assert check.status is diagnostics.CheckStatus.WARN
+    assert "iproute2" in check.detail
+
+
+def test_bandwidth_measurement_needs_root_for_other_users(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr("os.geteuid", lambda: 1000, raising=False)
+    check = diagnostics.check_bandwidth_measurement()
+    assert check.status is diagnostics.CheckStatus.WARN
+    assert "not running as root" in check.detail
+
+
+def test_bandwidth_measurement_is_ok_as_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr("os.geteuid", lambda: 0, raising=False)
+    check = diagnostics.check_bandwidth_measurement()
+    assert check.status is diagnostics.CheckStatus.OK
+    assert "readable as root" in check.detail

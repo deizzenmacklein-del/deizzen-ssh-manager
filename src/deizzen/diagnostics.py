@@ -48,6 +48,9 @@ SUPPORTED_UBUNTU_RELEASES = ("22.04", "24.04")
 #: Host commands a provisioning operation needs.
 REQUIRED_COMMANDS = ("useradd", "usermod", "userdel", "chage", "chpasswd")
 
+#: Command that reports the per-connection byte counters used for account usage.
+USAGE_COMMAND = "ss"
+
 MIN_FREE_DISK_RATIO = 0.10
 
 #: Oldest interpreter DEIZZEN supports (Ubuntu 22.04 ships 3.10).
@@ -244,6 +247,34 @@ def check_required_commands() -> Check:
     return Check("Host commands", CheckStatus.FAIL, f"missing: {', '.join(missing)}")
 
 
+def check_bandwidth_measurement() -> Check:
+    """Whether per-account traffic can be read here, and with which limitation.
+
+    ``ss -p`` only lists the processes of other users when it runs as root, so a
+    non-root run can measure nothing at all. Both cases are reported as a
+    limitation rather than left for the operator to discover in an empty report.
+    """
+    if shutil.which(USAGE_COMMAND) is None:
+        return Check(
+            "Bandwidth measurement",
+            CheckStatus.WARN,
+            f"{USAGE_COMMAND} (iproute2) is not installed; per-account usage cannot be "
+            "measured and quotas stay UNKNOWN",
+        )
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return Check(
+            "Bandwidth measurement",
+            CheckStatus.WARN,
+            "not running as root: other users' sockets are hidden, so per-account usage "
+            "is unavailable",
+        )
+    return Check(
+        "Bandwidth measurement",
+        CheckStatus.OK,
+        f"{USAGE_COMMAND} found; per-connection counters readable as root",
+    )
+
+
 def check_disk_space(snapshot: SystemSnapshot) -> Check:
     disk = snapshot.disk
     if disk is None:
@@ -285,6 +316,7 @@ def run_diagnostics(
     checks.append(check_ssh_service(probe))
     checks.extend(check_login_limits(config))
     checks.append(check_required_commands())
+    checks.append(check_bandwidth_measurement())
     checks.append(check_disk_space(snapshot))
     return checks
 

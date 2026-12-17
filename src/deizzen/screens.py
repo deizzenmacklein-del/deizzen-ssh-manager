@@ -17,7 +17,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import __version__, console, dashboard, reports
+from . import __version__, console, dashboard, quotas, reports, usage
 from .accounts import AccountRepository
 from .audit import AuditLog, OperationLog
 from .commands import (
@@ -28,6 +28,7 @@ from .commands import (
     resolved_ssh_port,
     scan_sessions,
     traffic_summary,
+    usage_overview,
 )
 from .console import PLAIN, Theme
 from .errors import ValidationError
@@ -97,12 +98,46 @@ def sessions_screen(
 def bandwidth_screen(
     context: AppContext, theme: Theme | None = None, width: int | None = None
 ) -> str:
-    """Server traffic from the ledger and the stored account quotas."""
+    """Server traffic and measured per-account usage in two separate panels."""
     context.migrate()
     traffic = traffic_summary(context)
     accounts = context.service().managed_accounts()
+    overview = usage_overview(context, accounts=accounts)
+    readings = quotas.readings(
+        accounts,
+        overview,
+        warn_percent=context.config.quota_warn_percent,
+        alert_percent=context.config.quota_alert_percent,
+    )
     return reports.render_bandwidth(
-        traffic, accounts, context.config.tz, _theme(theme), _width(width)
+        traffic, accounts, overview, readings, context.config.tz, _theme(theme), _width(width)
+    )
+
+
+def account_usage_screen(
+    context: AppContext,
+    username: str,
+    history_days: int = 14,
+    theme: Theme | None = None,
+    width: int | None = None,
+) -> str:
+    """One account's measured usage: quota, day, month, lifetime and history."""
+    context.migrate()
+    account = context.service().get_account(username)
+    overview = usage_overview(context, record=False, accounts=[account])
+    with context.database.session() as connection:
+        account_usage = usage.account_usage(
+            connection, account, context.now, context.config.tz, history_days=history_days
+        )
+    reading = quotas.reading_for(
+        account,
+        account_usage,
+        warn_percent=context.config.quota_warn_percent,
+        alert_percent=context.config.quota_alert_percent,
+        measurable=overview.has_measurements,
+    )
+    return reports.render_account_usage(
+        account, account_usage, reading, context.config.tz, _theme(theme), _width(width)
     )
 
 
@@ -174,8 +209,16 @@ def account_list_page(
     current = min(max(page, 1), pages)
     start = (current - 1) * page_size
     sessions = scan_sessions(context)
+    accounts_page = accounts[start : start + page_size]
+    overview = usage_overview(context, record=False, accounts=accounts)
+    readings = quotas.readings(
+        accounts,
+        overview,
+        warn_percent=context.config.quota_warn_percent,
+        alert_percent=context.config.quota_alert_percent,
+    )
     rows = []
-    for account in accounts[start : start + page_size]:
+    for account in accounts_page:
         if sessions.for_user(account.username):
             online = "online"
         elif sessions.available:
@@ -183,14 +226,26 @@ def account_list_page(
         else:
             online = "unknown"
         created = format_local(account.created_at, context.config.tz).split(" ")[0]
+        status = account.status.value
+        if account.suspended_for_quota:
+            status += " (quota)"
+        reading = readings.get(account.id)
+        source = usage.source_for(account.protocol)
+        if source is not None and source.measured:
+            account_usage = overview.for_account(account.id)
+            used_bytes = account_usage.quota_used.total_bytes if account_usage else 0
+            percent = reading.percent_label() if reading is not None else "-"
+            used = f"{format_bytes(used_bytes)} ({percent})"
+        else:
+            used = "not measured"
         rows.append(
             [
                 account.username,
                 created,
                 account.expires_on.isoformat() if account.expires_on else "never",
-                account.status.value,
+                status,
                 account.quota_label,
-                "not measured",
+                used,
                 account.connections_label,
                 online,
             ]
@@ -198,7 +253,9 @@ def account_list_page(
     title = "ACCOUNT LIST" if pages == 1 else f"ACCOUNT LIST (PAGE {current} OF {pages})"
     notes = [
         stream.dim(
-            "Used: per-account traffic is not measured in this release, so it is never estimated."
+            "Used: measured traffic on this account's SSH connections since its quota "
+            "counters were last reset, with the share of the quota. Protocols without a "
+            "measurement source stay 'not measured', never estimated."
         ),
         stream.dim(
             "Max: simultaneous login sessions enforced by PAM maxlogins; "
@@ -786,7 +843,7 @@ def version_screen(
             "VERSION INFORMATION",
             [
                 ("DEIZZEN ORBIT", stream.value(__version__)),
-                ("Release phase", "Phase 2 - SSH account experience"),
+                ("Release phase", "Phase 3 - measured bandwidth and quotas"),
                 (
                     "Python",
                     f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
