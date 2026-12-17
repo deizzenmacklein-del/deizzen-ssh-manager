@@ -7,8 +7,9 @@ simultaneous login limits through PAM, measures each account's bandwidth, and
 enforces bandwidth quotas.
 
 The project is built in phases and this document only describes what exists.
-**Phase 6 (automatic sampling, systemd timers and run recovery) is
-implemented.** The SSH-WebSocket relay itself, welcome messages, the installer,
+**Phase 6 (automatic sampling, systemd timers and run recovery) is implemented
+and verified on booted Ubuntu 22.04.5 and 24.04.5 guests, including real
+reboots.** The SSH-WebSocket relay itself, welcome messages, the installer,
 backups and administrator authentication are **not implemented**.
 [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) classifies every
 requirement of the master specification, and
@@ -114,7 +115,9 @@ open work by ID so it cannot disappear between phases.
   15 minutes is marked failed on the next start. `schedule status` shows the
   timers, last success/failure and recent runs.
 * `deizzen diagnose` warns when sampling is disabled, the timer is missing or
-  stalled, or the last run failed.
+  stalled, or the last run failed. It also compares the configured `timezone`
+  with the host timezone and warns when the daily expiry timer would fire on a
+  different clock; both values are printed.
 * `deizzen schedule enable|disable|interval|remove` manages the timer without
   deleting the database or account history.
 
@@ -153,11 +156,11 @@ open work by ID so it cannot disappear between phases.
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest` (724 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5), 3.10.22 and 3.12.16 |
+| Tests, lint, format, strict typing | `pytest` (734 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5), 3.10.22 and 3.12.16 |
 | Real Linux account lifecycle | create, renew, suspend, activate, password change, connection limit, expiry revocation (twice, second run a no-op), delete with home directory, verified with `getent`, `chage --list` and `getent shadow` on Amazon Linux 2023, and again inside a real Ubuntu 22.04.5 root filesystem |
-| Ubuntu 22.04 LTS | 22.04.5 userspace from the official Ubuntu base image: full test suite green on its Python 3.10.12, `diagnose` reports OS/Python/database/PAM/commands `ok`, account lifecycle run, real SSH login stopped by a limit |
-| Ubuntu 24.04 LTS | 24.04.5 userspace from the official Ubuntu base image: full test suite green on its Python 3.12.3, same `diagnose` result, real SSH login stopped by a limit, limit removal lets the login through |
-| What the Ubuntu runs were not | a booted server: no systemd, so service start/stop, timers, Xray unit management and reboot behaviour are unverified |
+| Ubuntu 22.04 LTS | 22.04.5 official base image and a booted QEMU guest: full 734-test suite green on Python 3.10.12, `diagnose` reports OS/Python/database/PAM/commands `ok`, account lifecycle run, real SSH login stopped by a limit, systemd collector fired and the timers survived a real reboot |
+| Ubuntu 24.04 LTS | 24.04.5 official base image and a booted QEMU guest: full 734-test suite green on Python 3.12.3, same `diagnose` result, real SSH login stopped by a limit, systemd collector fired and the timers survived a real reboot |
+| Booted-host limits | the guests were QEMU systems with systemd PID 1, not a production VPS, and no Xray engine was installed in them; Xray unit behaviour on a booted host remains ORB-001 |
 | PAM `maxlogins` enforcement | proven with real `sshd` logins: limit 1 refused the second session (`There were too many logins for '<user>'`, exit 254), limit 2 refused the third, removal let it through - on Amazon Linux 2023, Ubuntu 22.04.5 and Ubuntu 24.04.5 |
 | Real Xray engine | Xray 26.11.9 on this development host: setup, config validation, backup, add/remove user through the API, inbound-user verification, and a full create/suspend/activate/renew/delete lifecycle for all three protocols |
 | Real proxy traffic | Xray clients through VLESS, VMess and Trojan transferred a known HTTPS page; StatsService reported each identity separately (`~5.4 KiB` down and `~0.9 KiB` up per connection) and the ledger stored exactly those deltas; a replay added nothing |
@@ -165,16 +168,15 @@ open work by ID so it cannot disappear between phases.
 | Proxy quota enforcement | Removing the VLESS client made the next VLESS connection fail; a VMess client on the same engine still connected. An established VLESS session is now closed by targeted `ss -K` when its address is unique to that identity; a shared address is skipped and reported |
 | Real HTTP Custom client | **not tested**: the field shape is documented by independent guides, but no Android client was driven and no SSH-WebSocket relay exists yet (ORB-007) |
 | SSH-WS bandwidth separately | **implemented, not verified through a relay**: a real sshd on a second listener produced separate direct (`1,421,349 B`) and WebSocket (`2,835,321 B`) rows, a replay added zero, and both count against the same account. The relay that would create the WebSocket side is still absent (ORB-002, ORB-007) |
-| Automatic sampling units | **implemented, not fired**: `schedule install` writes the units; `systemd-analyze verify` accepts every unit and `systemd-analyze calendar` accepts every interval on Ubuntu 22.04.5 (systemd 249) and 24.04.5 (systemd 255). Timer firing, `Persistent` catch-up, service failure recovery and a real reboot still need booted hosts (ORB-004, ORB-005) |
+| Automatic sampling and reboot | **verified on booted hosts**: on Ubuntu 22.04.5 (systemd 249.11) and 24.04.5 (255.4), both timers activated, the collector fired, a missed run was caught up, a missing `ss` produced a recorded failure and recovery, disable/re-enable and interval changes worked, removal kept the database, and a real reboot preserved the ledger, quota/expiry state and timers with no double counting (ORB-004, ORB-005) |
 | Third-party proxy clients | **not tested**: an Xray client is a real protocol client, but no Android/desktop VPN application was driven |
 | Proxy sessions and forced disconnect | **implemented and exercised on a real engine**: session counts and source addresses from the online map, targeted disconnect of one identity; shared addresses are refused. A per-account simultaneous-connection limit remains unsupported (ORB-013) |
 
 DEIZZEN has therefore proven Linux account automation, PAM limits, measured SSH
 bandwidth, a real Xray lifecycle with measured proxy bandwidth and targeted
-session termination, and the syntax and calendar expressions of its systemd
-units on both target Ubuntu releases. It has not proven a booted Ubuntu host,
-timer firing after boot, a real SSH-WebSocket relay test, or third-party phone
-clients.
+session termination, and systemd timers and reboot recovery on booted Ubuntu
+22.04.5 and 24.04.5 guests. It has not proven Xray under a booted systemd unit,
+a real SSH-WebSocket relay test, or third-party phone clients.
 Test one real client before handing accounts to customers;
 `docs/CLIENT_COMPATIBILITY.md` states exactly which format is verified and which
 is not, and `docs/VERIFICATION.md` records the commands used and how to repeat

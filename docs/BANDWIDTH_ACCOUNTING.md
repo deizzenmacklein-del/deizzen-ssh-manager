@@ -152,7 +152,10 @@ The rules that keep totals honest:
    under-counting or double-counting.
 
 Restarting DEIZZEN changes nothing: the ledger is SQLite on disk. A reboot does
-not lose history either; it only means open connections are gone.
+not lose history either; it only means open connections are gone. This was
+verified with real reboots of booted Ubuntu 22.04.5 and 24.04.5 guests: the
+schema, SSH usage rows, quota/expiry state and timers survived, sampling resumed,
+and the boot id separated old connection baselines from new ones.
 
 ## 5. Quotas and enforcement
 
@@ -330,8 +333,8 @@ targeted termination. The remaining work is tracked by ID in
 | ORB-001 | Trojan, VLESS and VMess accounting | Implemented and exercised on a real Xray engine: per-user counters, restart handling, quota revocation and targeted session termination. Not verified on a booted Ubuntu host or with third-party clients; shared addresses are not disconnected |
 | ORB-002 | SSH-WS separated from direct SSH | Implemented in the accounting layer for a dedicated `ssh_ws_listener_port`, with a real two-listener test; the relay that would create the WebSocket side is still absent, so the live relay path is unverified |
 | ORB-003 | Exact quota cutoff | Enforcement is at sample time, not at the byte limit. A controlled 1-second, ~1 MiB/s run measured 1,057,114 bytes of overshoot; the guarantee is still the first sample at or above the quota |
-| ORB-004 | Automatic sampling | The collector/expiry units, installer, run records and lock exist; units and calendars validate on systemd 249 and 255. Timer firing on a booted host is still unverified |
-| ORB-005 | Reboot recovery | Recovery code and `Persistent=true` units exist; a process restart is proven, a machine reboot is unverified |
+| ORB-004 | Automatic sampling | Implemented and verified on booted Ubuntu 22.04.5/24.04.5: timer firing, `Persistent` catch-up, failure recovery, disable/re-enable, interval change and removal |
+| ORB-005 | Reboot recovery | Implemented and verified with real reboots on both booted Ubuntu releases: ledger, baselines, quota/expiry state and timers survived; no double counting |
 
 ### What the current enforcement guarantees
 
@@ -366,9 +369,9 @@ the documentation must not describe it as one.
 
 The collector, identity mapping, replay protection, restart handling, online
 session counts and targeted disconnect exist and were exercised against a real
-engine (see section 6). What remains is a booted Ubuntu host, a third-party
-client check and a per-account simultaneous-connection limit (Xray exposes no
-such limit in the selected API). Sharing a source address correctly causes the
+engine (see section 6). What remains is a booted Ubuntu host with Xray, a
+third-party client check and a per-account simultaneous-connection limit (Xray
+exposes no such limit in the selected API). Sharing a source address correctly causes the
 disconnect to be refused rather than risking another account; that is ORB-013.
 
 ### What automatic sampling changes
@@ -376,6 +379,7 @@ disconnect to be refused rather than risking another account; that is ORB-013.
 The collector timer replaces the operator cron line with a fixed, persistent
 interval (60 seconds by default). That narrows the lost tail and makes the
 `R x T` bound meaningful: at ~1 MiB/s and a 60-second interval the worst case is
-about 60 MiB, far larger than the 1-second lab run. The overshoot at the default
-interval has not yet been measured on a booted host; ORB-003 remains partial.
-A fixed interval does not turn sampling into an exact cutoff.
+about 60 MiB, far larger than the 1-second lab run. The timer itself now fires
+on booted Ubuntu hosts (ORB-004), but the overshoot at the default interval has
+not been measured there; ORB-003 remains partial. A fixed interval does not turn
+sampling into an exact cutoff.

@@ -16,7 +16,12 @@ nothing, and the expiry sweep only examines accounts that are still active.
 The expiry sweep itself decides whether an account has expired in the timezone
 configured by `timezone`; the timer only starts the process. Keep the host
 timezone aligned with `timezone` so the daily run happens shortly after local
-midnight. The automation screen prints both values.
+midnight. The automation screen and `deizzen diagnose` print both the configured
+and the host zone. A mismatch is a `WARN` with both names, because the timer
+would fire on a different local clock than the operator chose; a host whose zone
+name cannot be read is never reported as a match. A copied `/etc/localtime` is
+compared with `/etc/timezone`; if they disagree, or localtime is missing, the
+zone name is reported as unknown, not as the stale name file says.
 
 ## Configuration
 
@@ -112,7 +117,8 @@ states, the next and last timer trigger, the last successful and failed run, and
 the recent run table. `deizzen diagnose` adds an **Automatic sampling** check:
 it warns when sampling is disabled, the timer is absent or stalled, the last run
 failed, or no successful run is recorded. A systemd that cannot be queried is
-reported as `unknown`, not as an inactive timer.
+reported as `unknown`, not as an inactive timer. It also reports the configured
+and host timezones and warns when they differ.
 
 ## What a reboot does and does not change
 
@@ -131,15 +137,21 @@ SQLite, so they survive a reboot. After boot:
 
 ## Limits and unverified points
 
-* **No booted Ubuntu host was available in this change.** The units were
-  validated with `systemd-analyze verify` and every calendar expression with
-  `systemd-analyze calendar` inside real Ubuntu 22.04.5 (systemd 249) and
-  24.04.5 (systemd 255) root filesystems. Timer firing, `Persistent` catch-up,
-  service failure recovery and a real reboot are still ORB-004/ORB-005 and must
-  be run on disposable booted hosts.
+* **Booted-host verification is complete for the timer and SSH ledger.** Two
+  disposable QEMU guests were booted with systemd as PID 1: Ubuntu 22.04.5
+  (systemd 249.11) and 24.04.5 (255.4). On both, the collector fired without
+  manual help, a run missed while the timer was stopped was caught up once, a
+  missing `ss` produced a recorded failure and the next run recovered, disable
+  and re-enable worked, the interval change rewrote the calendar, and removal
+  kept the database and accounts. Each guest was rebooted; the schema, SSH usage,
+  quota/expiry state and timers survived, sampling resumed and no bytes were
+  counted twice. The evidence is in [`VERIFICATION.md`](VERIFICATION.md).
+* **Xray under a booted systemd unit is not covered by those guests.** No Xray
+  engine was installed there, so Xray sampling and recovery remain ORB-001.
 * The daily expiry timer uses the host clock because systemd 249 rejects a named
   timezone in `OnCalendar`. The app's expiry boundary still uses `timezone`;
-  keep the two aligned.
+  keep the two aligned, and check the new diagnostics warning after changing
+  either value.
 * A sample measures at a point in time. A session that closes between samples
   loses its final interval, and a quota can be exceeded between samples. The
   timer makes the interval bounded, but it does not make enforcement byte-exact

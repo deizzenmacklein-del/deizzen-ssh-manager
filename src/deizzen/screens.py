@@ -35,6 +35,7 @@ from .commands import (
     usage_overview,
 )
 from .console import PLAIN, Theme
+from .diagnostics import CheckStatus, check_timezone, read_host_timezone
 from .errors import ValidationError
 from .models import Account, AccountStatus, Protocol
 from .protocols import ProtocolKey
@@ -675,6 +676,8 @@ def automation_screen(
     stream = _theme(theme)
     report = automation_report(context)
     schedule = report.schedule
+    host_zone = read_host_timezone()
+    timezone_check = check_timezone(context.config, host_zone)
     collector_state = schedule.collector_timer.state.value
     expiry_state = schedule.expiry_timer.state.value
     next_sampling = schedule.collector_clock.next_run or "not scheduled"
@@ -712,10 +715,11 @@ def automation_screen(
         ("Samples recorded", str(report.usage_sample_count)),
     ]
     expiry_rows = [
+        ("Daily sweep time", f"{context.config.maintenance_time} host local time"),
+        ("Configured timezone", context.config.timezone),
         (
-            "Daily sweep time",
-            f"{context.config.maintenance_time} host local time "
-            f"(expiry boundary uses {context.config.timezone})",
+            "Host timezone",
+            f"{host_zone.label} ({host_zone.source})",
         ),
         (
             "Unit files",
@@ -736,6 +740,25 @@ def automation_screen(
         "\n".join(console.panel("AUTOMATIC SAMPLING", sampling_rows, stream, _width(width))),
         "\n".join(console.panel("SCHEDULED EXPIRY", expiry_rows, stream, _width(width))),
     ]
+    if timezone_check.status is CheckStatus.WARN:
+        blocks.append(
+            "\n".join(
+                console.boxed(
+                    "TIMEZONE MISMATCH",
+                    [
+                        stream.yellow(timezone_check.detail),
+                        "",
+                        stream.dim(
+                            "The daily expiry timer uses the host clock. Align the host "
+                            "timezone with 'timezone' (for example with "
+                            "'timedatectl set-timezone <name>') or move the daily run."
+                        ),
+                    ],
+                    stream,
+                    _width(width),
+                )
+            )
+        )
 
     accounts = managed_accounts(context)
     due = [

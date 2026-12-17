@@ -198,6 +198,8 @@ def test_automation_status_runs_from_more_actions(
     assert code == 0
     assert "AUTOMATIC SAMPLING" in out
     assert "SCHEDULED EXPIRY" in out
+    assert "Configured timezone" in out
+    assert "Host timezone" in out
     assert "not installed" in " ".join(out.replace("|", " ").split())
 
 

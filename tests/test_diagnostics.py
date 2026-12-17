@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import shutil
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -155,6 +156,141 @@ def test_login_limits_report_an_invalid_config_path_instead_of_crashing(
     assert checks[0].status is diagnostics.CheckStatus.WARN
     assert checks[1].status is diagnostics.CheckStatus.FAIL
     assert ".conf" in checks[1].detail
+
+
+def test_timezone_check_reports_the_configured_and_host_names(config: Config) -> None:
+    configured = replace(config, timezone="Europe/Berlin")
+    check = diagnostics.check_timezone(
+        configured,
+        diagnostics.HostTimezone("Europe/Berlin", "/etc/timezone", timedelta(hours=1)),
+    )
+    assert check.status is diagnostics.CheckStatus.OK
+    assert "Europe/Berlin" in check.detail
+    assert "/etc/timezone" in check.detail
+
+
+def test_timezone_mismatch_is_a_warning_with_both_values(config: Config) -> None:
+    configured = replace(config, timezone="Europe/Berlin")
+    check = diagnostics.check_timezone(
+        configured,
+        diagnostics.HostTimezone("UTC", "/etc/timezone", timedelta(0)),
+    )
+    assert check.status is diagnostics.CheckStatus.WARN
+    assert "Europe/Berlin" in check.detail
+    assert "UTC" in check.detail
+    assert "host-local" in check.detail
+
+
+def test_utc_aliases_are_the_same_zone(config: Config) -> None:
+    configured = replace(config, timezone="UTC")
+    check = diagnostics.check_timezone(
+        configured,
+        diagnostics.HostTimezone("Etc/UTC", "/etc/timezone", timedelta(0)),
+    )
+    assert check.status is diagnostics.CheckStatus.OK
+
+
+def test_an_unreadable_host_zone_is_not_called_a_match(config: Config) -> None:
+    check = diagnostics.check_timezone(
+        config,
+        diagnostics.HostTimezone(None, "current local offset", timedelta(hours=2)),
+    )
+    assert check.status is diagnostics.CheckStatus.WARN
+    assert "UTC+02:00" in check.detail
+    assert "could not be read" in check.detail
+
+
+def test_offset_label_formats_both_directions() -> None:
+    assert diagnostics.offset_label(timedelta(hours=2)) == "UTC+02:00"
+    assert diagnostics.offset_label(-timedelta(hours=5, minutes=30)) == "UTC-05:30"
+
+
+def test_timezone_name_is_confirmed_by_a_copied_localtime(tmp_path: Path) -> None:
+    source = Path("/usr/share/zoneinfo/Europe/Berlin")
+    if not source.is_file():
+        pytest.skip("the host has no zoneinfo files to copy")
+    zone_root = tmp_path / "zoneinfo"
+    zone = zone_root / "Europe" / "Berlin"
+    zone.parent.mkdir(parents=True)
+    zone.write_bytes(source.read_bytes())
+    localtime = tmp_path / "localtime"
+    localtime.write_bytes(zone.read_bytes())
+    timezone_file = tmp_path / "timezone"
+    timezone_file.write_text("# set by the installer\nEurope/Berlin\n", encoding="utf-8")
+    reading = diagnostics.read_host_timezone(
+        timezone_file=timezone_file,
+        localtime_file=localtime,
+        zoneinfo_root=zone_root,
+    )
+    assert reading.name == "Europe/Berlin"
+    assert "localtime copy" in reading.source
+    assert reading.offset is not None
+
+
+def test_host_timezone_falls_back_to_the_current_offset(tmp_path: Path) -> None:
+    reading = diagnostics.read_host_timezone(
+        timezone_file=tmp_path / "missing-timezone",
+        localtime_file=tmp_path / "missing-localtime",
+        zoneinfo_root=tmp_path / "zoneinfo",
+    )
+    assert reading.name is None
+    assert reading.offset is not None
+    assert reading.label.startswith("UTC")
+
+
+def test_a_non_utf8_timezone_file_does_not_crash_the_check(tmp_path: Path) -> None:
+    timezone_file = tmp_path / "timezone"
+    timezone_file.write_bytes(b"\xff\xfe")
+    reading = diagnostics.read_host_timezone(
+        timezone_file=timezone_file,
+        localtime_file=tmp_path / "missing-localtime",
+        zoneinfo_root=tmp_path / "zoneinfo",
+    )
+    assert reading.name is None
+    assert reading.offset is not None
+
+
+def test_missing_or_broken_localtime_does_not_trust_the_name_file(tmp_path: Path) -> None:
+    timezone_file = tmp_path / "timezone"
+    timezone_file.write_text("Europe/Berlin\n", encoding="utf-8")
+    localtime = tmp_path / "localtime"
+    reading = diagnostics.read_host_timezone(
+        timezone_file=timezone_file,
+        localtime_file=localtime,
+        zoneinfo_root=tmp_path / "zoneinfo",
+    )
+    assert reading.name is None
+    assert "does not confirm" in reading.source
+    localtime.symlink_to(tmp_path / "nowhere")
+    reading = diagnostics.read_host_timezone(
+        timezone_file=timezone_file,
+        localtime_file=localtime,
+        zoneinfo_root=tmp_path / "zoneinfo",
+    )
+    assert reading.name is None
+    assert "does not confirm" in reading.source
+
+
+def test_a_copied_localtime_must_match_the_timezone_file(tmp_path: Path) -> None:
+    source = Path("/usr/share/zoneinfo/Etc/UTC")
+    other = Path("/usr/share/zoneinfo/Europe/Berlin")
+    if not source.is_file() or not other.is_file():
+        pytest.skip("the host has no zoneinfo files to copy")
+    zone_root = tmp_path / "zoneinfo"
+    zone = zone_root / "Etc" / "UTC"
+    zone.parent.mkdir(parents=True)
+    zone.write_bytes(source.read_bytes())
+    localtime = tmp_path / "localtime"
+    localtime.write_bytes(zone.read_bytes())
+    timezone_file = tmp_path / "timezone"
+    timezone_file.write_text("Etc/UTC\n", encoding="utf-8")
+    reading = diagnostics.read_host_timezone(timezone_file, localtime, zone_root)
+    assert reading.name == "Etc/UTC"
+    assert "localtime copy" in reading.source
+    localtime.write_bytes(other.read_bytes())
+    reading = diagnostics.read_host_timezone(timezone_file, localtime, zone_root)
+    assert reading.name is None
+    assert "does not confirm" in reading.source
 
 
 def test_bandwidth_measurement_needs_ss(monkeypatch: pytest.MonkeyPatch) -> None:

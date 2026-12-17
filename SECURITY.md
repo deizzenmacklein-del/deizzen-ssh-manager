@@ -134,9 +134,9 @@ layer. The consequences are part of the policy, not a bug:
   independently of the limit;
 * `pam_limits` documents a race for simultaneous logins, so the limit is a
   strong session cap rather than a guarantee at the exact millisecond;
-* the check only proves that `pam_limits.so` appears in the sshd PAM session
-  chain. A login was not driven through PAM in development, so the end-to-end
-  enforcement remains unverified (see `docs/REQUIREMENTS_MAP.md`);
+* the check proves that `pam_limits.so` appears in the sshd PAM session chain;
+  live blocked logins were verified on Ubuntu 22.04.5, Ubuntu 24.04.5 and Amazon
+  Linux 2023 (limit, boundary and removal), but not in the booted timer guests;
 * PAM configuration is a host prerequisite. DEIZZEN does not edit
   `/etc/pam.d`, because a mistake there can lock every administrator out. If the
   chain is missing the module, the operation is refused and the console shows
@@ -188,12 +188,11 @@ not erase the record of what happened.
 
 These are real and must be closed before the affected feature is advertised:
 
-1. **A booted Ubuntu host is unverified.** The account lifecycle, PAM login
-   limits, bandwidth measurement and quota locking were run inside real Ubuntu
-   22.04.5 and 24.04.5 root filesystems, but without systemd PID 1. The generated
-   units and every calendar expression pass the systemd 249 and 255 validators,
-   but timer firing, `Persistent` catch-up and reboot recovery still have to be
-   proven on a disposable booted VPS.
+1. **Xray on a booted Ubuntu host is unverified.** Systemd timers, SSH usage,
+   quota/expiry state and reboot recovery were proven on booted Ubuntu 22.04.5
+   and 24.04.5 QEMU guests with systemd PID 1. Those guests had no Xray engine,
+   so the Xray systemd unit, engine restart recovery and proxy sampling under
+   systemd still need a disposable booted Ubuntu host (ORB-001/ORB-006).
 2. **No authentication.** The interface is a local terminal command wrapped in
    `sudo`. There is no administrator login, role or permission model, so anyone
    able to run `deizzen` with `sudo` can manage accounts. Access control is
@@ -213,10 +212,10 @@ These are real and must be closed before the affected feature is advertised:
    identity's established TCP sessions are now closed when its address is unique;
    a shared address, a UDP/QUIC session or a hidden engine client remains a
    documented gap.
-7. **Live PAM enforcement is proven on the hosts that were tested, not on a
-   booted Ubuntu server.** Real `sshd` logins were refused by a stored limit on
-   Ubuntu 22.04.5, Ubuntu 24.04.5 and Amazon Linux 2023; a systemd-booted Ubuntu
-   VPS was not available. Re-check with `deizzen limits` after installation.
+7. **Live PAM enforcement was proven in Ubuntu userspaces and on Amazon Linux
+   2023, not in the booted timer guests.** The booted Ubuntu 22.04.5/24.04.5
+   guests accepted real SSH logins, but no stored `maxlogins` limit was exercised
+   there. Re-check with `deizzen limits` after installation.
 8. **No third-party client is tested.** Proxy share links and the SSH quick field
    are documented in `docs/CLIENT_COMPATIBILITY.md`; an Xray client verified the
    protocol and counters, but no Android/desktop VPN application was driven. The

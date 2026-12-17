@@ -15,8 +15,10 @@ import os
 import shutil
 import sys
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import migrations, scheduler
 from .config import Config
@@ -56,6 +58,188 @@ MIN_FREE_DISK_RATIO = 0.10
 
 #: Oldest interpreter DEIZZEN supports (Ubuntu 22.04 ships 3.10).
 MINIMUM_PYTHON = (3, 10)
+
+#: Files that identify the timezone the host clock and the daily timer use.
+#: ``/etc/localtime`` is what libc actually reads; ``/etc/timezone`` is the
+#: Debian/Ubuntu name file and is the fallback when localtime is a copied file.
+TIMEZONE_FILE = Path("/etc/timezone")
+LOCALTIME_FILE = Path("/etc/localtime")
+ZONEINFO_ROOT = Path("/usr/share/zoneinfo")
+
+#: Names that all mean UTC. A host reporting ``Etc/UTC`` is not a mismatch when
+#: DEIZZEN is configured for ``UTC``; the aliases describe the same zone.
+UTC_ALIASES = frozenset(
+    {"UTC", "Etc/UTC", "GMT", "Etc/GMT", "Universal", "Etc/Universal", "Zulu", "Etc/Zulu"}
+)
+
+
+@dataclass(frozen=True)
+class HostTimezone:
+    """The host timezone as far as it can be read, with its source.
+
+    ``name`` is an IANA name only when one was actually found. A host whose
+    ``/etc/localtime`` is a copied file cannot be named without guessing, so the
+    reading falls back to the current offset and says that the name is unknown.
+    """
+
+    name: str | None
+    source: str
+    offset: timedelta | None = None
+
+    @property
+    def label(self) -> str:
+        if self.name:
+            return self.name
+        if self.offset is not None:
+            return offset_label(self.offset)
+        return "unknown"
+
+
+def offset_label(value: timedelta) -> str:
+    """Format a UTC offset as ``UTC+02:00`` or ``UTC-05:30``."""
+    total = int(value.total_seconds())
+    sign = "+" if total >= 0 else "-"
+    hours, remainder = divmod(abs(total), 3600)
+    minutes = remainder // 60
+    return f"UTC{sign}{hours:02d}:{minutes:02d}"
+
+
+def _zone_offset(name: str) -> timedelta | None:
+    try:
+        return datetime.now(tz=ZoneInfo(name)).utcoffset()
+    except (OSError, ZoneInfoNotFoundError, ValueError):
+        return None
+
+
+def _local_offset() -> timedelta | None:
+    try:
+        return datetime.now().astimezone().utcoffset()
+    except (OSError, ValueError):
+        return None
+
+
+def _name_from_timezone_file(path: Path) -> str | None:
+    """Read Debian/Ubuntu's ``/etc/timezone``, accepting only a valid zone name."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    for raw in text.splitlines():
+        candidate = raw.strip()
+        if not candidate or candidate.startswith("#") or any(char.isspace() for char in candidate):
+            continue
+        try:
+            ZoneInfo(candidate)
+        except (OSError, ZoneInfoNotFoundError, ValueError):
+            return None
+        return candidate
+    return None
+
+
+def _name_from_localtime_symlink(path: Path, zoneinfo_root: Path) -> str | None:
+    """Read the IANA name from the ``/etc/localtime`` symlink, when it has one."""
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return None
+    try:
+        relative = resolved.relative_to(zoneinfo_root)
+    except ValueError:
+        return None
+    name = relative.as_posix()
+    # Some distributions symlink through the posix/ or right/ trees; the zone
+    # name itself is the part after that directory.
+    if name.startswith(("posix/", "right/")):
+        name = name.split("/", 1)[1]
+    try:
+        ZoneInfo(name)
+    except (OSError, ZoneInfoNotFoundError, ValueError):
+        return None
+    return name
+
+
+def _localtime_confirms(localtime_file: Path, zoneinfo_root: Path, name: str) -> bool:
+    """Whether the copied ``/etc/localtime`` agrees with a zone name.
+
+    A missing localtime (including a dangling symlink) does not confirm any name:
+    libc uses UTC in that state, so a name file left behind must not be reported
+    as the clock's zone. A copied file is compared byte for byte.
+    """
+    try:
+        return localtime_file.read_bytes() == (zoneinfo_root / name).read_bytes()
+    except OSError:
+        return False
+
+
+def read_host_timezone(
+    timezone_file: Path = TIMEZONE_FILE,
+    localtime_file: Path = LOCALTIME_FILE,
+    zoneinfo_root: Path = ZONEINFO_ROOT,
+) -> HostTimezone:
+    """Identify the host timezone without changing it.
+
+    The ``/etc/localtime`` symlink names the zone libc actually reads, so it is
+    checked first. When localtime is a copied file, the name from ``/etc/timezone``
+    is accepted only if the two files match. A missing localtime is never named
+    from ``/etc/timezone``, because libc then uses UTC; the zone is reported as
+    unknown so a stale name file cannot produce a false all-clear. The current
+    fixed offset is the last resort.
+    """
+    name = _name_from_localtime_symlink(localtime_file, zoneinfo_root)
+    if name is not None:
+        return HostTimezone(name, f"{localtime_file} symlink", _zone_offset(name))
+    name = _name_from_timezone_file(timezone_file)
+    if name is not None:
+        if _localtime_confirms(localtime_file, zoneinfo_root, name):
+            return HostTimezone(name, f"{localtime_file} copy", _zone_offset(name))
+        offset = _local_offset()
+        return HostTimezone(
+            None,
+            f"{localtime_file} does not confirm {timezone_file}",
+            offset,
+        )
+    offset = _local_offset()
+    return HostTimezone(None, "current local offset", offset)
+
+
+def _same_timezone(configured: str, host: str | None) -> bool:
+    if host is None:
+        return False
+    if configured in UTC_ALIASES and host in UTC_ALIASES:
+        return True
+    return configured == host
+
+
+def check_timezone(config: Config, host: HostTimezone | None = None) -> Check:
+    """Compare DEIZZEN's configured timezone with the host clock.
+
+    The daily expiry timer fires at ``maintenance_time`` on the host clock, while
+    the sweep decides whether an account expired in ``config.timezone``. If the
+    two differ, the run happens at a different local time than the operator set,
+    so this is reported as a warning with both values rather than hidden.
+    """
+    reading = host if host is not None else read_host_timezone()
+    configured = config.timezone
+    if _same_timezone(configured, reading.name):
+        return Check(
+            "Timezone",
+            CheckStatus.OK,
+            f"configured {configured}; host {reading.label} ({reading.source})",
+        )
+    if reading.name is None:
+        return Check(
+            "Timezone",
+            CheckStatus.WARN,
+            f"configured {configured}; host {reading.label} ({reading.source}); the host "
+            "zone name could not be read, so its daylight-saving rules cannot be compared",
+        )
+    return Check(
+        "Timezone",
+        CheckStatus.WARN,
+        f"configured {configured} but host is {reading.label} ({reading.source}); the daily "
+        "expiry timer fires at host-local time - set the host timezone to match or change "
+        "'timezone'",
+    )
 
 
 def check_operating_system(snapshot: SystemSnapshot) -> Check:
@@ -394,6 +578,7 @@ def run_diagnostics(
         check_privileges(),
     ]
     checks.extend(check_config(config))
+    checks.append(check_timezone(config))
     checks.extend(check_database(database))
     checks.append(check_state_directory(config))
     checks.extend(check_ssh_configuration(config))

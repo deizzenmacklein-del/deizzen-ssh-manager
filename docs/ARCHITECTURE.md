@@ -156,6 +156,12 @@ history: a run is written even when measurement is unavailable, and a row left
 The daily timer uses the host clock because systemd 249 rejects a named timezone
 in `OnCalendar`. The expiry boundary itself still uses `deizzen.yaml`'s
 `timezone`; [`AUTOMATION.md`](AUTOMATION.md) states the alignment requirement.
+`diagnostics.read_host_timezone` reads the `/etc/localtime` symlink first (the
+zone libc actually uses). If localtime is a copied file, `/etc/timezone` names it
+only when the two files match; if localtime is missing, the zone is reported as
+unknown rather than taken from the name file, because libc then uses UTC. It
+prints both zones and warns when they differ; it never silently assumes the
+configured zone is the one the host clock uses.
 
 ## Status transitions
 
@@ -378,7 +384,7 @@ the build.
 | --- | --- |
 | Real Linux account lifecycle | Amazon Linux 2023 and a real Ubuntu 22.04.5 root filesystem, verified with `getent`, `chage --list`, `getent shadow` and a real SSH login |
 | Login-limit file and PAM-chain check | both Ubuntu releases plus the development machine, with real `sshd` logins; see "Login limits" above |
-| Ubuntu 22.04 / 24.04 | official Ubuntu base images (22.04.5, 24.04.5): full suite on their own Python, `deizzen diagnose`, account lifecycle and PAM enforcement. systemd 249 and 255 validate every generated unit and calendar expression, but the containers are not booted, so timer firing and reboot behaviour remain unverified |
+| Ubuntu 22.04 / 24.04 | official Ubuntu base images (22.04.5, 24.04.5): full 734-test suite on their own Python, `deizzen diagnose`, account lifecycle and PAM enforcement. Booted QEMU guests with systemd PID 1 also ran the collector timer and expiry oneshot, `Persistent` catch-up, a recorded failure and recovery, disable/re-enable/interval/removal, and a real reboot that preserved the SSH ledger, quota/expiry state and timers. Xray under a booted unit remains unverified |
 | Per-account bandwidth and quota enforcement | a real Ubuntu 22.04.5 root filesystem with a real `sshd` and client: byte-exact attribution, an idempotent second sample, and a quota lock that removed the shell, locked the password, terminated the open sessions and refused the next login |
 | Xray integration | Xray 26.11.9 on the development host: validated setup for all three protocols, real clients, distinct StatsService counters, replay, engine restart, quota revocation, targeted session termination and the full lifecycle; see `docs/VERIFICATION.md` |
 | Client connection formats | proxy links exercised with an Xray client; no third-party app or SSH-WebSocket relay. See `docs/CLIENT_COMPATIBILITY.md` |

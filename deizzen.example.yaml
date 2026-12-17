@@ -24,6 +24,8 @@
 # ssh_ws_listener_port: 10022
 
 # Timezone used for displayed dates and expiry boundaries (UTC by default).
+# The daily expiry timer uses the host clock. `deizzen diagnose` prints both
+# values and warns when the host timezone differs from this setting.
 # timezone: Europe/Berlin
 
 # lab | staging | production - recorded in every audit event.

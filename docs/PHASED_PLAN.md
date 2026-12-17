@@ -36,7 +36,7 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | Primary domain stored once and reused on receipts | implemented and verified |
 | HTTP Custom payload generation | implemented; values verified against a real login, but the relay and client path are not tested (ORB-007) |
 | Tests, lint, type check, CI on Python 3.10 and 3.12 | implemented and verified |
-| Ubuntu 22.04 / 24.04 compatibility | userspace verified on the official 22.04.5 and 24.04.5 base images; a booted host (services, timers, reboot) is unverified (ORB-005) |
+| Ubuntu 22.04 / 24.04 compatibility | verified in official 22.04.5 and 24.04.5 base images and in booted QEMU guests with systemd PID 1: services, timers and real reboots (ORB-004/ORB-005) |
 
 ### SSH account experience (Phase 2, implemented; client verification open)
 
@@ -52,7 +52,7 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | Nginx `CONNECT` payload | implemented; **relay absent, not tested** (ORB-007) |
 | HTTP Custom WebSocket payload | implemented; **relay absent, not tested** (ORB-007) |
 | Client compatibility matrix | implemented as `docs/CLIENT_COMPATIBILITY.md`; it states what is unverified |
-| Ubuntu 22.04 / 24.04 for the above | userspace verified on the official 22.04.5 and 24.04.5 base images; booted-host behaviour (systemd services, timers, reboot) is unverified (ORB-005) |
+| Ubuntu 22.04 / 24.04 for the above | verified in the official 22.04.5 and 24.04.5 base images and in booted QEMU guests with systemd; the HTTP Custom client path remains ORB-007 |
 
 ### Measured bandwidth and quotas (Phase 3, delivered for SSH)
 
@@ -73,8 +73,8 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | SSH-WS counted separately from SSH | implemented for a dedicated `ssh_ws_listener_port`; a real two-listener run produced separate rows, but the relay path is unverified - ORB-002 |
 | Exact quota cutoff | not implemented - ORB-003: enforcement is at sample time; a controlled 1-second run measured about 1.008 MiB overshoot at ~1 MiB/s |
 | Proxy session counts and forced disconnect | implemented and exercised on a real Xray engine; a unique source address is targeted, a shared address is refused - ORB-013 (per-account limits still unsupported) |
-| Automatic sampling | not implemented - ORB-004, Phase 6: manual command or operator-installed cron only |
-| Reboot recovery | unverified - ORB-005: process restart is proven, a machine reboot is not |
+| Automatic sampling | implemented and verified on booted Ubuntu 22.04.5/24.04.5 - ORB-004 |
+| Reboot recovery | implemented and verified with real reboots on both booted Ubuntu releases - ORB-005 |
 
 ### Outstanding work tracked by ID
 
@@ -93,8 +93,8 @@ view by phase.
 | ORB-003 | Exact quota cutoff investigation and measurement | 5, measured; still partial |
 | ORB-008 | Welcome message management | 5 |
 | ORB-013 | Proxy session monitoring, forced disconnect and connection limits | 5, partial: monitoring/disconnect done, limits unsupported |
-| ORB-004 | Automatic sampling timer | 6, units implemented; booted timer check in 7 |
-| ORB-005 | Reboot recovery verification | 6, rechecked in 7 |
+| ORB-004 | Automatic sampling timer | 6, implemented and verified on booted Ubuntu 22.04.5/24.04.5 |
+| ORB-005 | Reboot recovery verification | 6, implemented and verified with real reboots on both targets |
 | ORB-009 | DNS check after a domain change | 6 |
 | ORB-010 | Installer, OS preflight, dependency checks and the domain prompt | 6 |
 | ORB-011 | Backup and restore | 6 |
@@ -137,7 +137,7 @@ refer to this table.
 
 Scope: the implemented rows above.
 
-Exit criteria, all met for userspace; the booted-host item is tracked as ORB-005:
+Exit criteria, all met in userspaces and booted QEMU guests:
 
 * `create ssh`, `list`, `show`, `renew`, `suspend`, `activate`, `passwd`,
   `delete` and `expire` work against the Linux user database, verified with
@@ -149,10 +149,10 @@ Exit criteria, all met for userspace; the booted-host item is tracked as ORB-005
 * Every menu option opens a real screen; a test fails if one does not.
 * Tests, lint and type checks pass on Python 3.10 and 3.12.
 
-Verified on the development machine (Amazon Linux 2023) and in real
-Ubuntu 22.04.5 and 24.04.5 userspaces. **A booted Ubuntu server with systemd
-remains unverified**, so service management, timers and reboot recovery are
-still the first open item on a disposable VPS.
+Verified on the development machine (Amazon Linux 2023), in real Ubuntu 22.04.5
+and 24.04.5 userspaces, and in booted QEMU guests of both releases. The guests
+ran systemd as PID 1, fired the timers and survived real reboots; see
+[`VERIFICATION.md`](VERIFICATION.md).
 
 ### Phase 2 - SSH account experience (implemented, client verification open)
 
@@ -173,8 +173,8 @@ lifecycle run on disposable Ubuntu 22.04 and 24.04 machines.
 State: the code and the compatibility matrix are in place, the limits file, PAM
 chain and live blocked logins are verified on Ubuntu 22.04.5, Ubuntu 24.04.5 and
 Amazon Linux 2023, and `deizzen diagnose` plus one account lifecycle were run in
-both Ubuntu userspaces. What remains is a real HTTP Custom connection (needs the
-relay and the app) and a booted Ubuntu host. Phase 2 therefore stays open on that
+both Ubuntu userspaces and booted guests. What remains is a real HTTP Custom
+connection (needs the relay and the app). Phase 2 therefore stays open on that
 client verification, not on implementation.
 
 ### Phase 3 - Measured bandwidth and quotas (complete for SSH)
@@ -193,9 +193,9 @@ zero, two accounts never mix, an exhausted quota really stops the account and
 refuses the next login, and usage survives a process restart.
 
 Open and explicitly carried: proxy accounting (ORB-001), SSH-WS separation
-(ORB-002), exact cutoff (ORB-003), automatic sampling (ORB-004), and reboot
-recovery (ORB-005). **Phase 3 is complete for SSH only, not for the proxy
-protocols.**
+(ORB-002) and exact cutoff (ORB-003). Automatic sampling (ORB-004) and reboot
+recovery (ORB-005) were completed and verified in Phase 6. **Phase 3 is complete
+for SSH only, not for the proxy protocols.**
 
 ### Phase 4 - Protocol integrations and proxy accounting (delivered for proxy accounts)
 
@@ -244,17 +244,20 @@ the installer with OS preflight and domain prompt, the DNS check after a domain
 change, backup and restore, administrator authentication and permissions, safe
 port changes, update management, and the optional integrations.
 
-Delivered in this change: the generated collector and expiry units, the safe
-installer, the sampling lock, `maintenance_runs`, schedule status and diagnostics,
+Delivered: the generated collector and expiry units, the safe installer, the
+sampling lock, `maintenance_runs`, schedule status, timezone consistency checks
 and the daily expiry timer. `systemd-analyze verify`/`calendar` pass on the
-target systemd 249 and 255; the 724-test suite passes on Python 3.10 and 3.12,
-including real Ubuntu 22.04.5 and 24.04.5 userspaces.
+target systemd 249 and 255, and the 734-test suite passes on Python 3.10 and
+3.12, including real Ubuntu 22.04.5 and 24.04.5 userspaces and booted guests.
+On the booted guests the timers fired, caught up a missed run, recorded a failure
+and recovery, obeyed disable/re-enable and interval changes, removed cleanly, and
+survived real reboots with the ledger, quota/expiry state and timer state intact
+(ORB-004, ORB-005).
 
-Still open: observing the timer fire and catch up a missed run on a booted host
-(ORB-004), the reboot matrix (ORB-005), a scheduled health command, the installer
-with the domain prompt (ORB-010), backup/restore (ORB-011), administrator
-authentication (ORB-012), DNS verification (ORB-009), safe port changes
-(ORB-016), updates (ORB-018) and the optional integrations (ORB-017).
+Still open: a scheduled health command, the installer with the domain prompt
+(ORB-010), backup/restore (ORB-011), administrator authentication (ORB-012), DNS
+verification (ORB-009), safe port changes (ORB-016), updates (ORB-018) and the
+optional integrations (ORB-017).
 
 Exit criteria: automatic sampling runs on a timer and catches up a missed run
 (ORB-004); the timer fires after reboot and the reboot matrix passes on Ubuntu
@@ -266,7 +269,9 @@ reports whether the name actually resolves (ORB-009).
 ### Phase 7 - Final verification
 
 Scope: full regression, Ubuntu compatibility on both booted targets, real-client
-tests, reboot and recovery matrix, security review, documentation review.
+tests, reboot and recovery matrix, security review, documentation review. The
+timer/reboot matrix (ORB-004/ORB-005) is complete; Xray under a booted unit and
+third-party clients remain.
 
 Exit criteria: every row of `REQUIREMENTS_MAP.md` and
 [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md) is either verified or

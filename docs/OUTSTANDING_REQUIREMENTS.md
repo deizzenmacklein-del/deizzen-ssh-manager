@@ -29,11 +29,11 @@ holds the row-by-row status of the master specification, and
 
 | ID | Requirement | Status today | Planned phase | Verification | Dependency / blocker |
 | --- | --- | --- | --- | --- | --- |
-| ORB-001 | Trojan, VLESS and VMess per-account bandwidth accounting | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 | Real Xray: three clients, distinct counters, replay, restart, quota revocation, targeted session termination; still needs a booted Ubuntu host and third-party clients | A source address shared with another identity is not disconnected; UDP/QUIC cannot be closed this way |
+| ORB-001 | Trojan, VLESS and VMess per-account bandwidth accounting | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 | Real Xray: three clients, distinct counters, replay, restart, quota revocation, targeted session termination; still needs a booted Ubuntu host with Xray and third-party clients | A source address shared with another identity is not disconnected; UDP/QUIC cannot be closed this way |
 | ORB-002 | SSH-WS accounting separated from direct SSH | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 5 | Dedicated local sshd listener with direct and WebSocket logins of known size; separate rows and no double count (done on a real host). End-to-end relay test still needed | SSH-WS relay (ORB-007); without a dedicated listener the bytes stay SSH |
 | ORB-003 | Exact quota cutoff instead of sample-time enforcement | `PARTIALLY IMPLEMENTED` | 5, overshoot recheck in 7 | Controlled saturation measured ~1.008 MiB overshoot at 1 s and ~1 MiB/s; the collector timer now provides a fixed interval, but the default-interval overshoot is not measured and enforcement is still not byte-exact | Shaping/accounting mechanism not selected; requires a booted host at the documented interval |
-| ORB-004 | Automatic bandwidth sampling | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 6 | Units and installer implemented; `systemd-analyze verify`/`calendar` pass on systemd 249 and 255; a booted host must still observe a timer firing, a missed run catching up and a failure being recorded | Booted Ubuntu 22.04/24.04 host |
-| ORB-005 | Reboot recovery of accounting, quotas and timers | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 6, rechecked in 7 | Real reboot on Ubuntu 22.04 and 24.04; ledger, baselines, timer and account states checked. Recovery code and persistent units exist; a real reboot is not observed | Booted disposable Ubuntu hosts |
+| ORB-004 | Automatic bandwidth sampling | `IMPLEMENTED AND VERIFIED` | 6 | Booted Ubuntu 22.04.5 (systemd 249.11) and 24.04.5 (255.4): install, timer firing, `Persistent` catch-up, recorded failure and recovery, disable/re-enable, interval change and removal all observed; removal kept the ledger and accounts | None for the timer; Xray-specific sampling on a booted host remains ORB-001 |
+| ORB-005 | Reboot recovery of accounting, quotas and timers | `IMPLEMENTED AND VERIFIED` | 6 | Real reboots on booted Ubuntu 22.04.5 and 24.04.5: schema, SSH usage, ledger, account/quota/expiry state and enabled timers survived; sampling resumed, old baselines were not reused, no bytes were double counted and a stale `running` row was recovered | Xray counter recovery on a booted host is still part of ORB-001 |
 | ORB-006 | Trojan, VLESS and VMess account lifecycle | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 | Real Xray engine: create, suspend, activate, renew, delete, API verification and config rollback | Booted Ubuntu unit and a third-party client connection are still to be checked |
 | ORB-007 | SSH-WS relay and real client connection formats | `NOT IMPLEMENTED` | 4 | Real HTTP Custom client through the relay; payloads marked tested or not | Relay, relay host, Android client |
 | ORB-008 | Welcome message management | `NOT IMPLEMENTED` | 5 | Applied message visible on a real SSH login; client support documented | None beyond the SSH host |
@@ -47,7 +47,7 @@ holds the row-by-row status of the master specification, and
 | ORB-016 | Port conflict detection and safe port changes | `NOT IMPLEMENTED` | 6 | Change a port on a disposable host, keep a recovery session, verify the new listener | The current SSH port is read, but there is no conflict check or safe change workflow |
 | ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | `BLOCKED` | 6 | Definition agreed before any code; then a real protocol test | Scope and protocol definitions are unconfirmed |
 | ORB-018 | Update management | `NOT IMPLEMENTED` | 6 | Stage, apply and roll back an update on a disposable host | No update workflow exists |
-| ORB-019 | Scheduled expiry and health runs | `PARTIALLY IMPLEMENTED` | 6, rechecked in 7 | Timer fires after reboot; expiry and health results are logged | Expiry timer and run records exist; health run is still manual and timer firing after boot is unverified |
+| ORB-019 | Scheduled expiry and health runs | `PARTIALLY IMPLEMENTED` | 6 | Expiry timer is installed, survived reboot and its oneshot service recorded a `source=timer` sweep on booted Ubuntu 24.04.5; the health run is still manual | A scheduled health command is not implemented |
 
 The detailed sections below cover the five items that were explicitly carried
 into this register. The remaining rows are the other unfinished requirements from
@@ -199,9 +199,7 @@ limitation, not with a claim of exactness.
 
 ## ORB-004 - Automatic bandwidth sampling
 
-**Status:** `IMPLEMENTED BUT NOT FULLY VERIFIED`. The units, installer, run
-records and diagnostics exist and validate on both target systemd versions; no
-booted host has observed the timer fire.
+**Status:** `IMPLEMENTED AND VERIFIED`.
 
 **What exists today.** `scheduler.py` generates
 `deizzen-collector.service/.timer` and `deizzen-expiry.service/.timer` from the
@@ -224,67 +222,76 @@ cannot be reconstructed. `deizzen schedule status` shows the timers, next/last
 trigger and run history; `diagnose` warns when sampling is disabled, the timer is
 absent or stalled, or the last run failed.
 
-**Verified.** `systemd-analyze verify` accepted all four units and
-`systemd-analyze calendar` accepted every interval on real Ubuntu 22.04.5
-(systemd 249.11) and Ubuntu 24.04.5 (systemd 255.4) root filesystems. Unit tests
-cover install, rollback, disable/enable, interval change, removal without data
-loss, the sampling lock, successful/failed/skipped runs and interrupted-run
-recovery.
+**Verified on booted Ubuntu.** Two disposable QEMU guests were booted with
+systemd as PID 1: Ubuntu 22.04.5 (systemd 249.11, Python 3.10.12) and Ubuntu
+24.04.5 (systemd 255.4, Python 3.12.3). On both, `deizzen schedule install`
+enabled the collector and expiry timers, `systemctl list-timers` showed the next
+run, and the collector fired without manual help (`source=timer` rows in
+`maintenance_runs`). The following were observed on both hosts:
 
-**Remaining.**
+* stopping the timer across a scheduled time and starting it again ran the
+  missed sample once; the ledger did not gain the same bytes twice;
+* renaming `/usr/bin/ss` made the next run fail with
+  `Usage sampling unavailable: 'ss' is not installed on this host`; restoring it
+  made the next run succeed;
+* `schedule disable` left the timer inactive, `schedule enable` made it active
+  again, and `schedule interval 30s` rewrote `OnCalendar=*-*-* *:*:0/30` and
+  restarted the timer;
+* `schedule remove` deleted only the four units; the database, the account and
+  its usage rows were still present.
 
-1. On booted Ubuntu 22.04 and 24.04, install the timer and observe it fire.
-2. Stop the timer across a scheduled time and confirm `Persistent=true` runs the
-   missed sample once.
-3. Force a failure and confirm it appears as a failed run in status and
-   diagnostics.
-4. Restart the application and confirm the timer and ledger survive.
-5. Re-measure the ORB-003 overshoot at the documented interval now that the
-   period is fixed.
+**Remaining.** Xray-specific sampling has not been exercised on a booted Ubuntu
+host because no Xray engine was installed in the test guests; that is part of
+ORB-001, not a gap in the timer itself.
 
-**Phase and dependencies.** Phase 6; the booted-host checks are ORB-004/ORB-005
-and need disposable Ubuntu hosts. The unit installer does not replace the app
-installer (ORB-010); it only writes DEIZZEN's four units.
+**Phase and dependencies.** Phase 6. No blocker remains for the timer. The unit
+installer does not replace the app installer (ORB-010); it only writes DEIZZEN's
+four units.
 
 ## ORB-005 - Reboot recovery
 
-**Status:** `IMPLEMENTED BUT NOT FULLY VERIFIED`. Persistence across an
-application restart is proven; recovery after a real reboot is not.
+**Status:** `IMPLEMENTED AND VERIFIED`.
 
 **What exists today.** Usage is stored in SQLite (`usage_daily`,
 `usage_samples`, `usage_sockets`, `maintenance_runs`), the baseline key includes
 the kernel boot id, and separate processes were proven to read the same ledger.
 The units are enabled with `Persistent=true`, so systemd starts them after boot
 and catches up a missed calendar run. The run-recovery code marks a crashed run
-failed on the next start. The Ubuntu runs were userspace chroots without systemd,
-so no booted host, service start, timer resume or real reboot was observed.
+failed on the next start.
 
-**Required implementation and verification.**
+**Reboot result.** Both booted Ubuntu guests were rebooted and reconnected:
 
-1. On disposable, booted Ubuntu 22.04 LTS and 24.04 LTS hosts, record the ledger
-   and account state, reboot, and verify that the database opens, the schema
-   version is unchanged, and every usage row, quota counter and audit event is
-   still present.
-2. Confirm that baselines from the previous boot are not matched to new
-   connections. The boot id is already part of the key; verify it in practice and
-   confirm a reused 4-tuple is counted from zero rather than from the old total.
-3. Confirm the installed timer starts after reboot, a missed run is caught up,
-   and the next sample does not duplicate the last pre-reboot sample.
-4. Confirm quota and expiry state after reboot: an account locked before the
-   reboot stays locked, an exhausted quota is still enforced, and an expired
-   account is not reactivated by a restart.
-5. Confirm the managed services and timers start, and that a session open before
-   the reboot is gone without inventing its tail traffic.
-6. Record the real reboot evidence in `VERIFICATION.md`; keep "process restart"
-   and "machine reboot" as separate claims.
+* Ubuntu 22.04.5 booted again at 21:21:52 UTC. The schema stayed at version 7,
+  the SSH usage row (4,209,156 down / 5,754 up bytes), the quota-suspended
+  account, the audit events and all earlier run rows were still present. The
+  collector timer was active and recorded new `source=timer` runs after boot.
+  A later login from a new boot produced a second `usage_sockets` boot id and
+  added only the new traffic (the day total rose to 5,613,218 down / 8,431 up),
+  so the pre-reboot baseline was not reused.
+* Ubuntu 24.04.5 booted again at 21:39:01 UTC. The suspended quota account
+  (1,406,960 used against a 1,048,576-byte quota), its usage row, all run rows
+  and the enabled timers survived; the timer resumed and recorded new runs.
+  After a quota increase and `activate`, a real login succeeded.
+* A third 24.04.5 boot kept an `expired` account expired (`/usr/sbin/nologin`)
+  and an active account active; running the expiry unit manually recorded a
+  successful `source=timer` sweep, and the collector timer kept firing.
+* A synthetic `running` run row older than the 15-minute threshold was inserted
+  on the booted 24.04.5 host before a sample; the next sample marked it
+  `failed ... interrupted before it reported a result`, then recorded its own
+  success. This exercises the recovery path; no sample process was actually
+  killed.
 
-**Phase and dependencies.** Phase 6 for the timer and service work, rechecked in
-Phase 7. It requires booted disposable Ubuntu 22.04/24.04 hosts; it must not be
-run on the production VPS.
+**Remaining.** The reboot matrix covered SSH accounting. Xray counter recovery
+after an engine restart on a booted Ubuntu host is still part of ORB-001, which
+needs an installed engine and a third-party client.
+
+**Phase and dependencies.** Phase 6. No blocker remains for the SSH ledger,
+quota/expiry state or the timer. The reboot evidence comes from disposable QEMU
+guests, not a production VPS.
 
 **What closes it.** The reboot matrix has been run on both Ubuntu targets and
-every check above has an observed result. A userspace chroot run or a process
-restart does not close it.
+every check above has an observed result. A process restart is still reported
+separately and is not used as reboot evidence.
 
 ## Carried open work
 
@@ -306,13 +313,13 @@ items above do not become the only visible backlog.
 | ORB-016 | Port conflict detection and safe port changes | `NOT IMPLEMENTED` | 6 | Detect the occupied listener, refuse an unsafe change, keep a recovery session, and verify the new listener |
 | ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | `BLOCKED` | 6 | Agree the protocol, authentication and scope first; do not add a menu entry without a real service behind it |
 | ORB-018 | Update management | `NOT IMPLEMENTED` | 6 | Stage, apply and roll back an update with version and health checks |
-| ORB-019 | Scheduled expiry and health runs | `PARTIALLY IMPLEMENTED` | 6, rechecked in 7 | The expiry timer and its run records exist and are installed with `deizzen schedule install`; the health run is still manual and timer firing after boot is unverified |
+| ORB-019 | Scheduled expiry and health runs | `PARTIALLY IMPLEMENTED` | 6 | The expiry timer and its run records are installed, survive reboot and recorded a timer-source sweep; a scheduled health run is still missing |
 
 ## What this register does not do
 
 It does not install a protocol engine, create a systemd unit, or mark a phase
 complete. It records the work and the evidence that will be required. The current
-implementation is the Phase 5 state described in
-[`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md). ORB-001 and ORB-006 are implemented
-and exercised on a real engine, but remain open until the booted Ubuntu and
-third-party client checks run.
+implementation is the Phase 6 state described in
+[`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md). ORB-004 and ORB-005 are closed on
+booted Ubuntu evidence; ORB-001 and ORB-006 remain open until the Xray engine is
+run on a booted Ubuntu host and a third-party client is tested.

@@ -12,7 +12,7 @@ only "verified" when the check ran and its result was seen.
 | A stored limit is enforced by PAM at login | second `ssh` session refused with `There were too many logins for '<user>'` (exit status 254); limit 2 refused the third session; removing the limit let the next session through | Amazon Linux 2023, Ubuntu 22.04.5, Ubuntu 24.04.5 |
 | The password on the receipt is the real one | the printed password authenticated a real `ssh` login | all three hosts |
 | Detection follows the distribution's PAM chain | Ubuntu ships `session required pam_limits.so` in `/etc/pam.d/sshd`; the Red Hat family reaches it through `session include password-auth`; both are detected, a non-session include is not | unit tests plus the three hosts |
-| Ubuntu 22.04 and 24.04 compatibility (userspace) | 724-test suite on Python 3.10.12 and 3.12.3, `deizzen diagnose`, account lifecycle, PAM enforcement, and systemd 249/255 validation of the generated units and calendars | Ubuntu base images 22.04.5 and 24.04.5 |
+| Ubuntu 22.04 and 24.04 compatibility | 734-test suite on Python 3.10.12 and 3.12.3, `deizzen diagnose`, account lifecycle, PAM enforcement, systemd 249/255 validation, and booted systemd runs with timers and reboots | Ubuntu base images and booted QEMU guests, 22.04.5 and 24.04.5 |
 | No password reaches a log, the database or a command line | `grep` over `application.log` and `audit.log` after a full lifecycle | development host |
 | Per-account bandwidth is measured, not estimated | a real 4 MiB transfer attributed to the right account to the byte (`bytes_acked:5681942` stored as `5681942`), a second sample adding `0 B`, unrelated connections excluded | Ubuntu 22.04.5 with a real `sshd` and client |
 | An exhausted SSH quota really stops the account | quota 1 MiB -> `1 suspended`; `/usr/sbin/nologin`, locked password, both open sessions terminated, next login `Permission denied` (exit 5); raise quota + `activate` restored login | Ubuntu 22.04.5 |
@@ -26,6 +26,13 @@ only "verified" when the check ran and its result was seen.
 | SSH-WS and direct SSH are separate ledger rows | a real sshd on ports 2222 and 10022, one session each: rows `ssh 1,421,349 down / 3,045 up` and `ssh-ws 2,835,321 down / 3,981 up` for one account; a second sample added `0 B`; both count against one quota | Development host, real sshd and SSH clients |
 | Quota overshoot is measured, not assumed | 2 MiB quota, ~1 MiB/s transfer, 1-second sampling: three runs stored 3,154,266 / 3,154,230 / 3,154,230 bytes, i.e. about 1.008 MiB over quota; the account was locked each time | Development host, real sshd and SSH client |
 | Generated systemd units are valid | `systemd-analyze verify` exited 0 for the collector/expiry services and timers | Ubuntu 22.04.5 (systemd 249.11) and Ubuntu 24.04.5 (systemd 255.4) root filesystems |
+| The sampler timer actually fires | `deizzen schedule install` made both timers active; `systemctl list-timers` showed the next collector run, and `maintenance_runs` gained `source=timer` rows without a manual command | Booted Ubuntu 22.04.5 and 24.04.5 guests with systemd PID 1 |
+| A missed run is caught up | stopping the collector timer for 20-25 seconds left the run count unchanged; starting it again produced the missed run once (`Persistent=true`) | Booted Ubuntu 22.04.5 and 24.04.5 guests |
+| A failed run is recorded and recovery works | renaming `/usr/bin/ss` produced a `failed` run with `Usage sampling unavailable: 'ss' is not installed on this host`; restoring it produced the next successful run | Booted Ubuntu 22.04.5 and 24.04.5 guests |
+| Disable, re-enable, interval change and removal | disabled timer was inactive; enable made it active; `interval 30s` rewrote `OnCalendar=*-*-* *:*:0/30`; remove deleted only the four units and left the database and account rows intact | Booted Ubuntu 22.04.5 and 24.04.5 guests |
+| A real reboot preserves the ledger and timers | after reboot on 22.04.5 the schema, SSH usage row, quota-suspended account, run history and timers were intact; new timer runs resumed and the day total grew only by new traffic (5,613,218 / 8,431 bytes). On 24.04.5 a suspended account and its usage row survived, and the timer resumed; an expired account stayed expired after a third boot | Booted Ubuntu 22.04.5 and 24.04.5 guests, real reboot of each machine |
+| The host timezone is checked, not assumed | diagnostics reported `configured UTC; host Etc/UTC (/etc/localtime symlink)` as OK; temporarily setting `timezone: Europe/Berlin` produced a WARN naming both zones and the automation screen showed the same mismatch; restoring UTC returned OK | Booted Ubuntu 22.04.5 and 24.04.5 guests (`deizzen diagnose`) |
+| Timezone detection degrades safely | unit tests cover UTC aliases, a non-UTF-8 `/etc/timezone`, missing and dangling `/etc/localtime`, a copied localtime that matches `/etc/timezone`, and one that does not (reported as unknown, never a false match) | `tests/test_diagnostics.py` |
 | Every sampling interval is a valid calendar | `systemd-analyze calendar` accepted 15s, 30s, 1m, 2m, 5m, 10m, 15m, 30m, 1h and the daily 00:15 expression | Ubuntu 22.04.5 (systemd 249.11) and Ubuntu 24.04.5 (systemd 255.4) |
 | Run records and sampling lock | Unit tests run the installer against a simulated systemd, verify install/rollback/removal, assert a second flock holder is refused, and check success/failure/skipped/interrupted run rows | `tests/test_scheduler.py`, `tests/test_commands.py` |
 
@@ -34,39 +41,27 @@ only "verified" when the check ran and its result was seen.
 The full open-work list is [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md).
 In verification terms:
 
-* **A booted Ubuntu server.** The Ubuntu runs were userspace only: no systemd, so
-  service start/stop, timers, reboot recovery and `systemctl` reporting are
-  unverified. This is ORB-005; do it first on a disposable VPS.
+* **Xray under a booted systemd unit.** The booted Ubuntu guests had no Xray
+  engine, so the timer exercised SSH sampling only; Xray sampling, engine restart
+  recovery and the managed Xray service remain verified on the development host
+  (ORB-001/ORB-006).
 * **A third-party client.** An Xray client connected through all three proxy
   protocols, but no Android/desktop VPN app was driven; there is still no
   SSH-WebSocket relay. `docs/CLIENT_COMPATIBILITY.md` separates the engine-tested
   proxy links from the documented-only HTTP Custom field. The relay test is
   ORB-007.
-* **A rebooted host.** Usage survives a process restart (proven), but no booted
-  environment was available to prove that a reboot preserves the ledger, that
-  old connection baselines do not double count, and that a timer resumes. This is
-  ORB-005. A process restart is **not** reboot evidence.
-* **A timer that actually fires.** The units are accepted by both target
-  systemd versions, but systemd was not PID 1 in the Ubuntu root filesystems, so
-  timer activation, `Persistent` catch-up, a failed service run and reboot
-  recovery were not observed. This is ORB-004/ORB-005, not a unit-syntax issue.
-* **Proxy protocol behaviour on Ubuntu and in third-party clients.** The Xray
-  integration, accounting, session counts and targeted termination were
-  exercised against a real engine on the development host, but not on a booted
-  Ubuntu host and not with an Android or desktop VPN client. A shared source
-  address is deliberately not disconnected, and a per-account connection limit
-  remains unsupported (ORB-001/ORB-006/ORB-013).
 * **A real SSH-WebSocket relay.** The accounting split is proven with a real
   second sshd listener, but no relay creates the WebSocket side yet, so an
   end-to-end HTTP Custom connection is still unverified (ORB-002 and ORB-007).
 * **An exact quota cutoff.** Enforcement happens when a sample runs, not when a
   byte limit is crossed. The 1-second run measured about 1.008 MiB of overshoot
   at ~1 MiB/s; it is not a byte-exact cutoff and is not called one (ORB-003).
-* **Automatic sampling.** The units and the installer now exist, but the timer
-  has not fired on a booted host. This is ORB-004.
+* **The default-interval overshoot.** The collector timer now gives a fixed
+  60-second default, but the overshoot at that interval has not been measured on
+  a booted host (ORB-003).
 * **Backups, installer, welcome messages, DNS verification, admin authentication,
-  proxy sessions, Nginx, TLS, port changes, updates and the optional
-  integrations.** These are ORB-008 to ORB-019; none has completed verification.
+  Nginx, TLS, port changes, updates and the optional integrations.** These are
+  ORB-008 to ORB-019; none has completed verification.
 
 ## Open verification gaps
 
@@ -75,14 +70,16 @@ In verification terms:
 | ORB-001 | Proxy traffic is attributed to the right account | Two clients on two protocols, known transfers, per-user StatsService counters compared with an independent measurement; restart, replay and cross-account checks | Booted Ubuntu with Xray | Implemented and exercised on a real Xray engine; Ubuntu and third-party clients pending |
 | ORB-002 | SSH-WS traffic is separate or provably inseparable | Direct and WebSocket logins with known transfers; compare listener, relay map and sshd counters; record the result either way | Booted Ubuntu with the relay | Accounting split proven with two real sshd listeners; relay path unverified |
 | ORB-003 | The quota overshoot bound is measured | Saturate at a known rate, sample at a fixed interval, measure bytes over quota over several runs; confirm no collateral lock | Booted Ubuntu with the sampler | 1-second, ~1 MiB/s run measured ~1.008 MiB overshoot three times; no exact cutoff |
-| ORB-004 | The sampler runs automatically and recovers | Timer fires, missed run catches up, duplicate run adds nothing, failure is logged, restart preserves the schedule | Booted Ubuntu 22.04 and 24.04 | Units and installer implemented and syntax-validated on both target systemd versions; timer firing pending |
-| ORB-005 | A reboot loses no accounting and restores state | Snapshot, reboot, verify ledger/baselines/timer/quota/expiry, sample again, confirm no duplicate and no lost history | Booted Ubuntu 22.04 and 24.04 | Application restart proven; reboot unverified |
+| ORB-004 | The sampler runs automatically and recovers | Timer fires, missed run catches up, duplicate run adds nothing, failure is logged, restart preserves the schedule | Booted Ubuntu 22.04 and 24.04 | Verified on booted 22.04.5 and 24.04.5: firing, catch-up, failure/recovery, disable/re-enable, interval, removal |
+| ORB-005 | A reboot loses no accounting and restores state | Snapshot, reboot, verify ledger/baselines/timer/quota/expiry, sample again, confirm no duplicate and no lost history | Booted Ubuntu 22.04 and 24.04 | Verified on both: real reboot, ledger/account/quota/expiry persisted, timer resumed, no duplicate, stale run recovered |
 
 ## Recipes for the open items
 
 These recipes are for the phase that implements each item. ORB-001 has now been
-exercised with a real engine and the evidence is recorded above; the remaining
-checks still need a booted Ubuntu host. Run all of them on disposable hosts only.
+exercised with a real engine and the evidence is recorded above; ORB-004 and
+ORB-005 were run on booted Ubuntu guests. The remaining checks need an Xray
+engine and the relay on a booted Ubuntu host. Run all of them on disposable
+hosts only.
 
 ### ORB-001: proxy accounting and enforcement (implemented, Ubuntu pending)
 
@@ -146,12 +143,12 @@ listener:
 5. Still open: a per-account simultaneous-connection limit. The selected Xray
    API has no enforcement for it, so DEIZZEN refuses to store one.
 
-### ORB-004: automatic sampler
+### ORB-004: automatic sampler (run on booted Ubuntu; result recorded above)
 
 Already checked on the target systemd versions: `systemd-analyze verify` accepts
 all four generated units, and `systemd-analyze calendar` accepts every supported
 interval and the daily expression (Ubuntu 22.04.5 systemd 249.11 and 24.04.5
-systemd 255.4). The following still needs a booted host.
+systemd 255.4). The following steps were then run on both booted guests.
 
 1. Install the sampler unit and timer on a booted Ubuntu host:
    `sudo deizzen schedule install`, then `deizzen schedule status`.
@@ -168,7 +165,7 @@ systemd 255.4). The following still needs a booted host.
    confirm one run is `skipped` by the lock and the ledger does not gain the
    same bytes twice.
 
-### ORB-005: reboot recovery
+### ORB-005: reboot recovery (run on booted Ubuntu; result recorded above)
 
 1. On a booted Ubuntu 22.04 or 24.04 host with `deizzen schedule install`
    completed, record `usage_daily` totals, the schema version, open baselines,
@@ -182,7 +179,9 @@ systemd 255.4). The following still needs a booted host.
    The boot id in the baseline key must separate the boots.
 5. Confirm `Persistent=true` caught up a run missed during the reboot and that
    the timer's next run is shown by `deizzen schedule status`.
-6. Repeat on the other Ubuntu LTS release and record both results here.
+6. Repeat on the other Ubuntu LTS release and record both results here. Both
+   were run: 22.04.5 rebooted at 21:21:52 UTC and 24.04.5 at 21:39:01 UTC; the
+   observed rows are listed in "What is proven".
 
 ## Recipe: prove Xray proxy accounting and revocation
 
