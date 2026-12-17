@@ -1,0 +1,386 @@
+"""Provisioning orchestration.
+
+This module is where "a database row" and "a working Linux account" are kept in
+step. The rules it enforces:
+
+* the Linux account is created first; the database row is only written once the
+  host confirms the account exists;
+* if the database write fails, the Linux account is removed again, so DEIZZEN
+  never leaves an untracked account behind;
+* a failed attempt is always recorded in ``operations`` and ``audit_events``;
+* every status change goes through the transition table in
+  :mod:`deizzen.models`, and every change is re-read from the host before it is
+  reported as successful.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+
+from .accounts import AccountRepository, SshAccountMapRepository
+from .audit import AuditLog, OperationLog, OperationResult
+from .config import Config
+from .database import Database
+from .errors import AccountExistsError, DeizzenError, VerificationError
+from .logsetup import get_logger
+from .models import Account, AccountStatus, Protocol, SshAccountLink, ensure_transition
+from .run import CommandRunner, DryRunRunner, RecordingRunner
+from .ssh_manager import LinuxAccountBackend, LinuxUser, LookupFn, passwd_lookup
+from .timeutil import utcnow
+from .validation import AccountRequest, validate_password, validate_username
+
+log = get_logger("provisioning")
+
+
+@dataclass(frozen=True)
+class ProvisioningResult:
+    """Outcome of one account operation."""
+
+    account: Account | None
+    dry_run: bool
+    commands: tuple[str, ...] = ()
+    host_user: LinuxUser | None = None
+
+
+class SshAccountService:
+    """Create, change and remove SSH accounts on the real host."""
+
+    def __init__(
+        self,
+        config: Config,
+        database: Database,
+        runner: CommandRunner,
+        actor: str,
+        lookup: LookupFn = passwd_lookup,
+        clock: Callable[[], datetime] = utcnow,
+        dry_run: bool | None = None,
+    ) -> None:
+        self._config = config
+        self._database = database
+        self._actor = actor
+        self._clock = clock
+        self._dry_run = config.dry_run if dry_run is None else dry_run
+        # A dry run must never reach the host, even if the caller supplied a real
+        # runner: the commands are recorded instead of executed.
+        effective_runner: CommandRunner = DryRunRunner() if self._dry_run else runner
+        self._recorder = RecordingRunner(inner=effective_runner)
+        self._backend = LinuxAccountBackend(self._recorder, lookup=lookup)
+
+    # -- reads ------------------------------------------------------------- #
+
+    @property
+    def dry_run(self) -> bool:
+        return self._dry_run
+
+    @property
+    def timezone(self) -> ZoneInfo:
+        return self._config.tz
+
+    @property
+    def last_commands(self) -> tuple[str, ...]:
+        """Host commands issued by the most recent operation on this service."""
+        return self._recorder.transcript()
+
+    def list_accounts(self, statuses: Sequence[AccountStatus] | None = None) -> list[Account]:
+        with self._database.session() as connection:
+            return AccountRepository(connection).list(Protocol.SSH, statuses)
+
+    def get_account(self, username: str) -> Account:
+        with self._database.session() as connection:
+            return AccountRepository(connection).require(username, Protocol.SSH)
+
+    def host_user(self, username: str) -> LinuxUser | None:
+        return self._backend.get(username)
+
+    def find_account(self, username: str) -> Account | None:
+        with self._database.session() as connection:
+            return AccountRepository(connection).get(username, Protocol.SSH)
+
+    def counts(self) -> dict[AccountStatus, int]:
+        with self._database.session() as connection:
+            return AccountRepository(connection).count_by_status()
+
+    # -- writes ------------------------------------------------------------ #
+
+    def create(self, request: AccountRequest) -> ProvisioningResult:
+        """Create the Linux account and the DEIZZEN record for it."""
+        username = validate_username(request.username)
+        existing = self.find_account(username)
+        if existing is not None and existing.status is not AccountStatus.DELETED:
+            raise AccountExistsError(f"an SSH account named {username!r} already exists")
+        if self._backend.get(username) is not None:
+            raise AccountExistsError(f"Linux user {username!r} already exists on this host")
+
+        operation_id = self._start_operation(username, "create")
+        try:
+            # In dry-run mode the runner only records the commands, and the
+            # post-creation check is skipped because nothing was executed.
+            host_user = self._backend.create(
+                username,
+                request.password,
+                expires_on=request.expires_on,
+                verify=not self._dry_run,
+            )
+        except DeizzenError as exc:
+            self._fail(operation_id, username, "create", str(exc))
+            raise
+
+        if self._dry_run or host_user is None:
+            self._record_dry_run(operation_id, username, "create")
+            return ProvisioningResult(
+                account=None, dry_run=True, commands=self._recorder.transcript()
+            )
+
+        try:
+            account = self._store(username, request, host_user)
+        except Exception as exc:
+            self._compensate(username, exc)
+            self._fail(operation_id, username, "create", f"database write failed: {exc}")
+            raise
+
+        self._succeed(operation_id, username, "create", f"expires {request.expires_on or 'never'}")
+        return ProvisioningResult(
+            account=account,
+            dry_run=False,
+            commands=self._recorder.transcript(),
+            host_user=host_user,
+        )
+
+    def suspend(self, username: str) -> Account:
+        """Disable an account on operator request."""
+        return self._revoke(
+            username, action="suspend", target=AccountStatus.SUSPENDED, detail="login disabled"
+        )
+
+    def expire(self, username: str) -> Account:
+        """Revoke access because the account reached its expiry date."""
+        return self._revoke(
+            username,
+            action="expire",
+            target=AccountStatus.EXPIRED,
+            detail="access revoked after expiry",
+        )
+
+    def activate(self, username: str) -> Account:
+        account = self.get_account(username)
+        ensure_transition(account.status, AccountStatus.ACTIVE)
+        operation_id = self._start_operation(username, "activate", account.id)
+        try:
+            self._backend.activate(username, expires_on=account.expires_on)
+            self._verify_shell(username, expect_login=True)
+        except DeizzenError as exc:
+            self._fail(operation_id, username, "activate", str(exc))
+            raise
+        if self._dry_run:
+            self._record_dry_run(operation_id, username, "activate")
+            return account
+        with self._database.session() as connection:
+            AccountRepository(connection).set_status(account.id, AccountStatus.ACTIVE)
+            SshAccountMapRepository(connection).set_shell(
+                account.id, self._backend.current_shell(username)
+            )
+        self._succeed(operation_id, username, "activate", "login restored")
+        return self.get_account(username)
+
+    def renew(self, username: str, expires_on: date | None) -> Account:
+        account = self.get_account(username)
+        operation_id = self._start_operation(username, "renew", account.id)
+        try:
+            if account.status is AccountStatus.ACTIVE:
+                self._backend.set_expiry(username, expires_on)
+            else:
+                ensure_transition(account.status, AccountStatus.ACTIVE)
+                self._backend.activate(username, expires_on=expires_on)
+                self._verify_shell(username, expect_login=True)
+            if not self._dry_run and self._backend.read_expiry(username) != expires_on:
+                raise VerificationError(
+                    f"chage reported a different expiry for {username!r} than requested"
+                )
+        except DeizzenError as exc:
+            self._fail(operation_id, username, "renew", str(exc))
+            raise
+        if self._dry_run:
+            self._record_dry_run(operation_id, username, "renew")
+            return account
+        with self._database.session() as connection:
+            repository = AccountRepository(connection)
+            repository.set_expiry(account.id, expires_on)
+            repository.set_status(account.id, AccountStatus.ACTIVE)
+            SshAccountMapRepository(connection).set_expiry(account.id, expires_on)
+        self._succeed(operation_id, username, "renew", f"expires {expires_on or 'never'}")
+        return self.get_account(username)
+
+    def change_password(self, username: str, password: str) -> Account:
+        account = self.get_account(username)
+        validate_password(password, username)
+        operation_id = self._start_operation(username, "change_password", account.id)
+        try:
+            self._backend.set_password(username, password)
+        except DeizzenError as exc:
+            self._fail(operation_id, username, "change_password", str(exc))
+            raise
+        if self._dry_run:
+            self._record_dry_run(operation_id, username, "change_password")
+            return account
+        self._succeed(operation_id, username, "change_password", "password replaced")
+        return account
+
+    def delete(self, username: str, remove_home: bool = True) -> Account:
+        account = self.get_account(username)
+        ensure_transition(account.status, AccountStatus.DELETED)
+        operation_id = self._start_operation(username, "delete", account.id)
+        try:
+            if self._backend.get(username) is not None:
+                self._backend.delete(username, remove_home=remove_home, verify=not self._dry_run)
+        except DeizzenError as exc:
+            self._fail(operation_id, username, "delete", str(exc))
+            raise
+        if self._dry_run:
+            self._record_dry_run(operation_id, username, "delete")
+            return account
+        with self._database.session() as connection:
+            AccountRepository(connection).set_status(account.id, AccountStatus.DELETED)
+        self._succeed(operation_id, username, "delete", "account removed")
+        return self.get_account(username)
+
+    # -- internals --------------------------------------------------------- #
+
+    def _store(self, username: str, request: AccountRequest, host_user: LinuxUser) -> Account:
+        with self._database.session() as connection:
+            repository = AccountRepository(connection)
+            repository.remove_deleted(username, Protocol.SSH)
+            account = repository.add(
+                username=username,
+                protocol=Protocol.SSH,
+                created_at=self._clock(),
+                status=AccountStatus.ACTIVE,
+                quota_bytes=request.quota_bytes,
+                expires_on=request.expires_on,
+                notes=request.notes,
+            )
+            SshAccountMapRepository(connection).upsert(
+                SshAccountLink(
+                    account_id=account.id,
+                    linux_uid=host_user.uid,
+                    linux_gid=host_user.gid,
+                    home_dir=host_user.home,
+                    shell=host_user.shell,
+                    expiry_applied_on=request.expires_on,
+                )
+            )
+            return account
+
+    def _compensate(self, username: str, cause: Exception) -> None:
+        """Remove the Linux account again after a failed database write."""
+        log.error("rolling back host account %s after: %s", username, cause)
+        try:
+            self._backend.delete(username)
+        except DeizzenError as exc:
+            log.error("manual cleanup required for %s: %s", username, exc)
+
+    def _revoke(self, username: str, action: str, target: AccountStatus, detail: str) -> Account:
+        """Lock the Linux account and record the status change.
+
+        Used by both ``suspend`` and ``expire``: the host side is identical, only
+        the recorded DEIZZEN status differs.
+        """
+        account = self.get_account(username)
+        ensure_transition(account.status, target)
+        operation_id = self._start_operation(username, action, account.id)
+        try:
+            self._backend.suspend(username)
+            self._verify_shell(username, expect_login=False)
+        except DeizzenError as exc:
+            self._fail(operation_id, username, action, str(exc))
+            raise
+        if self._dry_run:
+            self._record_dry_run(operation_id, username, action)
+            return account
+        with self._database.session() as connection:
+            AccountRepository(connection).set_status(account.id, target)
+            SshAccountMapRepository(connection).set_shell(
+                account.id, self._backend.current_shell(username)
+            )
+        self._succeed(operation_id, username, action, detail)
+        return self.get_account(username)
+
+    def _verify_shell(self, username: str, expect_login: bool) -> None:
+        if self._dry_run:
+            return
+        user = self._backend.get(username)
+        if user is None:
+            raise VerificationError(f"{username!r} is not in the user database")
+        if user.is_login_shell != expect_login:
+            state = "login shell" if expect_login else "non-login shell"
+            raise VerificationError(f"{username!r} does not have the expected {state}")
+
+    def _start_operation(self, username: str, action: str, account_id: int | None = None) -> int:
+        with self._database.session() as connection:
+            return OperationLog(connection).start(
+                username=username,
+                action=action,
+                account_id=account_id,
+                dry_run=self._dry_run,
+                when=self._clock(),
+            )
+
+    def _succeed(
+        self,
+        operation_id: int,
+        username: str,
+        action: str,
+        detail: str,
+    ) -> None:
+        with self._database.session() as connection:
+            OperationLog(connection).finish(
+                operation_id, OperationResult.SUCCEEDED, detail, when=self._clock()
+            )
+            AuditLog(connection, self._config.environment).record(
+                actor=self._actor,
+                action=f"ssh.{action}",
+                target=username,
+                outcome="success",
+                detail=detail,
+                when=self._clock(),
+            )
+        log.info("%s succeeded for %s: %s", action, username, detail)
+
+    def _fail(
+        self,
+        operation_id: int,
+        username: str,
+        action: str,
+        detail: str,
+    ) -> None:
+        with self._database.session() as connection:
+            OperationLog(connection).finish(
+                operation_id, OperationResult.FAILED, detail, when=self._clock()
+            )
+            AuditLog(connection, self._config.environment).record(
+                actor=self._actor,
+                action=f"ssh.{action}",
+                target=username,
+                outcome="failure",
+                detail=detail,
+                when=self._clock(),
+            )
+        log.error("%s failed for %s: %s", action, username, detail)
+
+    def _record_dry_run(self, operation_id: int, username: str, action: str) -> None:
+        planned = "; ".join(self._recorder.transcript()) or "no host command required"
+        with self._database.session() as connection:
+            OperationLog(connection).finish(
+                operation_id, OperationResult.SKIPPED, planned, when=self._clock()
+            )
+            AuditLog(connection, self._config.environment).record(
+                actor=self._actor,
+                action=f"ssh.{action}",
+                target=username,
+                outcome="dry-run",
+                detail=planned,
+                when=self._clock(),
+            )
+        log.info("dry-run %s for %s planned: %s", action, username, planned)

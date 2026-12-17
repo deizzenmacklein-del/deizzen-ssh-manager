@@ -1,0 +1,112 @@
+"""Configuration loading and validation."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from deizzen.config import Config
+from deizzen.errors import ConfigError
+
+
+def write_config(path: Path, text: str) -> Path:
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_defaults_when_no_file_exists(tmp_path: Path) -> None:
+    config = Config.load(tmp_path / "deizzen.yaml", environ={})
+    assert config.primary_domain is None
+    assert config.timezone == "UTC"
+    assert config.environment == "lab"
+    assert config.dry_run is False
+    assert any("no configuration file" in warning for warning in config.warnings)
+
+
+def test_loads_every_supported_key(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path / "deizzen.yaml",
+        "primary_domain: Panel.Example.com\n"
+        "payload_host: cdn.example.com\n"
+        "ssh_port: 2222\n"
+        "ssh_ws_port: 80\n"
+        "timezone: Europe/Berlin\n"
+        "environment: staging\n"
+        "dry_run: true\n",
+    )
+    config = Config.load(path, environ={})
+    assert config.primary_domain == "panel.example.com"
+    assert config.payload_host == "cdn.example.com"
+    assert config.ssh_port == 2222
+    assert config.ssh_ws_port == 80
+    assert config.timezone == "Europe/Berlin"
+    assert config.environment == "staging"
+    assert config.dry_run is True
+
+
+def test_unknown_key_is_an_error(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", "dryrun: true\n")
+    with pytest.raises(ConfigError, match="unknown configuration key"):
+        Config.load(path, environ={})
+
+
+def test_invalid_port_is_rejected(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", "ssh_port: 70000\n")
+    with pytest.raises(ConfigError, match="65535"):
+        Config.load(path, environ={})
+
+
+def test_invalid_domain_is_rejected(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", "primary_domain: not a domain\n")
+    with pytest.raises(ConfigError, match="primary_domain"):
+        Config.load(path, environ={})
+
+
+def test_invalid_environment_is_rejected(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", "environment: production-ish\n")
+    with pytest.raises(ConfigError, match="environment"):
+        Config.load(path, environ={})
+
+
+def test_invalid_timezone_is_rejected(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", "timezone: Mars/Olympus\n")
+    with pytest.raises(ConfigError, match="timezone"):
+        Config.load(path, environ={})
+
+
+def test_payload_host_falls_back_to_primary_domain(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", "primary_domain: panel.example.com\n")
+    config = Config.load(path, environ={})
+    assert config.effective_payload_host == "panel.example.com"
+
+
+def test_database_path_can_come_from_the_environment(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", "primary_domain: panel.example.com\n")
+    override = tmp_path / "elsewhere.db"
+    config = Config.load(path, environ={"DEIZZEN_DB": str(override)})
+    assert config.db_file == override
+
+
+def test_sshd_config_path_can_be_redirected(tmp_path: Path) -> None:
+    target = tmp_path / "sshd_config"
+    path = write_config(tmp_path / "deizzen.yaml", f"sshd_config_path: {target}\n")
+    config = Config.load(path, environ={})
+    assert config.paths.sshd_config == target
+
+
+def test_to_mapping_hides_nothing_secret_and_lists_settings(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", "primary_domain: panel.example.com\n")
+    mapping = Config.load(path, environ={}).to_mapping()
+    assert mapping["primary_domain"] == "panel.example.com"
+    assert set(mapping) == {
+        "primary_domain",
+        "payload_host",
+        "ssh_port",
+        "ssh_ws_port",
+        "timezone",
+        "environment",
+        "dry_run",
+        "database_path",
+        "sshd_config_path",
+    }

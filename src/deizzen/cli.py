@@ -1,0 +1,299 @@
+"""Command line interface.
+
+The CLI is a thin layer: parse arguments, build an :class:`~deizzen.commands.
+AppContext`, call one operation and print the result. Every operation lives in
+:mod:`deizzen.commands` so the menu and the CLI stay identical in behaviour.
+
+Passwords are never accepted on the command line. They are read from a prompt or
+from standard input, so they cannot leak through the process table or a shell
+history file.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from . import __version__
+from .commands import (
+    AppContext,
+    account_detail,
+    activate_ssh_account,
+    change_ssh_password,
+    create_ssh_account,
+    dashboard_text,
+    delete_ssh_account,
+    diagnostics_report,
+    domain_set,
+    domain_show,
+    list_ssh_accounts,
+    migrate,
+    migration_status,
+    prompt_password,
+    read_password_from_stdin,
+    recent_audit,
+    recent_operations,
+    renew_ssh_account,
+    run_expiry_sweep,
+    suspend_ssh_account,
+)
+from .errors import DeizzenError
+from .logsetup import configure_logging
+from .models import AccountStatus
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_FAILED_CHECKS = 2
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="deizzen",
+        description="DEIZZEN VPS management system",
+        epilog="Run 'deizzen <command> --help' for details on one command.",
+    )
+    parser.add_argument("--config", type=Path, help="path to deizzen.yaml")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="show the host commands an operation would run without executing them",
+    )
+    parser.add_argument("--verbose", action="store_true", help="more log output on stderr")
+    parser.add_argument("--version", action="version", version=f"deizzen {__version__}")
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    subparsers.add_parser("status", help="show the server dashboard")
+    subparsers.add_parser("menu", help="open the interactive management menu")
+
+    subparsers.add_parser("diagnose", help="run read-only health checks")
+
+    create = subparsers.add_parser("create", help="create an account")
+    create_subparsers = create.add_subparsers(dest="protocol", required=True)
+    create_ssh = create_subparsers.add_parser("ssh", help="create an SSH account")
+    create_ssh.add_argument("--username", "-u", required=True)
+    create_ssh.add_argument(
+        "--expiry",
+        "-e",
+        required=True,
+        help="expiry date (YYYY-MM-DD) or period (30d, 4w, 6m)",
+    )
+    create_ssh.add_argument("--quota", "-q", default="unlimited", help="traffic quota, e.g. 100G")
+    create_ssh.add_argument("--notes", default="", help="administrative note")
+    create_ssh.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="read the password from standard input instead of prompting",
+    )
+
+    listing = subparsers.add_parser("list", help="list accounts")
+    listing.add_argument("protocol", choices=["ssh"])
+    listing.add_argument(
+        "--status",
+        choices=[status.value for status in AccountStatus],
+        help="only show accounts in this status",
+    )
+
+    show = subparsers.add_parser("show", help="show one account in detail")
+    show.add_argument("username")
+
+    renew = subparsers.add_parser("renew", help="extend an account expiry")
+    renew.add_argument("username")
+    renew.add_argument("--expiry", "-e", required=True)
+
+    suspend = subparsers.add_parser("suspend", help="disable an account")
+    suspend.add_argument("username")
+
+    activate = subparsers.add_parser("activate", help="re-enable an account")
+    activate.add_argument("username")
+
+    password = subparsers.add_parser("passwd", help="set a new password")
+    password.add_argument("username")
+    password.add_argument("--password-stdin", action="store_true")
+
+    delete = subparsers.add_parser("delete", help="remove an account")
+    delete.add_argument("username")
+    delete.add_argument(
+        "--keep-home", action="store_true", help="keep the home directory on the host"
+    )
+    delete.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+
+    subparsers.add_parser("expire", help="revoke access for expired accounts (safe to repeat)")
+
+    domain = subparsers.add_parser("domain", help="show or set the primary domain")
+    domain_subparsers = domain.add_subparsers(dest="action", required=True)
+    domain_subparsers.add_parser("show", help="show the configured primary domain")
+    domain_set_parser = domain_subparsers.add_parser("set", help="set the primary domain")
+    domain_set_parser.add_argument("domain")
+
+    database = subparsers.add_parser("db", help="database maintenance")
+    database_subparsers = database.add_subparsers(dest="action", required=True)
+    database_subparsers.add_parser("migrate", help="apply pending schema migrations")
+    database_subparsers.add_parser("status", help="show the schema version")
+
+    audit = subparsers.add_parser("audit", help="show recent administrative actions")
+    audit.add_argument("--limit", type=int, default=20)
+    audit.add_argument(
+        "--operations",
+        action="store_true",
+        help="show account operations (one row per attempt) instead of audit events",
+    )
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    configure_logging(verbose=args.verbose)
+    try:
+        context = AppContext.build(config_path=args.config, dry_run=args.dry_run)
+        # File logging needs the resolved configuration, so it is configured
+        # once the context exists; the console handler is already in place.
+        configure_logging(
+            application_log=context.config.paths.application_log,
+            audit_log=context.config.paths.audit_log,
+            verbose=args.verbose,
+        )
+        return _dispatch(parser, args, context)
+    except DeizzenError as exc:
+        print(f"deizzen: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except KeyboardInterrupt:  # pragma: no cover - interactive only
+        print("\ninterrupted", file=sys.stderr)
+        return EXIT_ERROR
+
+
+def _print_dry_run_notice(context: AppContext) -> None:
+    """Report a dry run honestly: nothing changed, and these are the commands."""
+    print("DRY RUN: no change was made to the host or the database.")
+    for command in context.service().last_commands:
+        print(f"  would run: {command}")
+
+
+def _dispatch(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, context: AppContext
+) -> int:
+    if args.command == "menu":
+        from .menu import run_menu
+
+        return run_menu(context)
+
+    if args.command == "status":
+        print(dashboard_text(context))
+        return EXIT_OK
+
+    if args.command == "diagnose":
+        report, failed = diagnostics_report(context)
+        print(report)
+        return EXIT_FAILED_CHECKS if failed else EXIT_OK
+
+    if args.command == "create":
+        password = (
+            read_password_from_stdin() if args.password_stdin else prompt_password(args.username)
+        )
+        print(
+            create_ssh_account(
+                context,
+                username=args.username,
+                password=password,
+                expiry=args.expiry,
+                quota=args.quota,
+                notes=args.notes,
+            )
+        )
+        if context.dry_run:
+            _print_dry_run_notice(context)
+        return EXIT_OK
+
+    if args.command == "list":
+        statuses = [AccountStatus(args.status)] if args.status else None
+        print(list_ssh_accounts(context, statuses))
+        return EXIT_OK
+
+    if args.command == "show":
+        print(account_detail(context, args.username))
+        return EXIT_OK
+
+    if args.command == "renew":
+        account = renew_ssh_account(context, args.username, args.expiry)
+        print(
+            f"{account.username}: expires {account.expires_on or 'never'} ({account.status.value})"
+        )
+        if context.dry_run:
+            _print_dry_run_notice(context)
+        return EXIT_OK
+
+    if args.command == "suspend":
+        account = suspend_ssh_account(context, args.username)
+        print(f"{account.username}: {account.status.value}")
+        if context.dry_run:
+            _print_dry_run_notice(context)
+        return EXIT_OK
+
+    if args.command == "activate":
+        account = activate_ssh_account(context, args.username)
+        print(f"{account.username}: {account.status.value}")
+        if context.dry_run:
+            _print_dry_run_notice(context)
+        return EXIT_OK
+
+    if args.command == "passwd":
+        password = (
+            read_password_from_stdin() if args.password_stdin else prompt_password(args.username)
+        )
+        change_ssh_password(context, args.username, password)
+        print(f"{args.username}: password updated")
+        if context.dry_run:
+            _print_dry_run_notice(context)
+        return EXIT_OK
+
+    if args.command == "delete":
+        if not context.dry_run and not args.yes:
+            target = "the account" if args.keep_home else "the account and its home directory"
+            try:
+                answer = input(f"Delete {args.username} - {target}? [y/N] ")
+            except EOFError:
+                # Non-interactive call without --yes: refuse rather than guess.
+                print("deizzen: no confirmation available; re-run with --yes", file=sys.stderr)
+                return EXIT_ERROR
+            if answer.strip().lower() not in {"y", "yes"}:
+                print("cancelled")
+                return EXIT_ERROR
+        account = delete_ssh_account(context, args.username, remove_home=not args.keep_home)
+        print(f"{args.username}: {account.status.value}")
+        if context.dry_run:
+            _print_dry_run_notice(context)
+        return EXIT_OK
+
+    if args.command == "expire":
+        print(run_expiry_sweep(context))
+        if context.dry_run:
+            _print_dry_run_notice(context)
+        return EXIT_OK
+
+    if args.command == "domain":
+        if args.action == "show":
+            print(domain_show(context))
+        else:
+            print(domain_set(context, args.domain))
+        return EXIT_OK
+
+    if args.command == "db":
+        print(migrate(context) if args.action == "migrate" else migration_status(context))
+        return EXIT_OK
+
+    if args.command == "audit":
+        if args.operations:
+            print(recent_operations(context, args.limit))
+        else:
+            print(recent_audit(context, args.limit))
+        return EXIT_OK
+
+    parser.error(f"unknown command {args.command!r}")
+    return EXIT_ERROR
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

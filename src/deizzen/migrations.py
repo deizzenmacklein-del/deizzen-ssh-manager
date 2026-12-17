@@ -1,0 +1,156 @@
+"""Schema migrations.
+
+Migrations are plain SQL statements with a version number. They are applied in
+order inside a transaction and recorded in ``schema_migrations``, so running
+``deizzen db migrate`` twice is a no-op instead of a failure.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+from .timeutil import format_timestamp, utcnow
+
+MIGRATION_TABLE = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    applied_at TEXT NOT NULL
+)
+"""
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    name: str
+    statements: tuple[str, ...]
+
+
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(
+        version=1,
+        name="core_account_schema",
+        statements=(
+            """
+            CREATE TABLE accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                status TEXT NOT NULL
+                    CHECK (status IN ('pending', 'active', 'suspended', 'expired', 'deleted')),
+                quota_bytes INTEGER
+                    CHECK (quota_bytes IS NULL OR quota_bytes > 0),
+                used_bytes INTEGER NOT NULL DEFAULT 0
+                    CHECK (used_bytes >= 0),
+                created_at TEXT NOT NULL,
+                expires_on TEXT,
+                last_seen_at TEXT,
+                notes TEXT NOT NULL DEFAULT '',
+                UNIQUE (protocol, username)
+            )
+            """,
+            "CREATE INDEX accounts_status_idx ON accounts (status)",
+            "CREATE INDEX accounts_expires_idx ON accounts (expires_on) "
+            "WHERE expires_on IS NOT NULL",
+            """
+            CREATE TABLE ssh_account_map (
+                account_id INTEGER PRIMARY KEY
+                    REFERENCES accounts (id) ON DELETE CASCADE,
+                linux_uid INTEGER,
+                linux_gid INTEGER,
+                home_dir TEXT,
+                shell TEXT,
+                expiry_applied_on TEXT
+            )
+            """,
+            """
+            CREATE TABLE operations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id INTEGER REFERENCES accounts (id) ON DELETE SET NULL,
+                username TEXT NOT NULL,
+                action TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                result TEXT NOT NULL
+                    CHECK (result IN ('running', 'succeeded', 'failed', 'skipped')),
+                dry_run INTEGER NOT NULL DEFAULT 0,
+                detail TEXT NOT NULL DEFAULT ''
+            )
+            """,
+            "CREATE INDEX operations_username_idx ON operations (username)",
+            "CREATE INDEX operations_started_idx ON operations (started_at)",
+            """
+            CREATE TABLE audit_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                occurred_at TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target TEXT NOT NULL DEFAULT '',
+                outcome TEXT NOT NULL,
+                environment TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL DEFAULT ''
+            )
+            """,
+            "CREATE INDEX audit_events_occurred_idx ON audit_events (occurred_at)",
+        ),
+    ),
+)
+
+
+@dataclass(frozen=True)
+class MigrationReport:
+    applied: tuple[int, ...]
+    version: int
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.applied)
+
+
+def latest_version() -> int:
+    return max((migration.version for migration in MIGRATIONS), default=0)
+
+
+def ensure_migration_table(connection: sqlite3.Connection) -> None:
+    connection.execute(MIGRATION_TABLE)
+
+
+def applied_versions(connection: sqlite3.Connection) -> set[int]:
+    ensure_migration_table(connection)
+    rows = connection.execute("SELECT version FROM schema_migrations").fetchall()
+    return {int(row[0]) for row in rows}
+
+
+def migrate(
+    connection: sqlite3.Connection, migrations: Iterable[Migration] | None = None
+) -> MigrationReport:
+    """Apply pending migrations and return what was applied."""
+    ensure_migration_table(connection)
+    applied = applied_versions(connection)
+    pending = sorted(
+        (m for m in (migrations or MIGRATIONS) if m.version not in applied),
+        key=lambda m: m.version,
+    )
+    done: list[int] = []
+    for migration in pending:
+        try:
+            for statement in migration.statements:
+                connection.execute(statement)
+            connection.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                (migration.version, migration.name, format_timestamp(utcnow())),
+            )
+        except sqlite3.Error:
+            connection.rollback()
+            raise
+        done.append(migration.version)
+    connection.commit()
+    return MigrationReport(applied=tuple(done), version=current_version(connection))
+
+
+def current_version(connection: sqlite3.Connection) -> int:
+    versions = applied_versions(connection)
+    return max(versions, default=0)

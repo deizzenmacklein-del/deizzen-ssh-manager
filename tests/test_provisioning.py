@@ -1,0 +1,396 @@
+"""Provisioning: keeping the database and the host in step."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+
+import pytest
+
+from deizzen.accounts import AccountRepository
+from deizzen.config import Config
+from deizzen.database import Database
+from deizzen.errors import (
+    AccountExistsError,
+    AccountNotFoundError,
+    BackendError,
+    InvalidTransitionError,
+    ValidationError,
+    VerificationError,
+)
+from deizzen.models import AccountStatus, SshAccountLink
+from deizzen.provisioning import SshAccountService
+from deizzen.run import Command, CommandResult, CommandRunner
+from deizzen.timeutil import utcnow
+from deizzen.validation import AccountRequest
+from tests.conftest import FakeHost
+
+PASSWORD = "correct-horse-battery"
+FIXED_NOW = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+
+def build_service(
+    config: Config,
+    database: Database,
+    host: FakeHost,
+    dry_run: bool = False,
+    runner: CommandRunner | None = None,
+) -> SshAccountService:
+    return SshAccountService(
+        config=config,
+        database=database,
+        runner=runner or host,
+        actor="tester",
+        lookup=host.lookup,
+        clock=lambda: FIXED_NOW,
+        dry_run=dry_run,
+    )
+
+
+def make_request(
+    username: str = "alice",
+    expiry: str = "30d",
+    quota: str = "unlimited",
+    notes: str = "",
+) -> AccountRequest:
+    return AccountRequest.build(username, PASSWORD, expiry, quota, notes, today=date(2026, 1, 1))
+
+
+def test_create_creates_the_linux_account_and_the_record(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    result = service.create(make_request(quota="50G"))
+
+    assert result.dry_run is False
+    assert result.host_user is not None
+    assert result.host_user.name == "alice"
+    assert fake_host.command_names() == ["useradd", "chpasswd"]
+
+    account = service.get_account("alice")
+    assert account.status is AccountStatus.ACTIVE
+    assert account.expires_on == date(2026, 1, 31)
+    assert account.quota_bytes == 50 * 1024**3
+
+    with database.session() as connection:
+        link = connection.execute("SELECT * FROM ssh_account_map").fetchone()
+    assert link["linux_uid"] == result.host_user.uid
+    assert link["shell"] == "/bin/bash"
+
+
+def test_create_writes_an_audit_event_and_a_successful_operation(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request())
+
+    with database.session() as connection:
+        audit = connection.execute("SELECT * FROM audit_events").fetchall()
+        operations = connection.execute("SELECT * FROM operations").fetchall()
+    assert len(audit) == 1
+    assert audit[0]["action"] == "ssh.create"
+    assert audit[0]["target"] == "alice"
+    assert audit[0]["outcome"] == "success"
+    assert audit[0]["actor"] == "tester"
+    assert len(operations) == 1
+    assert operations[0]["result"] == "succeeded"
+
+
+def test_create_rejects_a_duplicate_record(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request())
+    with pytest.raises(AccountExistsError):
+        service.create(make_request())
+
+
+def test_create_rejects_an_existing_linux_user(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    fake_host.run(Command.of("useradd", "--create-home", "--shell", "/bin/bash", "bob"))
+    service = build_service(config, database, fake_host)
+    with pytest.raises(AccountExistsError, match="already exists on this host"):
+        service.create(make_request("bob"))
+
+
+def test_create_refuses_invalid_input_before_touching_the_host(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    with pytest.raises(ValidationError):
+        service.create(
+            AccountRequest(username="Root", password=PASSWORD, expires_on=None, quota_bytes=None)
+        )
+    assert fake_host.commands == []
+
+
+def test_failed_host_command_leaves_no_record(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    fake_host.failing.add("chpasswd")
+    service = build_service(config, database, fake_host)
+
+    with pytest.raises(BackendError, match="chpasswd"):
+        service.create(make_request())
+
+    # the half-created Linux account is removed again
+    assert "alice" not in fake_host.users
+    assert fake_host.commands[-1].argv[:2] == ("userdel", "--remove")
+    with database.session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 0
+        operation = connection.execute("SELECT * FROM operations").fetchone()
+        audit = connection.execute("SELECT * FROM audit_events").fetchone()
+    assert operation["result"] == "failed"
+    assert "chpasswd failed" in operation["detail"]
+    assert audit["outcome"] == "failure"
+
+
+def test_database_failure_removes_the_linux_account(
+    config: Config, database: Database, fake_host: FakeHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = build_service(config, database, fake_host)
+
+    def explode(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(AccountRepository, "add", explode)
+
+    with pytest.raises(RuntimeError, match="disk full"):
+        service.create(make_request())
+    assert "alice" not in fake_host.users
+    assert fake_host.command_names()[-1] == "userdel"
+
+
+def test_suspend_disables_login_and_updates_the_record(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request())
+    account = service.suspend("alice")
+
+    assert account.status is AccountStatus.SUSPENDED
+    assert fake_host.users["alice"].shell == "/usr/sbin/nologin"
+    assert fake_host.users["alice"].locked is True
+    with database.session() as connection:
+        assert connection.execute("SELECT shell FROM ssh_account_map").fetchone()[0] == (
+            "/usr/sbin/nologin"
+        )
+
+
+def test_activate_restores_login(config: Config, database: Database, fake_host: FakeHost) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request())
+    service.suspend("alice")
+    account = service.activate("alice")
+
+    assert account.status is AccountStatus.ACTIVE
+    assert fake_host.users["alice"].shell == "/bin/bash"
+    assert fake_host.users["alice"].locked is False
+
+
+def test_suspend_verifies_the_host_state(
+    config: Config, database: Database, fake_host: FakeHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request())
+
+    # the host silently ignores the shell change
+    monkeypatch.setattr(fake_host, "_usermod", lambda command: CommandResult(command, 0))
+    with pytest.raises(VerificationError, match="non-login shell"):
+        service.suspend("alice")
+    assert service.get_account("alice").status is AccountStatus.ACTIVE
+
+
+def test_renew_extends_and_verifies_the_expiry(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request())
+    account = service.renew("alice", date(2027, 3, 1))
+
+    assert account.expires_on == date(2027, 3, 1)
+    assert fake_host.users["alice"].expires_on == "2027-03-01"
+    with database.session() as connection:
+        link = connection.execute("SELECT * FROM ssh_account_map").fetchone()
+    assert link["expiry_applied_on"] == "2027-03-01"
+
+
+def test_renew_reactivates_an_expired_account(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request())
+    service.expire("alice")
+    assert service.get_account("alice").status is AccountStatus.EXPIRED
+
+    account = service.renew("alice", date(2027, 1, 1))
+    assert account.status is AccountStatus.ACTIVE
+    assert fake_host.users["alice"].shell == "/bin/bash"
+
+
+def test_renew_rejects_a_host_that_ignores_the_command(
+    config: Config, database: Database, fake_host: FakeHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request())
+    monkeypatch.setattr(
+        fake_host,
+        "_chage",
+        lambda command: CommandResult(command, 0, stdout="Account expires : never\n"),
+    )
+    with pytest.raises(VerificationError, match="different expiry"):
+        service.renew("alice", date(2027, 1, 1))
+
+
+def test_change_password_sends_the_secret_on_stdin(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request())
+    fake_host.commands.clear()
+    service.change_password("alice", "another-good-password")
+
+    assert len(fake_host.commands) == 1
+    command = fake_host.commands[0]
+    assert command.argv == ("chpasswd",)
+    assert command.stdin == "alice:another-good-password\n"
+    assert fake_host.users["alice"].password == "another-good-password"
+
+
+def test_delete_removes_host_account_and_marks_the_record(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request())
+    account = service.delete("alice")
+
+    assert account.status is AccountStatus.DELETED
+    assert "alice" not in fake_host.users
+
+
+def test_delete_keeps_a_record_for_history(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request())
+    service.delete("alice")
+    assert service.get_account("alice").status is AccountStatus.DELETED
+
+
+def test_name_can_be_reused_after_deletion(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request())
+    service.delete("alice")
+    again = service.create(make_request())
+    assert again.account is not None
+    assert again.account.status is AccountStatus.ACTIVE
+    assert "alice" in fake_host.users
+
+
+def test_unknown_account_raises(config: Config, database: Database, fake_host: FakeHost) -> None:
+    service = build_service(config, database, fake_host)
+    with pytest.raises(AccountNotFoundError):
+        service.suspend("ghost")
+
+
+def test_invalid_transition_is_rejected(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request())
+    service.delete("alice")
+    with pytest.raises(InvalidTransitionError):
+        service.activate("alice")
+
+
+def test_dry_run_changes_nothing_but_records_the_plan(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    from deizzen.run import DryRunRunner
+
+    service = build_service(config, database, fake_host, dry_run=True, runner=DryRunRunner())
+    result = service.create(make_request())
+
+    assert result.dry_run is True
+    assert result.account is None
+    assert "useradd" in " ".join(result.commands)
+    assert fake_host.users == {}
+    with database.session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 0
+        operation = connection.execute("SELECT * FROM operations").fetchone()
+        audit = connection.execute("SELECT * FROM audit_events").fetchone()
+    assert operation["result"] == "skipped"
+    assert operation["dry_run"] == 1
+    assert audit["outcome"] == "dry-run"
+
+
+def test_dry_run_never_reaches_the_host_even_with_a_real_runner(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    """Regression: a dry run used to execute the real commands."""
+    service = build_service(config, database, fake_host, dry_run=True)
+    service.create(make_request())
+    assert fake_host.commands == []
+    assert fake_host.users == {}
+
+
+def test_dry_run_suspend_leaves_the_status_alone(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    from deizzen.run import DryRunRunner
+
+    service = build_service(config, database, fake_host)
+    service.create(make_request())
+    dry_service = build_service(config, database, fake_host, dry_run=True, runner=DryRunRunner())
+    account = dry_service.suspend("alice")
+    assert account.status is AccountStatus.ACTIVE
+    assert fake_host.users["alice"].shell == "/bin/bash"
+
+
+def test_list_and_counts(config: Config, database: Database, fake_host: FakeHost) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request("alice"))
+    service.create(make_request("bob"))
+    service.suspend("bob")
+
+    assert {account.username for account in service.list_accounts()} == {"alice", "bob"}
+    assert [a.username for a in service.list_accounts([AccountStatus.SUSPENDED])] == ["bob"]
+    counts = service.counts()
+    assert counts[AccountStatus.ACTIVE] == 1
+    assert counts[AccountStatus.SUSPENDED] == 1
+
+
+def test_host_user_reports_real_state(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    service.create(make_request())
+    user = service.host_user("alice")
+    assert user is not None
+    assert user.home == "/home/alice"
+
+
+def test_ssh_map_link_can_be_read_from_the_repository(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    result = service.create(make_request())
+    assert result.account is not None
+    from deizzen.accounts import SshAccountMapRepository
+
+    with database.session() as connection:
+        link = SshAccountMapRepository(connection).get(result.account.id)
+    assert isinstance(link, SshAccountLink)
+    assert link.home_dir == "/home/alice"
+
+
+def test_created_at_uses_the_injected_clock(
+    config: Config, database: Database, fake_host: FakeHost
+) -> None:
+    service = build_service(config, database, fake_host)
+    account = service.create(make_request()).account
+    assert account is not None
+    assert account.created_at == FIXED_NOW
+    assert utcnow() > account.created_at

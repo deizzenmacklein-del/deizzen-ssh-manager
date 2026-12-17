@@ -1,0 +1,33 @@
+# DEIZZEN configuration file.
+#
+# Copy to /etc/deizzen/deizzen.yaml and chmod 600.
+# Every key below is optional; the value shown in comments is the default.
+# Unknown keys are rejected so a typo cannot silently change behaviour.
+
+# Domain printed on account receipts and used for HTTP Custom payloads.
+# Set once with: deizzen domain set panel.example.com
+# primary_domain: panel.example.com
+
+# Overrides the Host header used in generated payloads (defaults to primary_domain).
+# payload_host: cdn.example.com
+
+# SSH port for receipts. When omitted the port is read from sshd_config.
+# ssh_port: 22
+
+# Public port of the SSH-WebSocket relay, once that phase exists.
+# ssh_ws_port: 80
+
+# Timezone used for displayed dates and expiry boundaries (UTC by default).
+# timezone: Europe/Berlin
+
+# lab | staging | production - recorded in every audit event.
+# environment: lab
+
+# When true, every host change is planned and audited but never executed.
+# dry_run: false
+
+# Database location. Defaults to <state_dir>/database/deizzen.db.
+# database_path: /var/lib/deizzen/database/deizzen.db
+
+# sshd configuration read to detect the listening port.
+# sshd_config_path: /etc/ssh/sshd_config
