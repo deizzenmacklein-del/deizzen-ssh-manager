@@ -33,7 +33,16 @@ def context(
         "primary_domain: panel.example.com\nssh_port: 22\ntimezone: UTC\nenvironment: lab\n",
         encoding="utf-8",
     )
-    paths = Paths(config_file=config_file, state_dir=tmp_path / "state", log_dir=tmp_path / "log")
+    pam_dir = tmp_path / "pam.d"
+    pam_dir.mkdir()
+    (pam_dir / "sshd").write_text("session required pam_limits.so\n", encoding="utf-8")
+    paths = Paths(
+        config_file=config_file,
+        state_dir=tmp_path / "state",
+        log_dir=tmp_path / "log",
+        limits_file=tmp_path / "limits.d" / "deizzen.conf",
+        pam_dir=pam_dir,
+    )
     configured = Config(
         paths=paths,
         primary_domain="panel.example.com",
@@ -149,12 +158,15 @@ def test_expired_listing_runs_from_the_menu(
     assert "ACCOUNT LIST" in out
 
 
-def test_connection_limits_screen_states_the_gap(
+def test_connection_limits_screen_reports_pam_state_and_needs_no_prompt(
     context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     code, out = drive(context, monkeypatch, ["1", "10", "B", "12"])
     assert code == 0
-    assert "not implemented in this release" in " ".join(out.replace("|", " ").split())
+    flat = " ".join(out.replace("|", " ").split())
+    assert "CONNECTION LIMITS" in flat
+    assert "PAM enforcement" in flat
+    assert "confirmed" in flat
 
 
 def test_more_actions_menu_opens_and_returns(
@@ -208,3 +220,27 @@ def test_menu_prints_no_colour_by_default(
     code, out = drive(context, monkeypatch, ["12"])
     assert code == 0
     assert "\x1b[" not in out
+
+
+def test_create_ssh_account_asks_for_and_applies_a_connection_limit(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("deizzen.menu.prompt_password", lambda username="", confirm=True: "secret1")
+    # username, expiry, quota, maximum connections, note, then back and exit
+    code, out = drive(context, monkeypatch, ["1", "1", "alice", "30", "0", "2", "", "B", "12"])
+    assert code == 0
+    assert "Maximum connections: 2 simultaneous login(s)" in out
+    assert context.service().get_account("alice").max_connections == 2
+
+
+def test_account_list_pages_when_the_estate_is_large(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for index in range(12):
+        commands.create_ssh_account(context, f"user{index}", "correct-horse-battery", "30d")
+    # SSH menu -> list -> all statuses -> next -> previous -> back -> back -> exit
+    code, out = drive(context, monkeypatch, ["1", "6", "", "N", "P", "B", "B", "12"])
+    assert code == 0
+    assert "ACCOUNT LIST (PAGE 1 OF 2)" in out
+    assert "ACCOUNT LIST (PAGE 2 OF 2)" in out
+    assert "Showing 11-12 of 12 accounts" in out

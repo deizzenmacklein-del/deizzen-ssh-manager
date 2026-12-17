@@ -22,7 +22,9 @@ row names the check that was run.
 | --- | --- |
 | Machine used for real-host testing | The development sandbox: **Amazon Linux 2023** (kernel 6.18), not Ubuntu |
 | Interpreter | Python 3.10.22 and 3.12.16 (the releases Ubuntu 22.04 and 24.04 ship) |
-| Real host, exercised with root | `useradd`, `chpasswd`, `chage`, `usermod`, `userdel` through DEIZZEN: create, renew, suspend, activate, password change, expiry revocation, delete |
+| Real host, exercised with root | `useradd`, `chpasswd`, `chage`, `usermod`, `userdel` through DEIZZEN: create, renew, suspend, activate, password change, connection-limit write/remove, expiry revocation, delete |
+| Login limit enforcement | The marked limits block, its read-back and the PAM chain check were exercised; a real SSH login blocked by `maxlogins` was **not** run (no sshd/systemd PAM session in the sandbox) |
+| Client connection formats | Checked against published HTTP Custom guides; **no Android client was driven** |
 | Real host, verified independently | `getent passwd`, `getent shadow`, `chage --list` after every step; `/home/<user>` gone after delete |
 | Simulated | systemd unit states, a real `sshd_config`, and Ubuntu-only file layouts (the sandbox has no systemd) |
 | Ubuntu 24.04 LTS | **Not tested.** No such machine was available |
@@ -80,13 +82,13 @@ non-Ubuntu host as `WARN` for exactly this reason.
 | Requirement | Status | Evidence |
 | --- | --- | --- |
 | Create / renew / suspend / activate / delete | `IMPLEMENTED AND VERIFIED` | Real host lifecycle, verified with `getent`/`chage` |
-| Account list with creation, expiry, status, quota, used, limit, online | `PARTIALLY IMPLEMENTED` | `screens.account_list_screen` shows all columns; `Used` is `not measured` and the connection limit is not stored yet |
+| Account list with creation, expiry, status, quota, used, limit, online | `PARTIALLY IMPLEMENTED` | `screens.account_list_page` shows all columns; `Used` remains `not measured` because no per-account traffic source exists. Limit and online columns are real |
 | Online accounts / devices | `IMPLEMENTED AND VERIFIED` | `reports.render_sessions` from `who` |
 | Expired accounts | `IMPLEMENTED AND VERIFIED` | Filter over the account records |
 | Bandwidth usage | `PARTIALLY IMPLEMENTED` | Server-wide measured; per-account `not measured` |
-| Connection limits | `NOT IMPLEMENTED` | The screen states it plainly; no limit is stored, so none is implied |
+| Connection limits | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `login_limits.py` writes PAM `maxlogins`; the limits screen compares the record with the host. A live blocked login was not run, and stock Ubuntu may need `session required pam_limits.so` added to `/etc/pam.d/sshd`; DEIZZEN refuses the limit while it is missing |
 | Account history | `IMPLEMENTED AND VERIFIED` | `operations` and `audit_events` rendered by the log screen |
-| Pagination for large lists | `NOT IMPLEMENTED` | Full list is printed; needed once estates grow |
+| Pagination for large lists | `IMPLEMENTED AND VERIFIED` | 10 rows per page, `N`/`P`/`B`, tested with 12 accounts (`tests/test_menu.py`) |
 | `B` returns to the main menu | `IMPLEMENTED AND VERIFIED` | `InteractiveMenu._submenu` |
 
 ## §6 Account creation experience
@@ -94,10 +96,10 @@ non-Ubuntu host as `WARN` for exactly this reason.
 | Requirement | Status | Evidence |
 | --- | --- | --- |
 | Administrator chooses username and password | `IMPLEMENTED AND VERIFIED` | Prompt or `--password-stdin`; no generated password |
-| No application-specific password complexity rules | `PARTIALLY IMPLEMENTED` | Only safety rules remain (minimum length, no `:`/newline because of `chpasswd`, not equal to the username, not repetitive). The 12 character minimum is an application rule and is documented |
-| Expiry in days, date calculated | `IMPLEMENTED AND VERIFIED` | `30` or `30d` accepted from the menu; ISO dates too |
+| No application-specific password complexity rules | `IMPLEMENTED AND VERIFIED` | No length, repetition or username rule; only `:`, CR, LF, NUL and the 128 character ceiling are rejected. Weak choices produce a receipt warning (`tests/test_validation.py`) |
+| Expiry in days, date calculated | `IMPLEMENTED AND VERIFIED` | The menu and CLI accept days; `context.now` supplies the reference date, and the receipt prints both the period and the date |
 | Unlimited quota when 0 | `IMPLEMENTED AND VERIFIED` | `_quota_input` maps `0` to unlimited; `parse_quota` keeps "unlimited" explicit |
-| Maximum simultaneous connections | `NOT IMPLEMENTED` | Not stored, not enforced, and the menu says so |
+| Maximum simultaneous connections | `IMPLEMENTED BUT NOT FULLY VERIFIED` | Stored in `accounts.max_connections`, written to the PAM block and refused when PAM cannot enforce it; live login enforcement not tested |
 | Never pass credentials through a shell | `IMPLEMENTED AND VERIFIED` | argv lists only; password on stdin |
 | Passwords protected from disclosure | `IMPLEMENTED AND VERIFIED` | Not in argv, logs, database or dry-run transcript; verified with `grep` over both log files |
 
@@ -106,11 +108,12 @@ non-Ubuntu host as `WARN` for exactly this reason.
 | Requirement | Status | Evidence |
 | --- | --- | --- |
 | Organised confirmation with account and connection blocks | `IMPLEMENTED AND VERIFIED` | `receipt.build_ssh_receipt` |
-| Quick connection string (`host:port@user:password`) | `NOT IMPLEMENTED` | Phase 2. The format must be verified against the real client first |
-| Nginx `CONNECT` payload | `NOT IMPLEMENTED` | Phase 3, with the relay |
-| HTTP Custom payload with the configured domain | `IMPLEMENTED AND VERIFIED` | `build_http_custom_payload`, rendered only when a payload host and relay port are configured |
-| Separate SSH and SSH-WS ports | `IMPLEMENTED AND VERIFIED` | SSH port from `sshd_config`/config, relay port from `ssh_ws_port` |
-| Compatibility matrix | `NOT IMPLEMENTED` | No client has been tested; no claim is made |
+| Quick connection string (`host:port@user:password`) | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `receipt.build_quick_connection`; the form is documented by published HTTP Custom guides, but no app connection was tested |
+| Nginx `CONNECT` payload | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `receipt.build_nginx_payload`, printed with a reference-only warning while the relay is absent |
+| HTTP Custom payload with the configured domain | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `build_http_custom_payload`, built from `payload_host`/`primary_domain`; relay absent |
+| Separate SSH and SSH-WS ports | `IMPLEMENTED AND VERIFIED` | SSH port from `sshd_config`/config, relay port from `ssh_ws_port`; the receipt names the transport it used |
+| Compatibility matrix | `IMPLEMENTED AND VERIFIED` | `docs/CLIENT_COMPATIBILITY.md`; it marks every unverified row as such |
+| Copy-ready output | `IMPLEMENTED AND VERIFIED` | Each field/payload is printed on its own line; the password appears once and is never stored |
 
 ## §8 Welcome message
 
@@ -155,7 +158,7 @@ non-Ubuntu host as `WARN` for exactly this reason.
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Installer for Ubuntu 22.04 / 24.04 | `NOT IMPLEMENTED` | Phase 2. `scripts/deizzen-launcher.sh` is a template, not an installer |
+| Installer for Ubuntu 22.04 / 24.04 | `NOT IMPLEMENTED` | A later phase. `scripts/deizzen-launcher.sh` is a template, not an installer |
 | Domain prompt during installation | `NOT IMPLEMENTED` | The domain is set with `deizzen domain set` after installation |
 | Protocol installation, port-conflict checks | `NOT IMPLEMENTED` | Phase 3/4 |
 
@@ -175,7 +178,7 @@ non-Ubuntu host as `WARN` for exactly this reason.
 | Authorization model | `NOT IMPLEMENTED` | `sudo deizzen` is the access control. Documented as a gap in `SECURITY.md` |
 | Least privilege for host operations | `PARTIALLY IMPLEMENTED` | Only five account commands plus read-only probes; no `sudoers` rule is installed yet |
 | argv-only execution, no shell | `IMPLEMENTED AND VERIFIED` | `run.py` is the only process launcher |
-| Password handling | `IMPLEMENTED AND VERIFIED` | Never in argv, logs, database or dry-run output |
+| Password handling | `IMPLEMENTED AND VERIFIED` | Never in argv, logs, database or dry-run output; administrator-chosen with warnings, no hidden policy |
 | Audit logging | `IMPLEMENTED AND VERIFIED` | Database row + JSON line for every action |
 | Database transaction safety | `IMPLEMENTED AND VERIFIED` | One transaction per change; failure paths tested |
 
@@ -184,7 +187,7 @@ non-Ubuntu host as `WARN` for exactly this reason.
 | Requirement | Status | Evidence |
 | --- | --- | --- |
 | Migrations without destroying records | `IMPLEMENTED AND VERIFIED` | Migration 2 added the traffic tables; migration is idempotent (`tests/test_migrations.py`) |
-| Account, protocol, expiry, quota, audit, maintenance records | `IMPLEMENTED AND VERIFIED` | `accounts`, `ssh_account_map`, `operations`, `audit_events` |
+| Account, protocol, expiry, quota, connection limit, audit, maintenance records | `IMPLEMENTED AND VERIFIED` | `accounts` (migration 3 adds `max_connections`), `ssh_account_map`, `operations`, `audit_events` |
 | Domain, welcome-message and service settings stored | `PARTIALLY IMPLEMENTED` | Domain and ports live in `deizzen.yaml`, not the database; a welcome message is not stored at all |
 | Bandwidth records | `IMPLEMENTED AND VERIFIED` | `traffic_daily`, `traffic_counters` |
 | Rollback of partially completed operations | `IMPLEMENTED AND VERIFIED` | A failed database write deletes the fresh Linux account |
@@ -198,12 +201,16 @@ DEIZZEN, and the screen says exactly that.
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 tests; every previous assertion kept except the dashboard layout ones, which changed with the redesign |
+| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 (Phase 1) → 431 (Phase 2); every previous assertion kept except the ones whose specified behaviour changed |
 | Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | Full suite run on 3.10.22 and 3.12.16 |
 | Lint, format, strict typing | `IMPLEMENTED AND VERIFIED` | `ruff check`, `ruff format --check`, `mypy --strict` |
 | SSH lifecycle on a real host | `IMPLEMENTED AND VERIFIED` | See the verification record |
 | Ubuntu 22.04 / 24.04 | `BLOCKED` | No machine available; must be run before any production use |
 | Dashboard rendering tests | `IMPLEMENTED AND VERIFIED` | `tests/test_dashboard.py`, `tests/test_console.py` |
+| Login-limit file tests | `IMPLEMENTED AND VERIFIED` | `tests/test_login_limits.py`: PAM chain, atomic write, malformed block, external conflict, dry run, permissions |
+| Receipt/connection-format tests | `IMPLEMENTED AND VERIFIED` | `tests/test_dashboard.py`: quick field, both payloads, inactive relay warning, IPv6 bracket |
+| Connection-limit enforcement tests | `PARTIALLY IMPLEMENTED` | Provisioning rollback, DB restore, host/record comparison tested; a live PAM login was not |
+| Client compatibility tests | `BLOCKED` | No Android client or relay; documented in `docs/CLIENT_COMPATIBILITY.md` |
 | Traffic accounting tests | `IMPLEMENTED AND VERIFIED` | `tests/test_traffic.py` |
 | Session tests | `IMPLEMENTED AND VERIFIED` | `tests/test_sessions.py` |
 | Protocol status tests | `IMPLEMENTED AND VERIFIED` | `tests/test_protocols.py` |
@@ -211,7 +218,7 @@ DEIZZEN, and the screen says exactly that.
 | Protocol account lifecycle tests | `BLOCKED` | Nothing to test until Phase 4 |
 | Domain-change tests | `PARTIALLY IMPLEMENTED` | The audit and file write are tested; the DNS check is not implemented |
 | Installation tests | `BLOCKED` | No installer |
-| Bandwidth quota / connection-limit enforcement tests | `NOT IMPLEMENTED` | No enforcement exists |
+| Bandwidth quota enforcement tests | `NOT IMPLEMENTED` | No per-account traffic source exists |
 | Backup and restore tests | `BLOCKED` | No backup implementation |
 | Failure and rollback tests | `IMPLEMENTED AND VERIFIED` | `tests/test_provisioning.py` (database failure after `useradd`, command failures, dry run) |
 
@@ -229,12 +236,30 @@ DEIZZEN, and the screen says exactly that.
 | Phase | Status |
 | --- | --- |
 | 1 — Foundation and corrections | `IMPLEMENTED AND VERIFIED` for everything that does not need Ubuntu |
-| 2 — SSH account experience | `PARTIALLY IMPLEMENTED` — creation and lists improved; quick-connect strings, payload variants and connection limits are open |
+| 2 — SSH account experience | `IMPLEMENTED BUT NOT FULLY VERIFIED` — credentials, expiry, receipts, formats, paging and PAM limits are in place; a real client connection and a live blocked login are open |
 | 3 — Domain and welcome messages | `PARTIALLY IMPLEMENTED` — domain change works; welcome message open |
 | 4 — Protocol integrations | `NOT IMPLEMENTED` (blocked on Xray) |
 | 5 — Bandwidth and connection monitoring | `PARTIALLY IMPLEMENTED` — server-wide accounting and sessions done; per-account accounting open |
 | 6 — Automation and administration | `NOT IMPLEMENTED` |
 | 7 — Final verification | `BLOCKED` on Ubuntu access |
+
+## What Phase 2 delivered in this change
+
+1. `accounts.max_connections` (migration 3) and `validation.parse_connections`;
+   `0`/blank means unlimited.
+2. `login_limits.py`: PAM-chain detection, an atomic and verified managed block
+   under `/etc/security/limits.d`, external-rule refusal and a dry-run plan.
+3. Provisioning integration: a limit is applied before the record is written,
+   removed on delete, restored when a database write fails, and refused when PAM
+   cannot enforce it.
+4. `deizzen limits` and the SSH menu connection-limit screen and action.
+5. Password policy change: the administrator chooses; only unsafe-for-chpasswd
+   values are rejected, weak choices are warned about on the receipt.
+6. Full creation receipt: expiry period and date, quota, limit, ports, quick
+   connection field, Nginx payload and HTTP Custom payload.
+7. Paginated account list with real limit and online columns.
+8. `docs/CLIENT_COMPATIBILITY.md` records exactly what is documented, what is
+   constructed and what is untested.
 
 ## What Phase 1 delivered in this change
 

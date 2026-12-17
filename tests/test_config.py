@@ -43,6 +43,8 @@ def test_loads_every_supported_key(tmp_path: Path) -> None:
     assert config.timezone == "Europe/Berlin"
     assert config.environment == "staging"
     assert config.dry_run is True
+    assert config.paths.limits_file.name == "deizzen.conf"
+    assert config.paths.pam_dir.name == "pam.d"
 
 
 def test_unknown_key_is_an_error(tmp_path: Path) -> None:
@@ -88,6 +90,21 @@ def test_database_path_can_come_from_the_environment(tmp_path: Path) -> None:
     assert config.db_file == override
 
 
+def test_login_limit_paths_can_be_redirected(tmp_path: Path) -> None:
+    limits = tmp_path / "limits" / "deizzen.conf"
+    pam = tmp_path / "pam.d"
+    path = write_config(tmp_path / "deizzen.yaml", f"limits_file: {limits}\npam_dir: {pam}\n")
+    config = Config.load(path, environ={})
+    assert config.paths.limits_file == limits
+    assert config.paths.pam_dir == pam
+
+
+def test_limits_file_must_use_the_conf_suffix(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", "limits_file: /etc/passwd\n")
+    with pytest.raises(ConfigError, match="\\.conf"):
+        Config.load(path, environ={})
+
+
 def test_sshd_config_path_can_be_redirected(tmp_path: Path) -> None:
     target = tmp_path / "sshd_config"
     path = write_config(tmp_path / "deizzen.yaml", f"sshd_config_path: {target}\n")
@@ -109,4 +126,6 @@ def test_to_mapping_hides_nothing_secret_and_lists_settings(tmp_path: Path) -> N
         "dry_run",
         "database_path",
         "sshd_config_path",
+        "limits_file",
+        "pam_dir",
     }

@@ -16,7 +16,7 @@ step. The rules it enforces:
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
@@ -24,7 +24,14 @@ from .accounts import AccountRepository, SshAccountMapRepository
 from .audit import AuditLog, OperationLog, OperationResult
 from .config import Config
 from .database import Database
-from .errors import AccountExistsError, DeizzenError, VerificationError
+from .errors import (
+    AccountExistsError,
+    DeizzenError,
+    LimitEnforcementError,
+    ValidationError,
+    VerificationError,
+)
+from .login_limits import LimitSupport, LoginLimitStore
 from .logsetup import get_logger
 from .models import Account, AccountStatus, Protocol, SshAccountLink, ensure_transition
 from .run import CommandRunner, DryRunRunner, RecordingRunner
@@ -57,12 +64,18 @@ class SshAccountService:
         lookup: LookupFn = passwd_lookup,
         clock: Callable[[], datetime] = utcnow,
         dry_run: bool | None = None,
+        limit_store: LoginLimitStore | None = None,
     ) -> None:
         self._config = config
         self._database = database
         self._actor = actor
         self._clock = clock
         self._dry_run = config.dry_run if dry_run is None else dry_run
+        self._limits = limit_store or LoginLimitStore(
+            config.paths.limits_file,
+            config.paths.pam_dir,
+            dry_run=self._dry_run,
+        )
         # A dry run must never reach the host, even if the caller supplied a real
         # runner: the commands are recorded instead of executed.
         effective_runner: CommandRunner = DryRunRunner() if self._dry_run else runner
@@ -107,6 +120,14 @@ class SshAccountService:
         with self._database.session() as connection:
             return AccountRepository(connection).count_by_protocol()
 
+    def connection_limits(self) -> dict[str, int]:
+        """The per-user login limits DEIZZEN currently owns on the host."""
+        return self._limits.managed()
+
+    def limit_support(self) -> LimitSupport:
+        """Whether PAM will enforce the limits DEIZZEN writes."""
+        return self._limits.support()
+
     def managed_accounts(self) -> list[Account]:
         """Every account that is not a deleted tombstone."""
         return self.list_accounts(
@@ -125,7 +146,14 @@ class SshAccountService:
             raise AccountExistsError(f"Linux user {username!r} already exists on this host")
 
         operation_id = self._start_operation(username, "create")
+        host_user: LinuxUser | None = None
         try:
+            if request.max_connections is not None:
+                self._require_limit_support()
+            else:
+                # A stale entry can survive a failed cleanup from an earlier
+                # account with the same name; a new account must not inherit it.
+                self._limits.remove(username)
             # In dry-run mode the runner only records the commands, and the
             # post-creation check is skipped because nothing was executed.
             host_user = self._backend.create(
@@ -134,14 +162,26 @@ class SshAccountService:
                 expires_on=request.expires_on,
                 verify=not self._dry_run,
             )
+            if request.max_connections is not None:
+                self._limits.set(username, request.max_connections)
+                if not self._dry_run and self._limits.get(username) != request.max_connections:
+                    raise VerificationError(
+                        f"the login limit for {username!r} was not written as requested"
+                    )
         except DeizzenError as exc:
+            # A limit that could not be applied must not leave an untracked
+            # Linux account behind.
+            if host_user is not None and not self._dry_run:
+                self._compensate(username, exc)
             self._fail(operation_id, username, "create", str(exc))
             raise
 
         if self._dry_run or host_user is None:
             self._record_dry_run(operation_id, username, "create")
             return ProvisioningResult(
-                account=None, dry_run=True, commands=self._recorder.transcript()
+                account=None,
+                dry_run=True,
+                commands=self._all_planned(),
             )
 
         try:
@@ -155,7 +195,7 @@ class SshAccountService:
         return ProvisioningResult(
             account=account,
             dry_run=False,
-            commands=self._recorder.transcript(),
+            commands=self._all_planned(),
             host_user=host_user,
         )
 
@@ -242,10 +282,23 @@ class SshAccountService:
         account = self.get_account(username)
         ensure_transition(account.status, AccountStatus.DELETED)
         operation_id = self._start_operation(username, "delete", account.id)
+        previous_limit: int | None = None
         try:
+            previous_limit = self._limits.get(username)
+            if previous_limit is not None:
+                self._limits.remove(username)
             if self._backend.get(username) is not None:
                 self._backend.delete(username, remove_home=remove_home, verify=not self._dry_run)
         except DeizzenError as exc:
+            if previous_limit is not None and not self._dry_run:
+                try:
+                    self._limits.set(username, previous_limit)
+                except DeizzenError as restore_error:
+                    log.error(
+                        "could not restore the login limit for %s: %s",
+                        username,
+                        restore_error,
+                    )
             self._fail(operation_id, username, "delete", str(exc))
             raise
         if self._dry_run:
@@ -256,7 +309,59 @@ class SshAccountService:
         self._succeed(operation_id, username, "delete", "account removed")
         return self.get_account(username)
 
+    def set_connection_limit(self, username: str, limit: int | None) -> Account:
+        """Change the PAM maxlogins entry and the stored limit together."""
+        account = self.get_account(username)
+        if account.status is AccountStatus.DELETED:
+            raise ValidationError(f"account {username!r} has been deleted")
+        operation_id = self._start_operation(username, "connection_limit", account.id)
+        try:
+            if limit is not None:
+                self._require_limit_support()
+            self._limits.set(username, limit)
+            if not self._dry_run and self._limits.get(username) != limit:
+                raise VerificationError(
+                    f"the login limit for {username!r} was not applied as requested"
+                )
+        except DeizzenError as exc:
+            self._fail(operation_id, username, "connection_limit", str(exc))
+            raise
+        if self._dry_run:
+            self._record_dry_run(operation_id, username, "connection_limit")
+            # Report the value the operator asked for, not the old stored one.
+            return replace(account, max_connections=limit)
+        try:
+            with self._database.session() as connection:
+                AccountRepository(connection).set_connection_limit(account.id, limit)
+        except Exception as exc:
+            # The host already has the new entry; put the previous one back so
+            # the record and the host cannot disagree.
+            try:
+                self._limits.set(username, account.max_connections)
+            except DeizzenError as restore_error:
+                log.error("could not restore the login limit for %s: %s", username, restore_error)
+            self._fail(operation_id, username, "connection_limit", f"database write failed: {exc}")
+            raise
+        detail = "unlimited" if limit is None else f"{limit} simultaneous login(s)"
+        self._succeed(operation_id, username, "connection_limit", detail)
+        return self.get_account(username)
+
     # -- internals --------------------------------------------------------- #
+
+    def _require_limit_support(self) -> None:
+        support = self._limits.support()
+        if support.enforced:
+            return
+        raise LimitEnforcementError(
+            "connection limits cannot be enforced on this host: "
+            f"{support.detail}. Add 'session required pam_limits.so' to "
+            "/etc/pam.d/sshd after backing it up, then re-check with 'deizzen limits'; "
+            "or create the account without a connection limit"
+        )
+
+    def _all_planned(self) -> tuple[str, ...]:
+        """Host commands and limit-file changes issued by the last operation."""
+        return (*self._recorder.transcript(), *self._limits.planned_changes)
 
     def _store(self, username: str, request: AccountRequest, host_user: LinuxUser) -> Account:
         with self._database.session() as connection:
@@ -268,6 +373,7 @@ class SshAccountService:
                 created_at=self._clock(),
                 status=AccountStatus.ACTIVE,
                 quota_bytes=request.quota_bytes,
+                max_connections=request.max_connections,
                 expires_on=request.expires_on,
                 notes=request.notes,
             )
@@ -284,8 +390,12 @@ class SshAccountService:
             return account
 
     def _compensate(self, username: str, cause: Exception) -> None:
-        """Remove the Linux account again after a failed database write."""
+        """Remove the Linux account and its limit after a failed database write."""
         log.error("rolling back host account %s after: %s", username, cause)
+        try:
+            self._limits.remove(username)
+        except DeizzenError as exc:
+            log.error("could not remove the login limit for %s: %s", username, exc)
         try:
             self._backend.delete(username)
         except DeizzenError as exc:
@@ -328,6 +438,7 @@ class SshAccountService:
             raise VerificationError(f"{username!r} does not have the expected {state}")
 
     def _start_operation(self, username: str, action: str, account_id: int | None = None) -> int:
+        self._limits.reset_planned()
         with self._database.session() as connection:
             return OperationLog(connection).start(
                 username=username,
@@ -380,7 +491,7 @@ class SshAccountService:
         log.error("%s failed for %s: %s", action, username, detail)
 
     def _record_dry_run(self, operation_id: int, username: str, action: str) -> None:
-        planned = "; ".join(self._recorder.transcript()) or "no host command required"
+        planned = "; ".join(self._all_planned()) or "no host command required"
         with self._database.session() as connection:
             OperationLog(connection).finish(
                 operation_id, OperationResult.SKIPPED, planned, when=self._clock()

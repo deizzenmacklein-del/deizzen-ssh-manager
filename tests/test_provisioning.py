@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -14,9 +15,12 @@ from deizzen.errors import (
     AccountNotFoundError,
     BackendError,
     InvalidTransitionError,
+    LimitEnforcementError,
+    LimitError,
     ValidationError,
     VerificationError,
 )
+from deizzen.login_limits import LoginLimitStore
 from deizzen.models import AccountStatus, SshAccountLink
 from deizzen.provisioning import SshAccountService
 from deizzen.run import Command, CommandResult, CommandRunner
@@ -34,6 +38,7 @@ def build_service(
     host: FakeHost,
     dry_run: bool = False,
     runner: CommandRunner | None = None,
+    limit_store: LoginLimitStore | None = None,
 ) -> SshAccountService:
     return SshAccountService(
         config=config,
@@ -43,6 +48,7 @@ def build_service(
         lookup=host.lookup,
         clock=lambda: FIXED_NOW,
         dry_run=dry_run,
+        limit_store=limit_store,
     )
 
 
@@ -51,8 +57,24 @@ def make_request(
     expiry: str = "30d",
     quota: str = "unlimited",
     notes: str = "",
+    max_connections: str = "unlimited",
 ) -> AccountRequest:
-    return AccountRequest.build(username, PASSWORD, expiry, quota, notes, today=date(2026, 1, 1))
+    return AccountRequest.build(
+        username,
+        PASSWORD,
+        expiry,
+        quota,
+        notes,
+        today=date(2026, 1, 1),
+        max_connections=max_connections,
+    )
+
+
+def make_limit_store(tmp_path: Path, *, dry_run: bool = False) -> LoginLimitStore:
+    pam_dir = tmp_path / "pam.d"
+    pam_dir.mkdir(parents=True, exist_ok=True)
+    (pam_dir / "sshd").write_text("session required pam_limits.so\n", encoding="utf-8")
+    return LoginLimitStore(tmp_path / "limits.d" / "deizzen.conf", pam_dir, dry_run=dry_run)
 
 
 def test_create_creates_the_linux_account_and_the_record(
@@ -394,3 +416,206 @@ def test_created_at_uses_the_injected_clock(
     assert account is not None
     assert account.created_at == FIXED_NOW
     assert utcnow() > account.created_at
+
+
+def test_create_with_a_connection_limit_writes_the_pam_entry_and_the_record(
+    config: Config, database: Database, fake_host: FakeHost, tmp_path: Path
+) -> None:
+    limits = make_limit_store(tmp_path)
+    service = build_service(config, database, fake_host, limit_store=limits)
+    result = service.create(make_request(max_connections="2"))
+
+    assert result.account is not None
+    assert result.account.max_connections == 2
+    assert service.get_account("alice").max_connections == 2
+    assert "alice hard maxlogins 2" in limits.path.read_text(encoding="utf-8")
+    assert limits.get("alice") == 2
+
+
+def test_create_with_a_limit_refuses_when_pam_cannot_enforce_it(
+    config: Config, database: Database, fake_host: FakeHost, tmp_path: Path
+) -> None:
+    empty_pam = tmp_path / "empty-pam.d"
+    empty_pam.mkdir()
+    limits = LoginLimitStore(tmp_path / "limits.d" / "deizzen.conf", empty_pam)
+    service = build_service(config, database, fake_host, limit_store=limits)
+
+    with pytest.raises(LimitEnforcementError, match="cannot be enforced"):
+        service.create(make_request(max_connections="2"))
+
+    assert fake_host.users == {}
+    assert fake_host.commands == []
+    with database.session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 0
+        operation = connection.execute("SELECT * FROM operations").fetchone()
+    assert operation["result"] == "failed"
+
+
+def test_a_failed_limit_write_removes_the_new_linux_account(
+    config: Config,
+    database: Database,
+    fake_host: FakeHost,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limits = make_limit_store(tmp_path)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("deizzen.login_limits.tempfile.mkstemp", fail)
+    service = build_service(config, database, fake_host, limit_store=limits)
+
+    with pytest.raises(LimitError, match="cannot write"):
+        service.create(make_request(max_connections="2"))
+
+    assert "alice" not in fake_host.users
+    with database.session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 0
+        operation = connection.execute("SELECT * FROM operations").fetchone()
+    assert operation["result"] == "failed"
+
+
+def test_delete_removes_the_login_limit(
+    config: Config, database: Database, fake_host: FakeHost, tmp_path: Path
+) -> None:
+    limits = make_limit_store(tmp_path)
+    service = build_service(config, database, fake_host, limit_store=limits)
+    service.create(make_request(max_connections="2"))
+
+    service.delete("alice")
+
+    assert limits.get("alice") is None
+    assert "alice" not in limits.path.read_text(encoding="utf-8")
+
+
+def test_set_connection_limit_updates_host_and_record(
+    config: Config, database: Database, fake_host: FakeHost, tmp_path: Path
+) -> None:
+    limits = make_limit_store(tmp_path)
+    service = build_service(config, database, fake_host, limit_store=limits)
+    service.create(make_request())
+
+    account = service.set_connection_limit("alice", 3)
+    assert account.max_connections == 3
+    assert limits.get("alice") == 3
+    assert service.get_account("alice").max_connections == 3
+
+    account = service.set_connection_limit("alice", None)
+    assert account.max_connections is None
+    assert limits.get("alice") is None
+
+
+def test_set_connection_limit_refuses_an_unenforceable_limit(
+    config: Config, database: Database, fake_host: FakeHost, tmp_path: Path
+) -> None:
+    empty_pam = tmp_path / "empty-pam.d"
+    empty_pam.mkdir()
+    limits = LoginLimitStore(tmp_path / "limits.d" / "deizzen.conf", empty_pam)
+    service = build_service(config, database, fake_host, limit_store=limits)
+    service.create(make_request())
+
+    with pytest.raises(LimitEnforcementError):
+        service.set_connection_limit("alice", 2)
+    assert service.get_account("alice").max_connections is None
+
+
+def test_dry_run_plans_the_limit_without_writing_it(
+    config: Config, database: Database, fake_host: FakeHost, tmp_path: Path
+) -> None:
+    from deizzen.run import DryRunRunner
+
+    limits = make_limit_store(tmp_path, dry_run=True)
+    service = build_service(
+        config,
+        database,
+        fake_host,
+        dry_run=True,
+        runner=DryRunRunner(),
+        limit_store=limits,
+    )
+    result = service.create(make_request(max_connections="2"))
+
+    assert result.dry_run is True
+    assert any("maxlogins 2" in command for command in result.commands)
+    assert not limits.path.exists()
+    assert fake_host.users == {}
+
+
+def test_database_failure_after_a_limit_write_removes_the_limit_and_account(
+    config: Config,
+    database: Database,
+    fake_host: FakeHost,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limits = make_limit_store(tmp_path)
+    service = build_service(config, database, fake_host, limit_store=limits)
+
+    def explode(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(AccountRepository, "add", explode)
+
+    with pytest.raises(RuntimeError, match="disk full"):
+        service.create(make_request(max_connections="2"))
+
+    assert "alice" not in fake_host.users
+    assert limits.get("alice") is None
+
+
+def test_database_failure_restores_the_previous_connection_limit(
+    config: Config,
+    database: Database,
+    fake_host: FakeHost,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limits = make_limit_store(tmp_path)
+    service = build_service(config, database, fake_host, limit_store=limits)
+    service.create(make_request(max_connections="2"))
+
+    def explode(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(AccountRepository, "set_connection_limit", explode)
+
+    with pytest.raises(RuntimeError, match="disk full"):
+        service.set_connection_limit("alice", 4)
+
+    assert limits.get("alice") == 2
+    assert service.get_account("alice").max_connections == 2
+
+
+def test_dry_run_set_connection_limit_reports_the_requested_value(
+    config: Config, database: Database, fake_host: FakeHost, tmp_path: Path
+) -> None:
+    from deizzen.run import DryRunRunner
+
+    limits = make_limit_store(tmp_path, dry_run=True)
+    service = build_service(config, database, fake_host, limit_store=limits)
+    service.create(make_request())
+    dry_service = build_service(
+        config,
+        database,
+        fake_host,
+        dry_run=True,
+        runner=DryRunRunner(),
+        limit_store=limits,
+    )
+    account = dry_service.set_connection_limit("alice", 4)
+    assert account.max_connections == 4
+    assert limits.path.exists() is False
+    assert service.get_account("alice").max_connections is None
+
+
+def test_create_without_a_limit_clears_a_stale_entry(
+    config: Config, database: Database, fake_host: FakeHost, tmp_path: Path
+) -> None:
+    limits = make_limit_store(tmp_path)
+    limits.set("alice", 9)
+    service = build_service(config, database, fake_host, limit_store=limits)
+
+    service.create(make_request())
+
+    assert limits.get("alice") is None

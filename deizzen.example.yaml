@@ -31,3 +31,10 @@
 
 # sshd configuration read to detect the listening port.
 # sshd_config_path: /etc/ssh/sshd_config
+
+# File holding the DEIZZEN-managed PAM maxlogins block. Only the marked block is
+# rewritten; every other line is preserved.
+# limits_file: /etc/security/limits.d/deizzen.conf
+
+# PAM service directory inspected to confirm that pam_limits applies to sshd.
+# pam_dir: /etc/pam.d

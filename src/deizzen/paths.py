@@ -20,6 +20,9 @@ ENV_DB = "DEIZZEN_DB"
 DEFAULT_CONFIG_FILE = Path("/etc/deizzen/deizzen.yaml")
 DEFAULT_STATE_DIR = Path("/var/lib/deizzen")
 DEFAULT_LOG_DIR = Path("/var/log/deizzen")
+#: DEIZZEN manages one marked block in this file. Other lines are preserved.
+DEFAULT_LIMITS_FILE = Path("/etc/security/limits.d/deizzen.conf")
+DEFAULT_PAM_DIR = Path("/etc/pam.d")
 
 
 @dataclass(frozen=True)
@@ -30,6 +33,8 @@ class Paths:
     state_dir: Path = DEFAULT_STATE_DIR
     log_dir: Path = DEFAULT_LOG_DIR
     sshd_config: Path = field(default_factory=lambda: Path("/etc/ssh/sshd_config"))
+    limits_file: Path = DEFAULT_LIMITS_FILE
+    pam_dir: Path = DEFAULT_PAM_DIR
 
     @property
     def database_file(self) -> Path:

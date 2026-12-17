@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import __version__, console, dashboard, reports
@@ -36,6 +37,9 @@ from .timeutil import format_local, parse_timestamp
 from .validation import format_bytes
 
 WIDTH = console.DEFAULT_WIDTH
+#: Rows per page in the account list. Small enough to stay readable on a phone
+#: sized terminal, large enough that a normal estate fits on one page.
+ACCOUNT_PAGE_SIZE = 10
 
 #: Where an installed DEIZZEN keeps the message of the day. Nothing here is
 #: written by this release; the paths are only inspected.
@@ -119,66 +123,244 @@ def protocol_screen(
     raise ValidationError(f"protocol {key!r} is not reported by this installation")
 
 
-def account_list_screen(
+@dataclass(frozen=True)
+class AccountListPage:
+    """One page of the account list, plus the numbers the menu needs to page."""
+
+    text: str
+    page: int
+    pages: int
+    total: int
+
+    @property
+    def has_previous(self) -> bool:
+        return self.page > 1
+
+    @property
+    def has_next(self) -> bool:
+        return self.page < self.pages
+
+
+def account_list_page(
     context: AppContext,
     statuses: list[AccountStatus] | None = None,
+    page: int = 1,
+    page_size: int = ACCOUNT_PAGE_SIZE,
     theme: Theme | None = None,
     width: int | None = None,
-) -> str:
+) -> AccountListPage:
     """The SSH account list with the columns the specification asks for."""
     stream = _theme(theme)
     accounts = context.service().managed_accounts()
     if statuses is not None:
         wanted = set(statuses)
         accounts = [account for account in accounts if account.status in wanted]
-    if not accounts:
-        return "\n".join(
-            console.boxed(
-                "ACCOUNT LIST",
-                [stream.dim("No account matches this listing.")],
+    total = len(accounts)
+    if total == 0:
+        return AccountListPage(
+            text="\n".join(
+                console.boxed(
+                    "ACCOUNT LIST",
+                    [stream.dim("No account matches this listing.")],
+                    stream,
+                    _width(width),
+                )
+            ),
+            page=1,
+            pages=1,
+            total=0,
+        )
+    pages = max(1, -(-total // page_size))
+    current = min(max(page, 1), pages)
+    start = (current - 1) * page_size
+    sessions = scan_sessions(context)
+    rows = []
+    for account in accounts[start : start + page_size]:
+        if sessions.for_user(account.username):
+            online = "online"
+        elif sessions.available:
+            online = "offline"
+        else:
+            online = "unknown"
+        created = format_local(account.created_at, context.config.tz).split(" ")[0]
+        rows.append(
+            [
+                account.username,
+                created,
+                account.expires_on.isoformat() if account.expires_on else "never",
+                account.status.value,
+                account.quota_label,
+                "not measured",
+                account.connections_label,
+                online,
+            ]
+        )
+    title = "ACCOUNT LIST" if pages == 1 else f"ACCOUNT LIST (PAGE {current} OF {pages})"
+    notes = [
+        stream.dim(
+            "Used: per-account traffic is not measured in this release, so it is never estimated."
+        ),
+        stream.dim(
+            "Max: simultaneous login sessions enforced by PAM maxlogins; "
+            "'unlimited' means no PAM entry."
+        ),
+        stream.dim(
+            "Online: a logged-in session for that user right now, not a device count. "
+            "'unknown' means the host login records could not be read."
+        ),
+    ]
+    if pages > 1:
+        notes.append(stream.dim(f"Showing {start + 1}-{start + len(rows)} of {total} accounts."))
+    return AccountListPage(
+        text="\n".join(
+            console.table(
+                [
+                    "Username",
+                    "Created",
+                    "Expires",
+                    "Status",
+                    "Quota",
+                    "Used",
+                    "Max conn",
+                    "Online",
+                ],
+                rows,
+                stream,
+                _width(width),
+                title=title,
+                notes=notes,
+            )
+        ),
+        page=current,
+        pages=pages,
+        total=total,
+    )
+
+
+def account_list_screen(
+    context: AppContext,
+    statuses: list[AccountStatus] | None = None,
+    theme: Theme | None = None,
+    width: int | None = None,
+) -> str:
+    """First page of the account list, for callers that do not need paging."""
+    return account_list_page(context, statuses, theme=theme, width=width).text
+
+
+def limits_screen(context: AppContext, theme: Theme | None = None, width: int | None = None) -> str:
+    """Stored connection limits next to the entries that actually enforce them."""
+    stream = _theme(theme)
+    accounts = context.service().managed_accounts()
+    limits = context.service().connection_limits()
+    support = context.service().limit_support()
+    rows: list[list[str]] = []
+    known: set[str] = set()
+    for account in accounts:
+        known.add(account.username)
+        host_limit = limits.get(account.username)
+        stored = account.max_connections
+        if stored == host_limit:
+            state = "in sync"
+        elif host_limit is None:
+            state = "stored, not enforced"
+        elif stored is None:
+            state = "host only (not in record)"
+        else:
+            state = "mismatch"
+        rows.append(
+            [
+                account.username,
+                account.connections_label,
+                "unlimited" if host_limit is None else f"{host_limit}",
+                state,
+            ]
+        )
+    blocks = [
+        "\n".join(
+            console.panel(
+                "CONNECTION LIMITS (PAM maxlogins)",
+                [
+                    (
+                        "PAM enforcement",
+                        stream.green("confirmed")
+                        if support.enforced
+                        else stream.yellow("not confirmed"),
+                    ),
+                    ("Detail", support.detail),
+                    ("Limits file", str(context.config.paths.limits_file)),
+                    (
+                        "Accounts with a limit",
+                        stream.value(str(sum(1 for row in rows if row[1] != "unlimited"))),
+                    ),
+                ],
                 stream,
                 _width(width),
             )
         )
-    sessions = scan_sessions(context)
-    rows = [
-        [
-            account.username,
-            format_local(account.created_at, context.config.tz),
-            account.expires_on.isoformat() if account.expires_on else "never",
-            account.status.value,
-            account.quota_label,
-            "not measured",
-            "online" if sessions.for_user(account.username) else "offline",
-        ]
-        for account in accounts
     ]
-    return "\n".join(
-        console.table(
-            [
-                "Username",
-                "Created",
-                "Expires",
-                "Status",
-                "Quota",
-                "Used",
-                "Online",
-            ],
-            rows,
-            stream,
-            _width(width),
-            title="ACCOUNT LIST",
-            notes=[
-                stream.dim(
-                    "Used: per-account traffic is not measured in this release, so it is "
-                    "never estimated."
-                ),
-                stream.dim(
-                    "Online: a logged-in session for that user right now, not a device count."
-                ),
-            ],
+    if rows:
+        blocks.append(
+            "\n".join(
+                console.table(
+                    ["Account", "Stored limit", "Host limit (DEIZZEN)", "State"],
+                    rows,
+                    stream,
+                    _width(width),
+                    title="PER-ACCOUNT LIMITS",
+                    notes=[
+                        stream.dim(
+                            "A limit is enforced when a login session starts. Lowering a "
+                            "limit does not disconnect sessions that are already open, and "
+                            "it counts login sessions rather than physical devices."
+                        )
+                    ],
+                )
+            )
         )
-    )
+    stale = sorted(set(limits) - known)
+    if stale:
+        blocks.append(
+            "\n".join(
+                console.table(
+                    ["Account", "Host limit (DEIZZEN)"],
+                    [[name, str(limits[name])] for name in stale],
+                    stream,
+                    _width(width),
+                    title="HOST ENTRIES WITHOUT A MANAGED ACCOUNT",
+                    notes=[
+                        stream.dim(
+                            "These entries belong to no managed account; remove the line "
+                            "by hand after checking it."
+                        )
+                    ],
+                )
+            )
+        )
+    if not support.enforced:
+        blocks.append(
+            "\n".join(
+                console.boxed(
+                    "WHAT THIS MEANS",
+                    [
+                        stream.yellow(
+                            "DEIZZEN will refuse to create or change a connection limit "
+                            "until pam_limits.so is part of the sshd PAM session stack."
+                        ),
+                        "Add this line to /etc/pam.d/sshd after backing it up:",
+                        "  session required pam_limits.so",
+                        "Then re-run this screen (or 'deizzen diagnose').",
+                        stream.dim(
+                            "Writing a limit that no service reads would look like "
+                            "protection without providing any. DEIZZEN does not edit PAM "
+                            "configuration itself."
+                        ),
+                    ],
+                    stream,
+                    _width(width),
+                )
+            )
+        )
+    return "\n\n".join(blocks)
 
 
 # --------------------------------------------------------------------------- #
@@ -598,7 +780,7 @@ def version_screen(
             "VERSION INFORMATION",
             [
                 ("DEIZZEN ORBIT", stream.value(__version__)),
-                ("Release phase", "Phase 1 - foundation, dashboard and SSH accounts"),
+                ("Release phase", "Phase 2 - SSH account experience"),
                 (
                     "Python",
                     f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",

@@ -126,6 +126,16 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=3,
+        name="account_connection_limit",
+        statements=(
+            # NULL means unlimited, matching the account form. The check mirrors
+            # the quota rule: a stored limit is always a positive number.
+            "ALTER TABLE accounts ADD COLUMN max_connections INTEGER "
+            "CHECK (max_connections IS NULL OR max_connections > 0)",
+        ),
+    ),
 )
 
 

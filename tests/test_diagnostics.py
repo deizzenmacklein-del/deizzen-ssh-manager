@@ -9,8 +9,11 @@ and the code cannot drift apart.
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 
 from deizzen import diagnostics
+from deizzen.config import Config
+from deizzen.login_limits import LoginLimitStore
 from deizzen.system_monitor import (
     DiskInfo,
     HostInfo,
@@ -102,3 +105,49 @@ def test_summary_counts_each_status() -> None:
     assert diagnostics.has_failures(checks) is False
     checks.append(diagnostics.Check("d", diagnostics.CheckStatus.FAIL, ""))
     assert diagnostics.has_failures(checks) is True
+
+
+def make_config(config: Config, tmp_path: Path, *, pam: bool, managed: bool) -> Config:
+    pam_dir = tmp_path / "pam.d"
+    pam_dir.mkdir()
+    if pam:
+        (pam_dir / "sshd").write_text("session required pam_limits.so\n", encoding="utf-8")
+    limits = tmp_path / "limits.d" / "deizzen.conf"
+    if managed:
+        LoginLimitStore(limits, pam_dir).set("alice", 2)
+    return replace(
+        config,
+        paths=replace(config.paths, limits_file=limits, pam_dir=pam_dir),
+    )
+
+
+def test_login_limits_ok_when_pam_applies_and_entries_exist(config: Config, tmp_path: Path) -> None:
+    checks = diagnostics.check_login_limits(make_config(config, tmp_path, pam=True, managed=True))
+    assert [check.status for check in checks] == [diagnostics.CheckStatus.OK] * 2
+
+
+def test_login_limits_warn_when_pam_cannot_enforce(config: Config, tmp_path: Path) -> None:
+    checks = diagnostics.check_login_limits(make_config(config, tmp_path, pam=False, managed=False))
+    assert checks[0].status is diagnostics.CheckStatus.WARN
+
+
+def test_login_limits_fail_when_entries_exist_without_pam(config: Config, tmp_path: Path) -> None:
+    checks = diagnostics.check_login_limits(make_config(config, tmp_path, pam=False, managed=True))
+    assert checks[1].status is diagnostics.CheckStatus.FAIL
+
+
+def test_login_limits_report_an_invalid_config_path_instead_of_crashing(
+    config: Config, tmp_path: Path
+) -> None:
+    invalid = replace(
+        config,
+        paths=replace(
+            config.paths,
+            limits_file=tmp_path / "deizzen",
+            pam_dir=tmp_path,
+        ),
+    )
+    checks = diagnostics.check_login_limits(invalid)
+    assert checks[0].status is diagnostics.CheckStatus.WARN
+    assert checks[1].status is diagnostics.CheckStatus.FAIL
+    assert ".conf" in checks[1].detail

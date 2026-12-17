@@ -1,7 +1,8 @@
 # DEIZZEN architecture
 
-Phase 1 implements the application foundation, the ORBIT console and real SSH
-account management. Everything in this document describes code that exists in
+Phase 2 implements the application foundation, the ORBIT console, real SSH
+account management, the full account receipt and PAM-enforced simultaneous login
+limits. Everything in this document describes code that exists in
 `src/deizzen`. Features that are planned but not implemented are listed in
 [`PHASED_PLAN.md`](PHASED_PLAN.md) and classified row by row in
 [`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md); none of them is presented as
@@ -35,9 +36,9 @@ commands.py               one function per operation, shared by both front ends
       |            \
 provisioning.py   screens.py + reports.py   read-only screens and aggregates
       |            \
-ssh_manager.py    accounts.py + audit.py + database.py
-      |                   |
-run.py (argv)       SQLite (WAL, foreign keys, migrations)
+ssh_manager.py    login_limits.py      accounts.py + audit.py + database.py
+      |                 |                       |
+run.py (argv)     filesystem (atomic)     SQLite (WAL, foreign keys, migrations)
       |
 Linux host: useradd, usermod, chage, chpasswd, userdel
 ```
@@ -77,9 +78,10 @@ result instead of a guessed value:
 | `audit.py` | Operation tracking and the audit trail |
 | `run.py` | Command objects, real runner, dry-run and recording runners |
 | `ssh_manager.py` | sshd port detection and the Linux account backend |
-| `provisioning.py` | Create, renew, suspend, activate, expire, delete |
+| `provisioning.py` | Create, renew, suspend, activate, expire, delete, set login limit |
+| `login_limits.py` | PAM `maxlogins` detection and the managed limits file block |
 | `expiry.py` | Timezone-aware expiry sweep |
-| `receipt.py` | Account receipts and connection details |
+| `receipt.py` | Account receipts, quick connection field and payloads |
 | `system_monitor.py` | Host measurements with explicit "unavailable" results |
 | `services.py` | systemd unit inspection |
 | `diagnostics.py` | Read-only health checks |
@@ -93,7 +95,7 @@ SQLite in WAL mode, foreign keys enabled, one file per installation.
 
 | Table | Purpose |
 | --- | --- |
-| `accounts` | Username, protocol, status, quota, expiry, notes; unique per protocol |
+| `accounts` | Username, protocol, status, quota, connection limit, expiry, notes; unique per protocol |
 | `ssh_account_map` | Linux uid/gid, home, shell and applied expiry for each SSH account |
 | `operations` | One row per lifecycle attempt, with result and failure detail |
 | `audit_events` | Administrative actions with actor, target, outcome, environment |
@@ -136,6 +138,7 @@ instant with the current UTC time, so a DST change cannot shift the boundary.
 | Renew | `chage --expiredate D`, then `chage --list` to confirm the value |
 | Delete | `userdel --remove` (or `userdel` with `--keep-home`) |
 | Read expiry | `chage --list` with `LC_ALL=C` |
+| Set login limit | Atomic rewrite of the marked block in `/etc/security/limits.d/deizzen.conf` |
 
 Reachability is checked after each change: existence through `pwd.getpwnam`,
 login state through the account shell. Password hash state is not read back in
@@ -146,16 +149,62 @@ this phase, because that requires direct access to `/etc/shadow`.
 * A host command failure aborts the operation, is recorded as `failed`, and
   leaves the database untouched.
 * A database write failure after a successful `useradd` removes the Linux
-  account again before re-raising, so no untracked account survives.
+  account and any login-limit entry again before re-raising, so no untracked
+  account survives.
+* A login-limit write failure after `useradd` follows the same rollback path, so
+  an account is never left without the limit that was requested.
+* A database write failure while changing a limit restores the previous limit on
+  the host, so the record and the host cannot disagree.
 * A verification failure is reported as an error rather than being hidden; the
   account status stays unchanged.
 * The expiry sweep records a failure per account and continues with the rest.
+
+## Login limits
+
+OpenSSH cannot limit simultaneous logins per user: `MaxSessions` limits channels
+inside one TCP connection, and `MaxStartups` is global. Linux PAM can, through
+`pam_limits` and its `maxlogins` item, which is evaluated when a session opens.
+DEIZZEN therefore owns a small marked block:
+
+```
+# BEGIN DEIZZEN MANAGED LOGIN LIMITS
+alice hard maxlogins 2
+# END DEIZZEN MANAGED LOGIN LIMITS
+```
+
+Design decisions:
+
+1. **Enforcement is checked first.** `login_limits.inspect_pam_limits` follows
+   `@include`/`include` from `/etc/pam.d/sshd` and looks for a `session` rule for
+   `pam_limits.so`. If it is absent, a limit is refused rather than stored.
+2. **The file is shared, so the block is strict.** Lines outside the block are
+   preserved; a malformed or duplicated block is refused; a `maxlogins` rule for
+   the same user outside the block is a conflict, not something to override.
+3. **Writes are atomic and verified.** A temporary file in the same directory is
+   written, fsynced, chmodded to 0644 and renamed; the entry is read back before
+   success is reported. A sidecar lock serialises concurrent DEIZZEN writers.
+4. **The database stores the requested value, the file stores the effective
+   one.** The limits screen compares them and flags `stored, not enforced`,
+   `host only` and `mismatch`.
+5. **The semantics are stated, not implied.** PAM counts authenticated login
+   sessions, not devices, and a changed limit applies to the next login. Existing
+   sessions are not disconnected.
+6. **PAM is a host prerequisite, not something DEIZZEN edits.** Stock Ubuntu
+   does not always include `pam_limits.so` in the session stack. If the chain is
+   missing the module, DEIZZEN refuses the limit and shows the exact line to add
+   (`session required pam_limits.so`) after a backup. Editing `/etc/pam.d`
+   automatically could lock every administrator out.
+
+The live PAM path was not exercised with a real login in development; the file
+and the PAM chain are verified structurally. This is recorded as an open
+verification item.
 
 ## Installation layout
 
 ```
 /opt/deizzen/                  application and virtual environment
 /etc/deizzen/deizzen.yaml      configuration (0600)
+/etc/security/limits.d/deizzen.conf  marked login-limit block (0644)
 /var/lib/deizzen/database/     SQLite database
 /var/log/deizzen/              application.log, audit.log (JSON lines)
 /usr/local/bin/deizzen         launcher (scripts/deizzen-launcher.sh)
@@ -204,6 +253,8 @@ the build.
 | Check | Where |
 | --- | --- |
 | Real Linux account lifecycle | development machine (Amazon Linux 2023), verified with `getent`, `chage --list`, `getent shadow` |
+| Login-limit file and PAM-chain check | development machine plus synthetic PAM chains in tests; no real blocked login |
+| Client connection formats | not tested; see `docs/CLIENT_COMPATIBILITY.md` |
 | Ubuntu 22.04 / 24.04 | **not tested**; `deizzen diagnose` reports any other host as `WARN` |
 | Unit, integration and rendering tests | `pytest`, on Python 3.10 and 3.12 |
 | Lint, format, strict typing | `ruff check`, `ruff format --check`, `mypy` |

@@ -42,3 +42,11 @@ class BackendError(DeizzenError):
 
 class VerificationError(BackendError):
     """A change was applied but the host does not show the expected result."""
+
+
+class LimitError(BackendError):
+    """A per-user login limit could not be read, applied or verified."""
+
+
+class LimitEnforcementError(LimitError):
+    """The host has no active PAM maxlogins path, so a limit would be cosmetic."""

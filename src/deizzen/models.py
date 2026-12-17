@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from .errors import InvalidTransitionError
 from .timeutil import expiry_moment
-from .validation import format_bytes
+from .validation import format_bytes, format_connections
 
 
 class Protocol(str, Enum):
@@ -78,6 +78,7 @@ class Account:
     status: AccountStatus
     created_at: datetime
     quota_bytes: int | None = None
+    max_connections: int | None = None
     used_bytes: int = 0
     expires_on: date | None = None
     last_seen_at: datetime | None = None
@@ -86,6 +87,10 @@ class Account:
     @property
     def quota_label(self) -> str:
         return format_bytes(self.quota_bytes)
+
+    @property
+    def connections_label(self) -> str:
+        return format_connections(self.max_connections)
 
     def expiry_at(self, tz: ZoneInfo) -> datetime | None:
         return expiry_moment(self.expires_on, tz)

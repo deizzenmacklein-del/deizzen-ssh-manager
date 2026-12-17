@@ -32,7 +32,7 @@ from .protocols import ProtocolKey, ProtocolStatus
 from .provisioning import SshAccountService
 from .receipt import ReceiptContext, account_lines, build_ssh_receipt
 from .run import CommandRunner, SubprocessRunner
-from .services import ServiceProbe
+from .services import ServiceProbe, ServiceState
 from .sessions import SessionReading, read_sessions
 from .ssh_manager import LookupFn, passwd_lookup, resolve_ssh_port
 from .system_monitor import (
@@ -44,7 +44,7 @@ from .system_monitor import (
 from .timeutil import format_local, parse_timestamp, utcnow
 from .traffic import TrafficSummary, record_sample
 from .traffic import summarise as summarise_traffic
-from .validation import AccountRequest, parse_expiry, validate_domain
+from .validation import AccountRequest, parse_connections, parse_expiry, validate_domain
 
 
 def resolve_actor() -> str:
@@ -117,6 +117,7 @@ class AppContext:
                 runner=self.runner,
                 actor=self.actor,
                 lookup=self.lookup,
+                clock=lambda: self.now,
                 dry_run=self.dry_run,
             )
         return self._service
@@ -280,6 +281,7 @@ def diagnostics_report(context: AppContext) -> tuple[str, bool]:
 def receipt_context(context: AppContext) -> ReceiptContext:
     port, source = resolved_ssh_port(context)
     address = primary_ip(context.runner)
+    relay = protocols.probe_service(protocols.SSH_WS, context.probe())
     return ReceiptContext(
         host=context.config.receipt_host,
         ip_address=address.value,
@@ -288,6 +290,8 @@ def receipt_context(context: AppContext) -> ReceiptContext:
         payload_host=context.config.effective_payload_host,
         # Only sshd_config is a detection; a port set in deizzen.yaml needs no label.
         ssh_port_source="" if context.config.ssh_port is not None else source,
+        ssh_ws_active=relay.state is ServiceState.RUNNING,
+        ssh_ws_detail=relay.detail or relay.state.value,
     )
 
 
@@ -298,11 +302,21 @@ def create_ssh_account(
     expiry: str,
     quota: str = "unlimited",
     notes: str = "",
+    max_connections: str = "unlimited",
 ) -> str:
     """Create an SSH account and return the receipt to display."""
     context.require_privileges()
     context.migrate()
-    request = AccountRequest.build(username, password, expiry, quota, notes)
+    today = context.now.astimezone(context.config.tz).date()
+    request = AccountRequest.build(
+        username,
+        password,
+        expiry,
+        quota,
+        notes,
+        today=today,
+        max_connections=max_connections,
+    )
     result = context.service().create(request)
     if result.dry_run or result.account is None:
         preview = Account(
@@ -312,6 +326,7 @@ def create_ssh_account(
             status=AccountStatus.PENDING,
             created_at=context.now,
             quota_bytes=request.quota_bytes,
+            max_connections=request.max_connections,
             expires_on=request.expires_on,
             notes=request.notes,
         )
@@ -342,12 +357,12 @@ def list_ssh_accounts(context: AppContext, statuses: list[AccountStatus] | None 
     if not accounts:
         return "No SSH accounts recorded."
     width = max(len("USERNAME"), *(len(account.username) for account in accounts))
-    lines = [f"{'USERNAME':<{width}}  {'STATUS':<10}  {'EXPIRES':<12}  QUOTA"]
+    lines = [f"{'USERNAME':<{width}}  {'STATUS':<10}  {'EXPIRES':<12}  {'QUOTA':<12}  MAX"]
     for account in accounts:
         expires = account.expires_on.isoformat() if account.expires_on else "never"
         lines.append(
             f"{account.username:<{width}}  {account.status.value:<10}  {expires:<12}  "
-            f"{account.quota_label}"
+            f"{account.quota_label:<12}  {account.connections_label}"
         )
     return "\n".join(lines)
 
@@ -370,7 +385,8 @@ def account_detail(context: AppContext, username: str) -> str:
 def renew_ssh_account(context: AppContext, username: str, expiry: str) -> Account:
     context.require_privileges()
     context.migrate()
-    expires_on = _expiry_or_raise(expiry)
+    today = context.now.astimezone(context.config.tz).date()
+    expires_on = _expiry_or_raise(expiry, today)
     return context.service().renew(username, expires_on)
 
 
@@ -396,6 +412,14 @@ def delete_ssh_account(context: AppContext, username: str, remove_home: bool = T
     context.require_privileges()
     context.migrate()
     return context.service().delete(username, remove_home=remove_home)
+
+
+def set_connection_limit(context: AppContext, username: str, limit: str | int | None) -> Account:
+    """Change one account's simultaneous-login limit, on the host and in the record."""
+    context.require_privileges()
+    context.migrate()
+    account = context.service().set_connection_limit(username, parse_connections(limit))
+    return account
 
 
 def run_expiry_sweep(context: AppContext) -> str:
@@ -500,9 +524,10 @@ def migrate(context: AppContext) -> str:
     return f"Applied migration(s) {applied}; schema is now version {report.version}."
 
 
-def _expiry_or_raise(expiry: str) -> date | None:
-    value = parse_expiry(expiry)
-    if value is not None and value <= date.today():
+def _expiry_or_raise(expiry: str, today: date | None = None) -> date | None:
+    reference = today or date.today()
+    value = parse_expiry(expiry, reference)
+    if value is not None and value <= reference:
         raise ValidationError("expiry date must be in the future")
     return value
 

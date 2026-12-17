@@ -16,7 +16,7 @@ from .models import Account, AccountStatus, Protocol, SshAccountLink, ensure_tra
 from .timeutil import format_date, format_timestamp, parse_date, parse_timestamp
 
 _ACCOUNT_COLUMNS = (
-    "id, username, protocol, status, quota_bytes, used_bytes, "
+    "id, username, protocol, status, quota_bytes, max_connections, used_bytes, "
     "created_at, expires_on, last_seen_at, notes"
 )
 
@@ -28,6 +28,9 @@ def _row_to_account(row: sqlite3.Row) -> Account:
         protocol=Protocol(row["protocol"]),
         status=AccountStatus(row["status"]),
         quota_bytes=int(row["quota_bytes"]) if row["quota_bytes"] is not None else None,
+        max_connections=(
+            int(row["max_connections"]) if row["max_connections"] is not None else None
+        ),
         used_bytes=int(row["used_bytes"]),
         created_at=parse_timestamp(row["created_at"]) or datetime.min,
         expires_on=parse_date(row["expires_on"]),
@@ -51,16 +54,18 @@ class AccountRepository:
         quota_bytes: int | None = None,
         expires_on: date | None = None,
         notes: str = "",
+        max_connections: int | None = None,
     ) -> Account:
         try:
             self._connection.execute(
                 f"INSERT INTO accounts ({_ACCOUNT_COLUMNS}) "
-                "VALUES (NULL, ?, ?, ?, ?, 0, ?, ?, NULL, ?)",
+                "VALUES (NULL, ?, ?, ?, ?, ?, 0, ?, ?, NULL, ?)",
                 (
                     username,
                     protocol.value,
                     status.value,
                     quota_bytes,
+                    max_connections,
                     format_timestamp(created_at),
                     format_date(expires_on),
                     notes,
@@ -138,6 +143,11 @@ class AccountRepository:
 
     def set_notes(self, account_id: int, notes: str) -> None:
         self._connection.execute("UPDATE accounts SET notes = ? WHERE id = ?", (notes, account_id))
+
+    def set_connection_limit(self, account_id: int, limit: int | None) -> None:
+        self._connection.execute(
+            "UPDATE accounts SET max_connections = ? WHERE id = ?", (limit, account_id)
+        )
 
     def count_by_status(self) -> dict[AccountStatus, int]:
         rows = self._connection.execute(

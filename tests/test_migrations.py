@@ -16,7 +16,7 @@ from deizzen.models import AccountStatus, Protocol
 def test_migrate_creates_the_schema(tmp_path: Path) -> None:
     database = Database(tmp_path / "deizzen.db")
     report = database.migrate()
-    assert report.applied == (1, 2)
+    assert report.applied == (1, 2, 3)
     assert report.version == migrations.latest_version()
     assert database.quick_check() == "ok"
 
@@ -88,6 +88,17 @@ def test_quota_check_rejects_zero(tmp_path: Path) -> None:
         )
 
 
+def test_connection_limit_check_rejects_zero(tmp_path: Path) -> None:
+    database = Database(tmp_path / "deizzen.db")
+    database.migrate()
+    with pytest.raises(sqlite3.IntegrityError), database.session() as connection:
+        connection.execute(
+            "INSERT INTO accounts "
+            "(username, protocol, status, created_at, max_connections) "
+            "VALUES ('alice', 'ssh', 'active', '2026-01-01T00:00:00+00:00', 0)"
+        )
+
+
 def test_username_is_unique_per_protocol(tmp_path: Path) -> None:
     database = Database(tmp_path / "deizzen.db")
     database.migrate()
@@ -130,3 +141,21 @@ def test_status_enum_covers_every_value_in_the_schema(tmp_path: Path) -> None:
                 "VALUES (?, 'ssh', ?, '2026-01-01T00:00:00+00:00')",
                 (f"user_{status.value}", status.value),
             )
+
+
+def test_schema_two_database_upgrades_without_losing_accounts(tmp_path: Path) -> None:
+    from deizzen.accounts import AccountRepository
+
+    database = Database(tmp_path / "deizzen.db")
+    with database.session() as connection:
+        migrations.migrate(connection, migrations.MIGRATIONS[:2])
+        connection.execute(
+            "INSERT INTO accounts (username, protocol, status, created_at) "
+            "VALUES ('alice', 'ssh', 'active', '2026-01-01T00:00:00+00:00')"
+        )
+    report = database.migrate()
+    assert report.applied == (3,)
+    with database.session() as connection:
+        account = AccountRepository(connection).require("alice")
+    assert account.username == "alice"
+    assert account.max_connections is None

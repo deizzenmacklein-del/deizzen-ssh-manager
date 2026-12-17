@@ -34,6 +34,8 @@ ALLOWED_KEYS = frozenset(
         "dry_run",
         "database_path",
         "sshd_config_path",
+        "limits_file",
+        "pam_dir",
     }
 )
 
@@ -128,6 +130,12 @@ class Config:
         sshd_override = _optional_path(raw.get("sshd_config_path"), "sshd_config_path")
         if sshd_override is not None:
             config = replace(config, paths=replace(paths, sshd_config=sshd_override))
+        limits_override = _optional_limits_path(raw.get("limits_file"), "limits_file")
+        if limits_override is not None:
+            config = replace(config, paths=replace(config.paths, limits_file=limits_override))
+        pam_override = _optional_path(raw.get("pam_dir"), "pam_dir")
+        if pam_override is not None:
+            config = replace(config, paths=replace(config.paths, pam_dir=pam_override))
         return config
 
     @classmethod
@@ -146,6 +154,8 @@ class Config:
             "dry_run": self.dry_run,
             "database_path": str(self.db_file),
             "sshd_config_path": str(self.paths.sshd_config),
+            "limits_file": str(self.paths.limits_file),
+            "pam_dir": str(self.paths.pam_dir),
         }
 
 
@@ -206,3 +216,12 @@ def _optional_path(value: Any, key: str) -> Path | None:
     if not isinstance(value, str):
         raise ConfigError(f"{key} must be a filesystem path")
     return Path(value)
+
+
+def _optional_limits_path(value: Any, key: str) -> Path | None:
+    path = _optional_path(value, key)
+    if path is not None and path.suffix != ".conf":
+        # limits.d only reads *.conf, and the suffix guard keeps a typo from
+        # pointing DEIZZEN's atomic rewrite at an unrelated system file.
+        raise ConfigError(f"{key} must name a .conf file, for example deizzen.conf")
+    return path

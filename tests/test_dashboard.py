@@ -30,7 +30,10 @@ from deizzen.receipt import (
     ReceiptContext,
     account_lines,
     build_http_custom_payload,
+    build_nginx_payload,
+    build_quick_connection,
     build_ssh_receipt,
+    format_host_port,
 )
 from deizzen.services import ServiceState, ServiceStatus
 from deizzen.sessions import LoginSession, SessionReading
@@ -308,19 +311,46 @@ def test_receipt_contains_the_configured_connection_details(config: Config) -> N
         ssh_ws_port=80,
         payload_host="panel.example.com",
         ssh_port_source="/etc/ssh/sshd_config",
+        ssh_ws_active=True,
     )
     receipt = build_ssh_receipt(make_account(), "correct-horse-battery", context, config.tz, NOW)
-    assert "SSH ACCOUNT CREATED" in receipt
+    assert "SSH ACCOUNT CREATED SUCCESSFULLY" in receipt
     assert "Username: alice" in receipt
     assert "Password: correct-horse-battery" in receipt
+    assert "Expiry: 31 day(s)" in receipt
     assert "Expires on: 2026-02-01" in receipt
+    assert "Maximum connections: unlimited" in receipt
     assert "100.0 GiB" in receipt
     assert "Host: panel.example.com" in receipt
     assert "IP address: 203.0.113.10" in receipt
     assert "SSH port: 22 (detected from /etc/ssh/sshd_config)" in receipt
-    assert "SSH-WebSocket port: 80" in receipt
+    assert "SSH-WS port: 80 (relay service running)" in receipt
+    assert "QUICK CONNECTION FORMAT (HTTP CUSTOM)" in receipt
+    assert "panel.example.com:80@alice:correct-horse-battery" in receipt
+    assert "NGINX PAYLOAD" in receipt
+    assert "CONNECT panel.example.com:80 HTTP/1.1[crlf]" in receipt
+    assert "Host: panel.example.com:80[crlf]" in receipt
+    assert "HTTP CUSTOM PAYLOAD" in receipt
     assert "Host: panel.example.com[crlf]" in receipt
     assert "Store the password securely" in receipt
+
+
+def test_receipt_marks_payloads_reference_only_when_the_relay_is_inactive(
+    config: Config,
+) -> None:
+    context = ReceiptContext(
+        host="panel.example.com",
+        ip_address="203.0.113.10",
+        ssh_port=22,
+        ssh_ws_port=80,
+        payload_host="panel.example.com",
+        ssh_ws_active=False,
+    )
+    receipt = build_ssh_receipt(make_account(), "correct-horse-battery", context, config.tz, NOW)
+    assert "relay service is NOT running" in receipt
+    assert "will not connect yet" in receipt
+    assert "REFERENCE ONLY" in receipt
+    assert "NGINX PAYLOAD" in receipt
 
 
 def test_receipt_omits_the_password_when_it_is_not_known(config: Config) -> None:
@@ -328,6 +358,8 @@ def test_receipt_omits_the_password_when_it_is_not_known(config: Config) -> None
     receipt = build_ssh_receipt(make_account(), None, context, config.tz, NOW)
     assert "correct-horse-battery" not in receipt
     assert "not stored by DEIZZEN" in receipt
+    assert "QUICK CONNECTION FORMAT (HTTP CUSTOM)" in receipt
+    assert "Not shown" in receipt
 
 
 def test_receipt_says_what_is_missing_instead_of_inventing_values(config: Config) -> None:
@@ -343,8 +375,30 @@ def test_receipt_says_what_is_missing_instead_of_inventing_values(config: Config
 def test_receipt_omits_the_payload_when_the_relay_is_not_configured(config: Config) -> None:
     context = ReceiptContext(host="panel.example.com", ip_address="203.0.113.10", ssh_port=22)
     receipt = build_ssh_receipt(make_account(), "correct-horse-battery", context, config.tz, NOW)
-    assert "HTTP Custom" not in receipt
+    assert "NGINX PAYLOAD" not in receipt
+    assert "HTTP CUSTOM PAYLOAD" not in receipt
+    assert "No Nginx or HTTP Custom payload is offered" in receipt
     assert "not configured (no relay port is set" in receipt
+
+
+def test_quick_connection_brackets_ipv6_and_joins_details() -> None:
+    assert format_host_port("2001:db8::10", 80) == "[2001:db8::10]:80"
+    assert build_quick_connection("panel.example.com", 80, "alice", "secret") == (
+        "panel.example.com:80@alice:secret"
+    )
+
+
+def test_nginx_payload_uses_the_configured_host_and_port() -> None:
+    payload = build_nginx_payload("panel.example.com", 80)
+    assert payload.startswith("CONNECT panel.example.com:80 HTTP/1.1[crlf]")
+    assert "Host: panel.example.com:80[crlf]" in payload
+
+
+def test_receipt_warns_about_a_weak_accepted_password(config: Config) -> None:
+    context = ReceiptContext(host="panel.example.com", ip_address="203.0.113.10", ssh_port=22)
+    receipt = build_ssh_receipt(make_account(), "short", context, config.tz, NOW)
+    assert "PASSWORD WARNING" in receipt
+    assert "shorter than 8 characters" in receipt
 
 
 def test_dry_run_receipt_is_labelled(config: Config) -> None:
@@ -370,6 +424,7 @@ def test_account_lines_cover_the_documented_fields(config: Config) -> None:
     # 2026-02-01 (UTC) minus 2026-01-15 09:30 is 17 days and 14 hours
     assert rows["Remaining"] == "17d 14h"
     assert rows["Quota"] == "100.0 GiB"
+    assert rows["Max connections"] == "unlimited"
     assert rows["Used"] == "not collected"
 
 
@@ -378,3 +433,4 @@ def test_account_lines_for_a_permanent_account(config: Config) -> None:
     assert rows["Expires on"] == "never"
     assert rows["Remaining"] == "no expiry"
     assert rows["Quota"] == "unlimited"
+    assert rows["Max connections"] == "unlimited"

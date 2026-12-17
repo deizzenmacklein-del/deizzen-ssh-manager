@@ -38,12 +38,27 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | Tests, lint, type check, CI on Python 3.10 and 3.12 | implemented and verified |
 | Ubuntu 22.04 / 24.04 compatibility | **not verified** - no machine available |
 
+### SSH account experience (Phase 2, implemented)
+
+| Feature | Status |
+| --- | --- |
+| Administrator-chosen username and password, no complexity policy | implemented and verified (warnings on weak choices) |
+| Automatic expiry calculation from a chosen number of days | implemented and verified |
+| Full creation receipt: account, expiry, quota, limit, ports | implemented and verified |
+| Paginated account list with limit and online columns | implemented and verified |
+| PAM `maxlogins` connection limits, stored and enforced at login | implemented and verified for the file and PAM chain; **live blocked login not verified** |
+| Limit change action with host/record comparison | implemented and verified |
+| Quick connection field (`host:port@user:password`) | implemented; format documented, **no real client test** |
+| Nginx `CONNECT` payload | implemented; **relay absent, not tested** |
+| HTTP Custom WebSocket payload | implemented; **relay absent, not tested** |
+| Client compatibility matrix | implemented as `docs/CLIENT_COMPATIBILITY.md`; it states what is unverified |
+| Ubuntu 22.04 / 24.04 for the above | **not verified** - no machine available |
+
 ### Not implemented
 
 | Feature | Phase |
 | --- | --- |
-| Quick connection string, Nginx `CONNECT` payload, client compatibility matrix | 2 |
-| Per-account connection limits (stored and enforced) | 2 |
+| SSH-over-HTTP relay and SSH-WebSocket endpoint (needed by both payloads) | 3 |
 | Busybox-free installer: OS detection, pre-install report, dependency install | 2 |
 | systemd units and timers, scheduled expiry and health runs | 6 |
 | Welcome message management (SSH banner and per-protocol message) | 3 |
@@ -68,7 +83,7 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | Quota enforcement | Sampling can never give a hard byte limit; the mechanism and its documented accuracy must be decided |
 | "DNS plugin" and "UMS" | Both are names without a defined protocol, authentication method or server component |
 | Shadowsocks and multi-server profiles | Not in the primary specification; scope and credential storage need confirmation |
-| Client connection formats | The quick-connect string and payloads must be verified against a real HTTP Custom / HTTP Injector client before being offered |
+| Client connection formats | The format is now documented, not guessed, but a real HTTP Custom test is still required before claiming compatibility; see `docs/CLIENT_COMPATIBILITY.md` |
 | Licence | Not yet chosen; the repository carries no licence file |
 
 ## Phases
@@ -95,16 +110,26 @@ Exit criteria, all met except the Ubuntu item:
 Verified on the development machine (Amazon Linux 2023). **Ubuntu 22.04 and
 24.04 remain unverified**, which is the first open item for the next phase.
 
-### Phase 2 - SSH account experience
+### Phase 2 - SSH account experience (implemented, verification open)
 
 Scope: the creation form, connection output for real clients, connection limits,
 account list paging.
+
+Delivered: administrator-chosen credentials with warnings instead of a hidden
+policy, expiry computed from days, a full receipt with the quick connection field
+and both payloads, paginated lists, and PAM `maxlogins` limits that are refused
+when the host cannot enforce them.
 
 Exit criteria: a real HTTP Custom client connects with a generated quick-connect
 string and payload; a documented compatibility matrix states which formats were
 tested and which were not; connection limits are enforced by the mechanism the
 protocol actually supports, or are not offered; `deizzen diagnose` and one full
 lifecycle run on disposable Ubuntu 22.04 and 24.04 machines.
+
+State: the code and the compatibility matrix are in place, the limits file and
+PAM chain are verified, but a real client connection and the Ubuntu lifecycle
+have **not** been run. Phase 2 therefore stays open on verification, not on
+implementation.
 
 ### Phase 3 - Domain and welcome messages
 

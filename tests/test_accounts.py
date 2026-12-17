@@ -25,6 +25,7 @@ def test_add_and_read_back(tmp_path: Path) -> None:
             quota_bytes=1024,
             expires_on=date(2026, 6, 30),
             notes="first customer",
+            max_connections=2,
         )
         assert created.id > 0
         fetched = repository.require("alice")
@@ -34,6 +35,21 @@ def test_add_and_read_back(tmp_path: Path) -> None:
         assert fetched.quota_bytes == 1024
         assert fetched.expires_on == date(2026, 6, 30)
         assert fetched.notes == "first customer"
+        assert fetched.max_connections == 2
+        assert fetched.connections_label == "2 simultaneous"
+
+
+def test_connection_limit_can_be_changed_and_removed(tmp_path: Path) -> None:
+    database = Database(tmp_path / "deizzen.db")
+    database.migrate()
+    with database.session() as connection:
+        repository = AccountRepository(connection)
+        alice = repository.add("alice", created_at=utcnow())
+        assert repository.require("alice").max_connections is None
+        repository.set_connection_limit(alice.id, 4)
+        assert repository.require("alice").max_connections == 4
+        repository.set_connection_limit(alice.id, None)
+        assert repository.require("alice").max_connections is None
 
 
 def test_duplicate_name_is_rejected(tmp_path: Path) -> None:

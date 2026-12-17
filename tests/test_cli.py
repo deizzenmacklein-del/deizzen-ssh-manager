@@ -35,12 +35,17 @@ def installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: FakeHost
     monkeypatch.setenv("DEIZZEN_LOG_DIR", str(tmp_path / "log"))
     monkeypatch.delenv("DEIZZEN_DB", raising=False)
     config = state / "deizzen.yaml"
+    pam_dir = state / "pam.d"
+    pam_dir.mkdir()
+    (pam_dir / "sshd").write_text("session required pam_limits.so\n", encoding="utf-8")
     config.write_text(
         "primary_domain: panel.example.com\n"
         "ssh_port: 22\n"
         "ssh_ws_port: 80\n"
         "timezone: UTC\n"
-        "environment: lab\n",
+        "environment: lab\n"
+        f"limits_file: {state / 'limits.d' / 'deizzen.conf'}\n"
+        f"pam_dir: {pam_dir}\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("DEIZZEN_CONFIG", str(config))
@@ -111,7 +116,10 @@ def test_dry_run_create_prints_a_receipt(
     assert "Host: panel.example.com" in out
     assert "IP address: 203.0.113.10" in out
     assert "SSH port: 22" in out
-    assert "HTTP Custom" in out
+    assert "QUICK CONNECTION FORMAT (HTTP CUSTOM)" in out
+    assert "panel.example.com:80@alice:correct-horse-battery" in out
+    assert "NGINX PAYLOAD" in out
+    assert "HTTP CUSTOM PAYLOAD" in out
 
 
 def test_dry_run_creates_no_account_record(
@@ -291,13 +299,14 @@ def test_invalid_username_is_reported(
     assert "lowercase" in err
 
 
-def test_short_password_is_rejected(
+def test_short_password_is_accepted_with_a_warning(
     installation: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("sys.stdin", io.StringIO("short\n"))
-    code, _, err = create_account(capsys, "alice")
-    assert code == 1
-    assert "at least" in err
+    code, out, _ = create_account(capsys, "alice")
+    assert code == 0
+    assert "PASSWORD WARNING" in out
+    assert "shorter than 8 characters" in out
 
 
 def test_mutations_need_root_unless_dry_run(
@@ -417,3 +426,46 @@ class TestConfigWriter:
         target.write_text("- a\n- b\n", encoding="utf-8")
         with pytest.raises(ConfigError):
             write_setting(Config.defaults(), "primary_domain", "panel.example.com", path=target)
+
+
+def test_create_with_a_connection_limit_prints_and_stores_it(
+    installation: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO("correct-horse-battery\n"))
+    code, out, _ = run(
+        capsys,
+        "create",
+        "ssh",
+        "-u",
+        "alice",
+        "-e",
+        "30d",
+        "--max-connections",
+        "2",
+        "--password-stdin",
+    )
+    assert code == 0
+    assert "Maximum connections: 2 simultaneous login(s)" in out
+    assert "alice hard maxlogins 2" in (installation / "limits.d" / "deizzen.conf").read_text()
+
+
+def test_limits_command_lists_and_changes_an_account(
+    installation: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO("correct-horse-battery\n"))
+    run(capsys, "create", "ssh", "-u", "alice", "-e", "30d", "--password-stdin")
+
+    code, out, _ = run(capsys, "limits")
+    assert code == 0
+    assert "CONNECTION LIMITS (PAM maxlogins)" in out
+    assert "confirmed" in out
+
+    code, out, _ = run(capsys, "limits", "alice", "--max", "3")
+    assert code == 0
+    assert "3 simultaneous" in out
+    assert "alice hard maxlogins 3" in (installation / "limits.d" / "deizzen.conf").read_text()
+
+    code, out, _ = run(capsys, "limits", "alice", "--unlimited")
+    assert code == 0
+    assert "unlimited" in out
+    assert "alice" not in (installation / "limits.d" / "deizzen.conf").read_text()

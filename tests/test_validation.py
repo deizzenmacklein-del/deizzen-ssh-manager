@@ -10,8 +10,11 @@ from deizzen.errors import ValidationError
 from deizzen.validation import (
     AccountRequest,
     format_bytes,
+    format_connections,
+    parse_connections,
     parse_expiry,
     parse_quota,
+    password_warnings,
     validate_domain,
     validate_password,
     validate_username,
@@ -51,21 +54,33 @@ class TestPassword:
     def test_accepts_a_reasonable_password(self) -> None:
         assert validate_password("correct-horse-battery") == "correct-horse-battery"
 
+    def test_accepts_a_short_administrator_chosen_password(self) -> None:
+        # DEIZZEN does not impose a complexity policy; it only reports the risk.
+        assert validate_password("short", "alice") == "short"
+        assert validate_password("alicealicealice", "alice") == "alicealicealice"
+        assert validate_password("aaaaaaaaaaaaaaaa", "alice") == "aaaaaaaaaaaaaaaa"
+
     @pytest.mark.parametrize(
         "password",
         [
             "",
-            "short",
             "a" * 129,
             "has:colon-in-it",
             "has\nnewline-in-it",
-            "alicealicealice",  # equals the username
-            "aaaaaaaaaaaaaaaa",  # too repetitive
+            "has\rcarriage-return",
         ],
     )
-    def test_rejects_weak_or_unsafe_passwords(self, password: str) -> None:
+    def test_rejects_values_chpasswd_cannot_represent(self, password: str) -> None:
         with pytest.raises(ValidationError):
-            validate_password(password, "alicealicealice")
+            validate_password(password, "alice")
+
+    def test_warns_about_weak_but_accepted_passwords(self) -> None:
+        assert any("shorter than 8" in warning for warning in password_warnings("short"))
+        assert any("few different" in warning for warning in password_warnings("aaaaaaaa"))
+        assert any(
+            "same as the username" in warning for warning in password_warnings("alice", "alice")
+        )
+        assert password_warnings("correct-horse-battery", "alice") == ()
 
 
 class TestDomain:
@@ -112,6 +127,25 @@ class TestExpiry:
             parse_expiry(value, today=date(2026, 1, 1))
 
 
+class TestConnectionLimit:
+    def test_unlimited_forms(self) -> None:
+        for value in (None, "", "0", 0, "unlimited", "none"):
+            assert parse_connections(value) is None
+
+    @pytest.mark.parametrize(("value", "expected"), [("1", 1), (2, 2), ("1000", 1000)])
+    def test_positive_limits(self, value: str | int, expected: int) -> None:
+        assert parse_connections(value) == expected
+
+    @pytest.mark.parametrize("value", ["-1", "1001", "two", "1.5", 1001])
+    def test_rejects_nonsense(self, value: str | int) -> None:
+        with pytest.raises(ValidationError):
+            parse_connections(value)
+
+    def test_formatting(self) -> None:
+        assert format_connections(None) == "unlimited"
+        assert format_connections(3) == "3 simultaneous"
+
+
 class TestQuota:
     def test_unlimited(self) -> None:
         assert parse_quota("unlimited") is None
@@ -156,6 +190,20 @@ class TestAccountRequest:
         assert request.expires_on == date(2026, 1, 31)
         assert request.quota_bytes == 50 * 1024**3
         assert request.notes == "first customer"
+        assert request.max_connections is None
+
+    def test_reads_a_connection_limit(self) -> None:
+        request = AccountRequest.build(
+            "alice",
+            "short",
+            "30d",
+            "50G",
+            "first customer",
+            today=date(2026, 1, 1),
+            max_connections="3",
+        )
+        assert request.max_connections == 3
+        assert request.expires_on == date(2026, 1, 31)
 
     def test_rejects_a_past_expiry(self) -> None:
         with pytest.raises(ValidationError, match="future"):

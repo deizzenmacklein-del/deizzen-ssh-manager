@@ -21,6 +21,8 @@ from pathlib import Path
 from . import migrations
 from .config import Config
 from .database import Database
+from .errors import LimitError
+from .login_limits import LoginLimitStore
 from .services import ServiceProbe, ServiceSpec, ServiceState
 from .ssh_manager import resolve_ssh_port
 from .system_monitor import SystemSnapshot
@@ -184,6 +186,57 @@ def check_ssh_service(probe: ServiceProbe) -> Check:
     )
 
 
+def check_login_limits(config: Config) -> list[Check]:
+    """Is a stored simultaneous-login limit actually enforceable here?"""
+    try:
+        store = LoginLimitStore(config.paths.limits_file, config.paths.pam_dir)
+        support = store.support()
+        managed = store.managed()
+    except LimitError as exc:
+        return [
+            Check("PAM login limits", CheckStatus.WARN, "login-limit configuration unreadable"),
+            Check("Login limits file", CheckStatus.FAIL, str(exc)),
+        ]
+    hint = (
+        ""
+        if support.enforced
+        else ("; add 'session required pam_limits.so' to /etc/pam.d/sshd after a backup")
+    )
+    checks = [
+        Check(
+            "PAM login limits",
+            CheckStatus.OK if support.enforced else CheckStatus.WARN,
+            f"{support.detail}{hint}",
+        )
+    ]
+    if managed and not support.enforced:
+        checks.append(
+            Check(
+                "Login limits file",
+                CheckStatus.FAIL,
+                f"{len(managed)} limit(s) are stored in {config.paths.limits_file} but PAM "
+                "cannot enforce them on this host",
+            )
+        )
+    elif managed:
+        checks.append(
+            Check(
+                "Login limits file",
+                CheckStatus.OK,
+                f"{len(managed)} managed limit(s) in {config.paths.limits_file}",
+            )
+        )
+    else:
+        checks.append(
+            Check(
+                "Login limits file",
+                CheckStatus.OK,
+                f"no managed limits yet in {config.paths.limits_file}",
+            )
+        )
+    return checks
+
+
 def check_required_commands() -> Check:
     missing = [name for name in REQUIRED_COMMANDS if shutil.which(name) is None]
     if not missing:
@@ -232,6 +285,7 @@ def run_diagnostics(
     checks.append(check_state_directory(config))
     checks.extend(check_ssh_configuration(config))
     checks.append(check_ssh_service(probe))
+    checks.extend(check_login_limits(config))
     checks.append(check_required_commands())
     checks.append(check_disk_space(snapshot))
     return checks

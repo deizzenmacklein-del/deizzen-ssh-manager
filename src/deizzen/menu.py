@@ -33,6 +33,7 @@ from .commands import (
     prompt_password,
     renew_ssh_account,
     run_expiry_sweep,
+    set_connection_limit,
     suspend_ssh_account,
 )
 from .errors import DeizzenError
@@ -267,28 +268,28 @@ class InteractiveMenu:
             self.say(self.theme.yellow("Some diagnostic checks failed; see the FAIL rows above."))
 
     def show_limits(self) -> None:
-        self.say(
-            "\n".join(
-                console.boxed(
-                    "CONNECTION LIMITS",
-                    [
-                        self.theme.yellow(
-                            "Per-account connection limits are not implemented in this release "
-                            "(Phase 2)."
-                        ),
-                        "",
-                        "No limit is stored for any account and no limit is enforced. The "
-                        "underlying sshd option is not managed by DEIZZEN yet.",
-                        self.theme.dim(
-                            "A limit that is stored but not enforced would be worse than none: "
-                            "it would look like protection that does not exist."
-                        ),
-                    ],
-                    self.theme,
-                    self.width,
-                )
-            )
-        )
+        """Show stored limits and offer to change one.
+
+        The screen is the source of truth for what is stored and what the host
+        enforces; the prompt is only offered when at least one account exists.
+        """
+        self.say(screens.limits_screen(self.context, self.theme, self.width))
+        if not self.context.service().managed_accounts():
+            return
+        username = _ask("Account to change (blank to leave limits unchanged): ")
+        if not username:
+            return
+        validate_username(username)
+        limit = _ask("New limit (1-1000, 0 for unlimited): ")
+        if not limit:
+            self.say("unchanged")
+            return
+        self.say(f"About to set the login limit for {username} to {limit}.")
+        if _ask("Apply this change? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        account = set_connection_limit(self.context, username, limit)
+        self.say(f"{account.username}: maximum connections {account.connections_label}")
 
     def show_history(self) -> None:
         self.say(screens.logs_screen(self.context, self.theme, self.width))
@@ -303,11 +304,18 @@ class InteractiveMenu:
         password = prompt_password(username)
         expiry = _ask("Expiry (days, e.g. 30, or YYYY-MM-DD): ")
         quota = _ask("Bandwidth quota (GB, or 0 for unlimited): ") or "unlimited"
+        connections = _ask("Maximum simultaneous connections (blank or 0 for unlimited): ")
         notes = _ask("Note (optional): ")
         self.context.refresh_time()
         self.say(
             create_ssh_account(
-                self.context, username, password, _expiry_input(expiry), _quota_input(quota), notes
+                self.context,
+                username,
+                password,
+                _expiry_input(expiry),
+                _quota_input(quota),
+                notes=notes,
+                max_connections=_connection_input(connections),
             )
         )
 
@@ -344,7 +352,23 @@ class InteractiveMenu:
             except ValueError:
                 self.say(self.theme.yellow(f"Unknown status {status!r}."))
                 return
-        self.say(screens.account_list_screen(self.context, statuses, self.theme, self.width))
+        page = 1
+        while True:
+            listing = screens.account_list_page(
+                self.context, statuses, page=page, theme=self.theme, width=self.width
+            )
+            self.say(listing.text)
+            if listing.pages <= 1:
+                return
+            choice = _ask("Page [N]ext, [P]revious, or [B]ack: ").upper()
+            if choice in {"B", "BACK", ""}:
+                return
+            if choice in {"N", "NEXT"} and listing.has_next:
+                page = listing.page + 1
+            elif choice in {"P", "PREV", "PREVIOUS"} and listing.has_previous:
+                page = listing.page - 1
+            else:
+                self.say(self.theme.yellow("No page in that direction."))
 
     def show_expired(self) -> None:
         self.say(
@@ -395,6 +419,12 @@ def _quota_input(value: str) -> str:
     if text.replace(".", "", 1).isdigit():
         return f"{text}G"
     return text
+
+
+def _connection_input(value: str) -> str:
+    """Blank and ``0`` both remove the limit, as the prompt says."""
+    text = value.strip()
+    return "unlimited" if text in {"", "0"} else text
 
 
 def run_menu(

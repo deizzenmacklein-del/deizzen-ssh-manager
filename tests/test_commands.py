@@ -30,18 +30,28 @@ def context(
 ) -> commands.AppContext:
     config_file = tmp_path / "deizzen.yaml"
     config_file.write_text(
-        "primary_domain: panel.example.com\nssh_port: 22\ntimezone: UTC\nenvironment: lab\n",
+        "primary_domain: panel.example.com\n"
+        "ssh_port: 22\n"
+        "ssh_ws_port: 80\n"
+        "timezone: UTC\n"
+        "environment: lab\n",
         encoding="utf-8",
     )
+    pam_dir = tmp_path / "pam.d"
+    pam_dir.mkdir()
+    (pam_dir / "sshd").write_text("session required pam_limits.so\n", encoding="utf-8")
     paths = Paths(
         config_file=config_file,
         state_dir=tmp_path / "state",
         log_dir=tmp_path / "log",
+        limits_file=tmp_path / "limits.d" / "deizzen.conf",
+        pam_dir=pam_dir,
     )
     configured = Config(
         paths=paths,
         primary_domain="panel.example.com",
         ssh_port=22,
+        ssh_ws_port=80,
         timezone="UTC",
         environment="lab",
     )
@@ -69,6 +79,11 @@ def test_create_returns_a_receipt_with_server_details(context: commands.AppConte
     assert "Host: panel.example.com" in receipt
     assert "IP address: 203.0.113.10" in receipt
     assert "SSH port: 22" in receipt
+    assert "Expiry: 30 day(s)" in receipt
+    assert "Expires on: 2026-01-31" in receipt
+    assert "QUICK CONNECTION FORMAT (HTTP CUSTOM)" in receipt
+    assert "NGINX PAYLOAD" in receipt
+    assert "HTTP CUSTOM PAYLOAD" in receipt
 
 
 def test_list_shows_active_accounts(context: commands.AppContext) -> None:
@@ -170,3 +185,34 @@ def test_audit_lists_operations(context: commands.AppContext) -> None:
     create(context)
     assert "alice" in commands.recent_operations(context)
     assert "ssh.create" in commands.recent_audit(context)
+
+
+def test_create_with_a_connection_limit_shows_it_on_the_receipt(
+    context: commands.AppContext,
+) -> None:
+    receipt = commands.create_ssh_account(
+        context, "alice", PASSWORD, "30d", "10G", max_connections="2"
+    )
+    assert "Maximum connections: 2 simultaneous login(s)" in receipt
+    assert "alice hard maxlogins 2" in context.config.paths.limits_file.read_text()
+
+
+def test_list_and_detail_show_the_stored_connection_limit(
+    context: commands.AppContext,
+) -> None:
+    commands.create_ssh_account(context, "alice", PASSWORD, "30d", "10G", max_connections="2")
+    assert "2 simultaneous" in commands.list_ssh_accounts(context)
+    assert "Max connections" in commands.account_detail(context, "alice")
+
+
+def test_set_connection_limit_command_changes_the_host_and_audits(
+    context: commands.AppContext,
+) -> None:
+    create(context)
+    account = commands.set_connection_limit(context, "alice", 3)
+    assert account.max_connections == 3
+    assert "alice hard maxlogins 3" in context.config.paths.limits_file.read_text()
+
+    with context.database.session() as connection:
+        actions = [row["action"] for row in connection.execute("SELECT action FROM audit_events")]
+    assert "ssh.connection_limit" in actions

@@ -36,6 +36,7 @@ from .commands import (
     recent_operations,
     renew_ssh_account,
     run_expiry_sweep,
+    set_connection_limit,
     suspend_ssh_account,
 )
 from .errors import DeizzenError
@@ -82,6 +83,12 @@ def build_parser() -> argparse.ArgumentParser:
     create_ssh.add_argument("--quota", "-q", default="unlimited", help="traffic quota, e.g. 100G")
     create_ssh.add_argument("--notes", default="", help="administrative note")
     create_ssh.add_argument(
+        "--max-connections",
+        "-c",
+        default="unlimited",
+        help="simultaneous login limit enforced by PAM maxlogins (0 for unlimited)",
+    )
+    create_ssh.add_argument(
         "--password-stdin",
         action="store_true",
         help="read the password from standard input instead of prompting",
@@ -120,6 +127,21 @@ def build_parser() -> argparse.ArgumentParser:
     delete.add_argument("--yes", action="store_true", help="do not ask for confirmation")
 
     subparsers.add_parser("expire", help="revoke access for expired accounts (safe to repeat)")
+
+    limits = subparsers.add_parser(
+        "limits", help="show or change per-account simultaneous login limits"
+    )
+    limits.add_argument("username", nargs="?", help="account to change; omit to list limits")
+    limits_group = limits.add_mutually_exclusive_group()
+    limits_group.add_argument(
+        "--max",
+        dest="max_connections",
+        type=int,
+        help="new limit (1-1000); 0 removes it, like --unlimited",
+    )
+    limits_group.add_argument(
+        "--unlimited", action="store_true", help="remove the limit for this account"
+    )
 
     domain = subparsers.add_parser("domain", help="show or set the primary domain")
     domain_subparsers = domain.add_subparsers(dest="action", required=True)
@@ -201,6 +223,7 @@ def _dispatch(
                 expiry=args.expiry,
                 quota=args.quota,
                 notes=args.notes,
+                max_connections=args.max_connections,
             )
         )
         if context.dry_run:
@@ -269,6 +292,24 @@ def _dispatch(
 
     if args.command == "expire":
         print(run_expiry_sweep(context))
+        if context.dry_run:
+            _print_dry_run_notice(context)
+        return EXIT_OK
+
+    if args.command == "limits":
+        if args.username is None:
+            from .screens import limits_screen
+
+            print(limits_screen(context, width=console.terminal_width()))
+            return EXIT_OK
+        if args.max_connections is None and not args.unlimited:
+            from .screens import limits_screen
+
+            print(limits_screen(context, width=console.terminal_width()))
+            return EXIT_OK
+        limit: str | int | None = None if args.unlimited else args.max_connections
+        account = set_connection_limit(context, args.username, limit)
+        print(f"{account.username}: maximum connections {account.connections_label}")
         if context.dry_run:
             _print_dry_run_notice(context)
         return EXIT_OK

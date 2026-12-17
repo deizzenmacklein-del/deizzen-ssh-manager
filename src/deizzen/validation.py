@@ -59,8 +59,15 @@ FORBIDDEN_PASSWORD_CHARS = (":", "\r", "\n", "\x00")
 
 DOMAIN_LABEL_PATTERN = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
 
-MIN_PASSWORD_LENGTH = 12
+#: Weak-password threshold used for a warning, not for rejection. DEIZZEN does
+#: not impose a password policy: the administrator chooses the password, and the
+#: only hard rules are the ones chpasswd cannot represent safely.
+WEAK_PASSWORD_LENGTH = 8
 MAX_PASSWORD_LENGTH = 128
+
+#: Upper bound for a stored simultaneous-login limit. A larger number is
+#: indistinguishable from "unlimited" and is more likely to be a typo.
+MAX_CONNECTIONS = 1000
 
 _SIZE_SUFFIXES = {
     "b": 1,
@@ -102,21 +109,46 @@ def validate_username(username: str) -> str:
 
 
 def validate_password(password: str, username: str = "") -> str:
-    """Check a password before it is handed to chpasswd."""
+    """Check the technical constraints of a password before it reaches chpasswd.
+
+    DEIZZEN deliberately does not enforce a complexity policy: the
+    administrator picks the password. The only rejections are values that cannot
+    be represented safely in the ``user:password`` record passed to chpasswd on
+    stdin. Weak passwords are reported as a warning on the receipt instead.
+    """
     if not password:
         raise ValidationError("password is required")
-    if len(password) < MIN_PASSWORD_LENGTH:
-        raise ValidationError(f"password must be at least {MIN_PASSWORD_LENGTH} characters")
     if len(password) > MAX_PASSWORD_LENGTH:
         raise ValidationError(f"password must be at most {MAX_PASSWORD_LENGTH} characters")
     for char in FORBIDDEN_PASSWORD_CHARS:
         if char in password:
             raise ValidationError("password must not contain ':', carriage return or newline")
-    if username and password.lower() == username.lower():
-        raise ValidationError("password must not be the username")
-    if len(set(password)) < 4:
-        raise ValidationError("password is too repetitive")
     return password
+
+
+def password_warnings(password: str, username: str = "") -> tuple[str, ...]:
+    """Advisory warnings about a password that was accepted.
+
+    These never block an operation. They exist so the administrator sees the
+    consequence of a weak choice on the account receipt.
+    """
+    warnings: list[str] = []
+    if len(password) < WEAK_PASSWORD_LENGTH:
+        warnings.append(
+            f"shorter than {WEAK_PASSWORD_LENGTH} characters; DEIZZEN does not enforce "
+            "a password policy, so this is only a recommendation"
+        )
+    if len(set(password)) < 4:
+        warnings.append("uses very few different characters")
+    if username and password.lower() == username.lower():
+        warnings.append("is the same as the username")
+    if password != password.strip():
+        warnings.append("starts or ends with whitespace, which clients may strip")
+    if "@" in password:
+        warnings.append(
+            "contains '@', which can make the one-line host:port@user:password field ambiguous"
+        )
+    return tuple(warnings)
 
 
 def validate_domain(domain: str) -> str:
@@ -191,6 +223,44 @@ def parse_quota(value: str) -> int | None:
     return total
 
 
+def parse_connections(value: str | int | None) -> int | None:
+    """Parse a simultaneous-login limit; ``None`` means unlimited.
+
+    ``0``, an empty value and the word ``unlimited`` all mean unlimited, because
+    the account form tells the administrator that ``0`` removes the limit.
+    """
+    if value is None:
+        return None
+    if isinstance(value, int):
+        number = value
+        if number == 0:
+            return None
+        if 1 <= number <= MAX_CONNECTIONS:
+            return number
+        raise ValidationError(
+            f"connection limit must be between 1 and {MAX_CONNECTIONS}, or 0 for unlimited"
+        )
+    text = (value or "").strip().lower()
+    if text in {"", "0", "unlimited", "none", "no"}:
+        return None
+    if not text.isdigit():
+        raise ValidationError(
+            "connection limit must be a whole number between 1 and "
+            f"{MAX_CONNECTIONS}, or 0 for unlimited"
+        )
+    number = int(text)
+    if number < 1 or number > MAX_CONNECTIONS:
+        raise ValidationError(
+            f"connection limit must be between 1 and {MAX_CONNECTIONS}, or 0 for unlimited"
+        )
+    return number
+
+
+def format_connections(value: int | None) -> str:
+    """Render a stored connection limit for tables and receipts."""
+    return "unlimited" if value is None else f"{value} simultaneous"
+
+
 def format_bytes(value: int | None) -> str:
     """Render a byte count using explicit binary units."""
     if value is None:
@@ -213,6 +283,7 @@ class AccountRequest:
     expires_on: date | None
     quota_bytes: int | None
     notes: str = ""
+    max_connections: int | None = None
 
     @classmethod
     def build(
@@ -223,11 +294,13 @@ class AccountRequest:
         quota: str = "unlimited",
         notes: str = "",
         today: date | None = None,
+        max_connections: str | int | None = None,
     ) -> AccountRequest:
         name = validate_username(username)
         validate_password(password, name)
-        expires_on = parse_expiry(expiry, today)
-        if expires_on is not None and expires_on <= (today or date.today()):
+        reference = today or date.today()
+        expires_on = parse_expiry(expiry, reference)
+        if expires_on is not None and expires_on <= reference:
             raise ValidationError("expiry date must be in the future")
         return cls(
             username=name,
@@ -235,4 +308,5 @@ class AccountRequest:
             expires_on=expires_on,
             quota_bytes=parse_quota(quota),
             notes=notes.strip(),
+            max_connections=parse_connections(max_connections),
         )
