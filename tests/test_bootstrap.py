@@ -1,0 +1,263 @@
+"""The component setup orchestration used by the one-command installer.
+
+The individual commands are already covered by their own tests. These tests pin
+the order and the fail-soft behaviour: a failed optional component must be
+reported, must not be hidden, and must not prevent an independent component from
+being installed.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from deizzen import bootstrap, commands
+from deizzen.config import Config
+from deizzen.config_writer import write_settings
+from deizzen.database import Database
+from deizzen.errors import ValidationError
+from deizzen.paths import Paths
+from deizzen.run import Command, CommandResult
+
+NOW = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+
+class NoopRunner:
+    def __init__(self) -> None:
+        self.commands: list[Command] = []
+
+    def run(self, command: Command) -> CommandResult:
+        self.commands.append(command)
+        return CommandResult(command=command, returncode=0, stdout="")
+
+
+def make_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> commands.AppContext:
+    config_file = tmp_path / "etc" / "deizzen.yaml"
+    config_file.parent.mkdir(parents=True)
+    config_file.write_text(
+        "\n".join(
+            [
+                "primary_domain: panel.example.com",
+                "timezone: UTC",
+                "environment: lab",
+                "ssh_ws_port: 8080",
+                "ssh_ws_listener_port: 10022",
+                "xray_trojan_port: 8443",
+                "xray_vless_port: 8444",
+                "xray_vmess_port: 8445",
+                "xray_api: 127.0.0.1:10085",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    sshd_config = tmp_path / "ssh" / "sshd_config"
+    sshd_config.parent.mkdir()
+    sshd_config.write_text("# managed by tests\n", encoding="utf-8")
+    paths = Paths(
+        config_file=config_file,
+        state_dir=tmp_path / "state",
+        log_dir=tmp_path / "log",
+        sshd_config=sshd_config,
+        secrets_dir=tmp_path / "secrets",
+        systemd_dir=tmp_path / "systemd",
+    )
+    config = Config(
+        paths=paths,
+        primary_domain="panel.example.com",
+        ssh_ws_port=8080,
+        ssh_ws_listener_port=10022,
+        timezone="UTC",
+        environment="lab",
+    )
+    monkeypatch.setattr("os.geteuid", lambda: 0, raising=False)
+    monkeypatch.setenv("DEIZZEN_CONFIG", str(config_file))
+    monkeypatch.setenv("DEIZZEN_STATE_DIR", str(paths.state_dir))
+    monkeypatch.setenv("DEIZZEN_LOG_DIR", str(paths.log_dir))
+    monkeypatch.setenv("DEIZZEN_SECRETS_DIR", str(paths.secrets_dir))
+    monkeypatch.setenv("DEIZZEN_SYSTEMD_DIR", str(paths.systemd_dir))
+    return commands.AppContext(
+        config=config,
+        database=Database(paths.database_file),
+        runner=NoopRunner(),
+        actor="installer",
+        now=NOW,
+        host_root=tmp_path,
+        fixed_time=True,
+    )
+
+
+def fake_commands(monkeypatch: pytest.MonkeyPatch, calls: list[str]) -> None:
+    def record(name: str, result: str = "done") -> Callable[..., str]:
+        def action(*args: object, **kwargs: object) -> str:
+            calls.append(name)
+            return result
+
+        return action
+
+    def configure(context: object, cert: Path, key: Path, **kwargs: object) -> str:
+        calls.append("tls.configure")
+        assert isinstance(context, commands.AppContext)
+        write_settings(
+            context.config,
+            {"xray_tls_cert": str(cert), "xray_tls_key": str(key)},
+        )
+        return "done"
+
+    def setup_inbound(context: object, protocol: object) -> str:
+        calls.append(f"xray.setup.{getattr(protocol, 'value', protocol)}")
+        return "ok"
+
+    def add_listener(context: object, port: object) -> str:
+        calls.append(f"relay.listener.{port}")
+        return "ok"
+
+    def install_relay(context: object) -> str:
+        calls.append("relay.install")
+        return "ok"
+
+    monkeypatch.setattr(bootstrap, "validate_pair", lambda *args, **kwargs: "valid")
+    monkeypatch.setattr(commands, "provision_xray_download", record("xray.install"))
+    monkeypatch.setattr(commands, "configure_certificate", configure)
+    monkeypatch.setattr(commands, "tls_issue", record("tls.issue"))
+    monkeypatch.setattr(commands, "xray_setup", setup_inbound)
+    monkeypatch.setattr(commands, "xray_verify", lambda context: ("ok", False))
+    monkeypatch.setattr(commands, "ssh_ws_listener_add", add_listener)
+    monkeypatch.setattr(commands, "relay_install", install_relay)
+    monkeypatch.setattr(commands, "schedule_install", record("schedule.install"))
+
+
+def test_components_are_configured_in_dependency_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = make_context(tmp_path, monkeypatch)
+    calls: list[str] = []
+    fake_commands(monkeypatch, calls)
+    cert = tmp_path / "fullchain.pem"
+    key = tmp_path / "privkey.pem"
+    cert.write_text("certificate", encoding="utf-8")
+    key.write_text("key", encoding="utf-8")
+    report = bootstrap.run_setup(
+        context,
+        bootstrap.SetupOptions(
+            xray=True,
+            relay=True,
+            schedule=True,
+            certificate=cert,
+            key=key,
+        ),
+    )
+    assert not report.failed, report.render()
+    assert calls == [
+        "xray.install",
+        "tls.configure",
+        "xray.setup.vless",
+        "xray.setup.vmess",
+        "xray.setup.trojan",
+        "relay.listener.10022",
+        "relay.install",
+        "schedule.install",
+    ]
+    assert (context.config.paths.config_file.parent / "tls" / "privkey.pem").is_file()
+
+
+def test_trojan_is_skipped_when_no_certificate_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = make_context(tmp_path, monkeypatch)
+    calls: list[str] = []
+    fake_commands(monkeypatch, calls)
+    report = bootstrap.run_setup(context, bootstrap.SetupOptions(xray=True))
+    assert calls == ["xray.install", "xray.setup.vless", "xray.setup.vmess"]
+    assert any("Trojan needs TLS" in step.detail for step in report.steps if step.state == "SKIP")
+
+
+def test_a_failed_listener_does_not_start_the_relay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = make_context(tmp_path, monkeypatch)
+    calls: list[str] = []
+    fake_commands(monkeypatch, calls)
+
+    def fail(*args: object, **kwargs: object) -> str:
+        calls.append("relay.listener")
+        raise ValidationError("sshd reload failed")
+
+    monkeypatch.setattr(commands, "ssh_ws_listener_add", fail)
+    report = bootstrap.run_setup(context, bootstrap.SetupOptions(relay=True))
+    assert report.failed
+    assert "relay.listener" in calls
+    assert "relay.install" not in calls
+
+
+def test_a_failed_xray_download_is_reported_and_timers_still_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = make_context(tmp_path, monkeypatch)
+    calls: list[str] = []
+    fake_commands(monkeypatch, calls)
+
+    def fail(*args: object, **kwargs: object) -> str:
+        calls.append("xray.install")
+        raise ValidationError("download digest mismatch")
+
+    monkeypatch.setattr(commands, "provision_xray_download", fail)
+    report = bootstrap.run_setup(context, bootstrap.SetupOptions(xray=True, schedule=True))
+    assert report.failed
+    assert calls == ["xray.install", "schedule.install"]
+    assert "download digest mismatch" in report.render()
+
+
+def test_dry_run_does_not_publish_a_certificate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = make_context(tmp_path, monkeypatch)
+    context.dry_run_override = True
+    calls: list[str] = []
+    fake_commands(monkeypatch, calls)
+    report = bootstrap.run_setup(
+        context,
+        bootstrap.SetupOptions(acme_email="admin@example.com", acme_standalone=True),
+    )
+    assert calls == ["tls.issue"]
+    assert not (context.config.paths.config_file.parent / "tls").exists()
+    assert not report.failed
+
+
+def test_a_half_supplied_certificate_pair_is_refused() -> None:
+    with pytest.raises(ValidationError, match="--tls-cert"):
+        bootstrap.SetupOptions(certificate=Path("/tmp/cert.pem"))
+    with pytest.raises(ValidationError, match="cannot be combined"):
+        bootstrap.SetupOptions(
+            acme_webroot=Path("/var/www"),
+            acme_standalone=True,
+            acme_email="admin@example.com",
+        )
+    with pytest.raises(ValidationError, match="not both"):
+        bootstrap.SetupOptions(
+            certificate=Path("/tmp/cert.pem"),
+            key=Path("/tmp/key.pem"),
+            acme_email="admin@example.com",
+        )
+
+
+def test_an_invalid_pair_is_not_published(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    context = make_context(tmp_path, monkeypatch)
+    calls: list[str] = []
+    fake_commands(monkeypatch, calls)
+
+    def reject(*args: object, **kwargs: object) -> str:
+        raise ValidationError("certificate and private key do not match")
+
+    monkeypatch.setattr(bootstrap, "validate_pair", reject)
+    cert = tmp_path / "fullchain.pem"
+    key = tmp_path / "privkey.pem"
+    cert.write_text("certificate", encoding="utf-8")
+    key.write_text("key", encoding="utf-8")
+    report = bootstrap.run_setup(context, bootstrap.SetupOptions(certificate=cert, key=key))
+    assert report.failed
+    assert not (context.config.paths.config_file.parent / "tls").exists()
+    assert any("do not match" in step.detail for step in report.steps if step.state == "FAIL")

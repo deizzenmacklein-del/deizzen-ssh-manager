@@ -69,6 +69,12 @@ class FakeXrayEngine:
     def tag_for(self, protocol: Protocol) -> str:
         return f"deizzen-{protocol.value}"
 
+    def add_inbound_live(self, protocol: Protocol) -> None:
+        return None
+
+    def remove_inbound_live(self, protocol: Protocol) -> None:
+        return None
+
     def port_for(self, protocol: Protocol) -> int:
         return inbound_for(protocol).port
 

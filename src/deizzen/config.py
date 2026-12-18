@@ -138,9 +138,12 @@ class Config:
     xray_config: Path = Path("/usr/local/etc/xray/config.json")
     xray_api: str = "127.0.0.1:10085"
     xray_unit: str = "deizzen-xray"
-    xray_trojan_port: int = 443
-    xray_vless_port: int = 443
-    xray_vmess_port: int = 443
+    #: Each managed inbound binds its own TCP port, so the three defaults must
+    #: differ. 443 stays the first choice only when it is free; these values are
+    #: a safe starting point on a host whose 443 already belongs to a web server.
+    xray_trojan_port: int = 8443
+    xray_vless_port: int = 8444
+    xray_vmess_port: int = 8445
     xray_trojan_tag: str = "deizzen-trojan"
     xray_vless_tag: str = "deizzen-vless"
     xray_vmess_tag: str = "deizzen-vmess"
@@ -320,9 +323,10 @@ class Config:
             or Path("/usr/local/etc/xray/config.json"),
             xray_api=_xray_api(raw.get("xray_api")),
             xray_unit=_unit_name(raw.get("xray_unit"), "deizzen-xray"),
-            xray_trojan_port=_optional_port(raw.get("xray_trojan_port"), "xray_trojan_port") or 443,
-            xray_vless_port=_optional_port(raw.get("xray_vless_port"), "xray_vless_port") or 443,
-            xray_vmess_port=_optional_port(raw.get("xray_vmess_port"), "xray_vmess_port") or 443,
+            xray_trojan_port=_optional_port(raw.get("xray_trojan_port"), "xray_trojan_port")
+            or 8443,
+            xray_vless_port=_optional_port(raw.get("xray_vless_port"), "xray_vless_port") or 8444,
+            xray_vmess_port=_optional_port(raw.get("xray_vmess_port"), "xray_vmess_port") or 8445,
             xray_trojan_tag=_inbound_tag(raw.get("xray_trojan_tag"), "deizzen-trojan"),
             xray_vless_tag=_inbound_tag(raw.get("xray_vless_tag"), "deizzen-vless"),
             xray_vmess_tag=_inbound_tag(raw.get("xray_vmess_tag"), "deizzen-vmess"),

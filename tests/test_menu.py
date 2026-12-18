@@ -16,6 +16,7 @@ import pytest
 
 from deizzen import commands, navigation
 from deizzen.config import Config
+from deizzen.console import visible_len
 from deizzen.database import Database
 from deizzen.menu import InteractiveMenu
 from deizzen.models import Protocol
@@ -39,10 +40,14 @@ def context(
     (pam_dir / "sshd").write_text("session required pam_limits.so\n", encoding="utf-8")
     utmp_file = tmp_path / "utmp"
     utmp_file.touch()
+    sshd_config = tmp_path / "ssh" / "sshd_config"
+    sshd_config.parent.mkdir()
+    sshd_config.write_text("# managed by tests\n", encoding="utf-8")
     paths = Paths(
         config_file=config_file,
         state_dir=tmp_path / "state",
         log_dir=tmp_path / "log",
+        sshd_config=sshd_config,
         limits_file=tmp_path / "limits.d" / "deizzen.conf",
         pam_dir=pam_dir,
         utmp_file=utmp_file,
@@ -63,6 +68,7 @@ def context(
         actor="tester",
         now=NOW,
         lookup=fake_host.lookup,
+        host_root=tmp_path,
         fixed_time=True,
     )
 
@@ -109,6 +115,31 @@ def test_every_ssh_port_option_has_a_handler(context: commands.AppContext) -> No
     expected = {option.action for option in navigation.SSH_PORT_MENU if option.action != "back"}
     assert set(handlers) == expected
     assert all(callable(handler) for handler in handlers.values())
+
+
+def test_every_relay_option_has_a_handler(context: commands.AppContext) -> None:
+    menu = InteractiveMenu(context)
+    handlers = menu.relay_actions()
+    expected = {option.action for option in navigation.RELAY_MENU if option.action != "back"}
+    assert set(handlers) == expected
+    assert all(callable(handler) for handler in handlers.values())
+
+
+def test_every_integration_option_has_a_handler(context: commands.AppContext) -> None:
+    menu = InteractiveMenu(context)
+    handlers = menu.integration_actions()
+    expected = {option.action for option in navigation.INTEGRATION_MENU if option.action != "back"}
+    assert set(handlers) == expected
+    assert all(callable(handler) for handler in handlers.values())
+
+
+def test_integration_plan_is_read_only_and_renders(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, output = drive(context, monkeypatch, ["L", "15", "1", "B", "B", "12"])
+    assert code == 0
+    assert "production integration plan" in output
+    assert "OpenSSH" in output
 
 
 def test_every_maintenance_option_has_a_handler(context: commands.AppContext) -> None:
@@ -199,6 +230,17 @@ def test_more_actions_menu_opens_and_returns(
     assert "CHANGE SERVER DOMAIN" in out
 
 
+def test_more_actions_uses_the_reference_layout_without_overflow(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = drive(context, monkeypatch, ["L", "B", "12"])
+    assert code == 0
+    assert "🌐" in out
+    assert "[B] ← BACK TO MAIN MENU" in out
+    assert "Return to dashboard" in out
+    assert all(visible_len(line) <= 78 for line in out.splitlines())
+
+
 def test_automation_status_runs_from_more_actions(
     context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -231,15 +273,15 @@ def test_version_information_runs_from_more_actions(
 def test_an_invalid_username_is_rejected_before_the_password_prompt(
     context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def must_not_prompt(username: str = "", confirm: bool = True) -> str:
+    def must_not_prompt(username: str = "", confirm: bool = True, visible: bool = False) -> str:
         raise AssertionError("the password must not be requested for an invalid username")
 
     monkeypatch.setattr("deizzen.menu.prompt_password", must_not_prompt)
-    code, out = drive(context, monkeypatch, ["1", "1", "ROOT", "B", "12"])
+    code, out = drive(context, monkeypatch, ["1", "1", "1alice", "B", "12"])
     assert code == 0
-    assert "must be lowercase" in out
+    assert "username must start" in out
 
-    code, out = drive(context, monkeypatch, ["1", "1", "root", "B", "12"])
+    code, out = drive(context, monkeypatch, ["1", "1", "ROOT", "B", "12"])
     assert code == 0
     assert "reserved by the operating system" in out
 
@@ -266,7 +308,10 @@ def test_menu_prints_no_colour_by_default(
 def test_create_ssh_account_asks_for_and_applies_a_connection_limit(
     context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("deizzen.menu.prompt_password", lambda username="", confirm=True: "secret1")
+    monkeypatch.setattr(
+        "deizzen.menu.prompt_password",
+        lambda username="", confirm=True, visible=False: "secret1",
+    )
     # username, expiry, quota, maximum connections, note, then back and exit
     code, out = drive(context, monkeypatch, ["1", "1", "alice", "30", "0", "2", "", "B", "12"])
     assert code == 0
@@ -377,3 +422,28 @@ def test_protocol_menu_opens_and_returns_to_the_dashboard(
     assert "VLESS MANAGEMENT" in flat
     assert "CREATE VLESS ACCOUNT" in flat
     assert "VPS MANAGEMENT CONSOLE" in out
+
+
+def test_create_accepts_a_mixed_case_username_and_asks_for_the_password_once(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prompts: list[str] = []
+    pending = iter(
+        # menu, create, username, password, expiry, quota, connections, note
+        ["1", "1", "HomeUser", "secret1", "30", "0", "", "", "B", "12"]
+    )
+
+    def fake_input(prompt: str = "") -> str:
+        prompts.append(prompt)
+        return next(pending)
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    stream = io.StringIO()
+    code = InteractiveMenu(context, width=78, stream=stream).run()
+    out = stream.getvalue()
+    assert code == 0
+    password_prompts = [prompt for prompt in prompts if prompt.startswith("Password for")]
+    assert password_prompts == ["Password for HomeUser: "]
+    assert not any("Repeat" in prompt for prompt in prompts)
+    assert "SSH ACCOUNT CREATED SUCCESSFULLY" in out
+    assert context.service().get_account("HomeUser").username == "HomeUser"

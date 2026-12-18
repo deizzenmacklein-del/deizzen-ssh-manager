@@ -10,15 +10,45 @@ ORB-006 and ORB-013 in [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.
 
 ## 1. Prerequisites and explicit setup
 
-DEIZZEN never installs Xray, enables a unit or opens a firewall port. The
-administrator installs Xray, prepares a configuration and authorises the managed
-inbound with:
+DEIZZEN never downloads an unpinned installer, enables a unit or opens a firewall
+port without an explicit command. The first-run installer calls this sequence for
+you (`sudo deizzen setup --xray --tls-cert ... --tls-key ...`), in dependency
+order, and publishes the certificate pair where the unprivileged engine can read
+it. The manual paths are:
+
+```bash
+sudo deizzen provision xray --download       # pinned release, SHA-256 verified
+sha256sum Xray-linux-64.zip                  # or a locally reviewed archive
+sudo deizzen provision xray --archive Xray-linux-64.zip --sha256 <digest>
+```
+
+The `--download` path uses the reviewed release and digest in
+`xray_install.py`; any other version requires an administrator-supplied
+`--sha256`. The binary is written only after the archive digest matches. The command creates
+a first loopback-API configuration, a dedicated `deizzen-xray` account and the
+`deizzen-xray.service` unit, validates the configuration with `xray run -test`,
+and restores the previous binary if the unit cannot start. A replacement keeps
+the old binary at `<xray>.deizzen-backup`. When a replacement is installed while
+the managed unit already exists, the command prints a restart warning instead of
+restarting a live engine unexpectedly; run `systemctl restart deizzen-xray` to
+activate the new binary. It never edits X-UI's `/usr/local/x-ui/bin/config.json`
+or `x-ui.service`.
+
+Choose the managed inbounds after that:
 
 ```bash
 sudo deizzen xray setup vless
 sudo deizzen xray setup vmess
 sudo deizzen xray setup trojan     # needs xray_tls_cert and xray_tls_key
 ```
+
+`deizzen setup --xray` also copies a validated pair to `/etc/deizzen/tls` with
+group read for `deizzen-xray`; a manual `provision tls` only saves the supplied
+paths, so keep that key readable by the engine group.
+
+The three protocol ports must be distinct; one TCP listener cannot serve two
+inbounds. Configure free values before setup and run `sudo deizzen provision plan`
+to see who owns each port.
 
 `deizzen xray setup`:
 
@@ -55,6 +85,8 @@ This is read-only. It reports, separately:
 * `xray run -test` on the current file;
 * the managed inbounds and their configured client counts;
 * whether each inbound port is actually listening;
+* the certificate/key pair embedded in each managed inbound (dates, key match
+  and expiry);
 * the StatsService on the loopback API;
 * the configured unit (`deizzen-xray` or `xray`) through systemd.
 
@@ -69,11 +101,11 @@ as proof that the engine runs.
 | --- | --- | --- |
 | `xray_binary` | `/usr/local/bin/xray` | Engine executable |
 | `xray_config` | `/usr/local/etc/xray/config.json` | Managed JSON configuration |
-| `xray_unit` | `deizzen-xray` | Unit restarted by `xray setup --restart` |
+| `xray_unit` | `deizzen-xray` | Unit restarted when a setup needs a restart; the installer only creates `deizzen-*` units |
 | `xray_api` | `127.0.0.1:10085` | Loopback API address; non-loopback is rejected |
-| `xray_trojan_port` | `443` | Port used when setup creates the inbound |
-| `xray_vless_port` | `443` | idem |
-| `xray_vmess_port` | `443` | idem |
+| `xray_trojan_port` | `8443` | Port used when setup creates the inbound; choose a free, distinct port |
+| `xray_vless_port` | `8444` | idem |
+| `xray_vmess_port` | `8445` | idem |
 | `xray_trojan_tag` | `deizzen-trojan` | Managed inbound tag |
 | `xray_vless_tag` | `deizzen-vless` | idem |
 | `xray_vmess_tag` | `deizzen-vmess` | idem |
@@ -226,5 +258,7 @@ systemd:
   byte-identical after reboot, and the first post-boot sample added 0.
 
 What is **not** verified: a third-party Android/desktop client, ACME certificate
-issuance, and a production VPS. Xray is not installed on a production VPS by this
+issuance, and a production VPS. The newer `provision xray` installer and
+`provision tls` hand-off are covered by simulated tests only; they were not run
+on the owner's Contabo VPS. Xray is not installed on a production VPS by this
 work.

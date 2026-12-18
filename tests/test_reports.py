@@ -22,7 +22,7 @@ from deizzen.xray import XrayOnline, XrayOnlineIP
 
 def flat_text(text: str) -> str:
     """Collapse a framed report into one line so a wrapped phrase can be found."""
-    return " ".join(text.replace("|", " ").split())
+    return " ".join(text.replace("|", " ").replace("│", " ").split())
 
 
 UTC = ZoneInfo("UTC")

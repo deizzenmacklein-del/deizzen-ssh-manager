@@ -9,6 +9,7 @@ import pytest
 
 from deizzen import auth, commands
 from deizzen.auth import (
+    ROLE_PERMISSIONS,
     AdminRepository,
     AuthenticationRequired,
     AuthError,
@@ -77,6 +78,8 @@ def test_repository_create_and_role_rules(context: commands.AppContext) -> None:
         assert owner.can(Permission.ADMIN_MANAGE)
         assert not viewer.can(Permission.ACCOUNT_WRITE)
         assert viewer.can(Permission.ACCOUNT_READ)
+        assert not viewer.can(Permission.SECRET_READ)
+        assert Permission.SECRET_READ in ROLE_PERMISSIONS[Role.OPERATOR]
         connection.commit()
         assert [item.username for item in repository.list()] == ["alice", "bob"]
         assert repository.get("alice").role is Role.OWNER  # type: ignore[union-attr]

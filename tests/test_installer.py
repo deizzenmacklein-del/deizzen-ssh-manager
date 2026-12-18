@@ -165,6 +165,8 @@ def test_install_writes_config_venv_launcher_and_migrates(tmp_path: Path) -> Non
         report=good_preflight(),
     )
     assert report.schema == migrations.latest_version()
+    assert report.domain == "panel.example.com"
+    assert "domain  : panel.example.com" in report.render()
     assert paths.config_file.is_file()
     assert paths.launcher.is_file()
     assert os.access(paths.launcher, os.X_OK)
@@ -177,6 +179,19 @@ def test_install_writes_config_venv_launcher_and_migrates(tmp_path: Path) -> Non
     assert "exec " in launcher and "-m deizzen" in launcher
     assert Database(paths.database_file).quick_check() == "ok"
     assert installer.verify(paths).failed is False
+
+
+def test_slow_install_steps_do_not_inherit_the_short_command_deadline(tmp_path: Path) -> None:
+    paths = temp_paths(tmp_path)
+    runner = FakeInstallRunner()
+    installer.install(
+        installer.InstallOptions(source=REPO, paths=paths), runner=runner, report=good_preflight()
+    )
+    slow = [
+        command for command in runner.commands if "venv" in command.argv or "pip" in command.argv
+    ]
+    assert len(slow) == 2
+    assert all(command.timeout == installer.INSTALL_COMMAND_TIMEOUT for command in slow)
 
 
 def test_existing_config_is_preserved_on_upgrade(tmp_path: Path) -> None:
@@ -195,7 +210,27 @@ def test_existing_config_is_preserved_on_upgrade(tmp_path: Path) -> None:
     )
     assert paths.config_file.read_text(encoding="utf-8") == before
     assert paths.config_file in report.preserved
+    assert report.domain == "old.example.com"
+    assert "domain  : old.example.com" in report.render()
     assert report.safety_copy is not None and report.safety_copy.is_file()
+
+
+def test_dry_run_reports_the_domain_it_would_preserve(tmp_path: Path) -> None:
+    paths = temp_paths(tmp_path)
+    runner = FakeInstallRunner()
+    installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, domain="old.example.com"),
+        runner=runner,
+        report=good_preflight(),
+    )
+    report = installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, upgrade=True, dry_run=True),
+        runner=runner,
+        report=good_preflight(),
+    )
+    assert report.dry_run is True
+    assert report.domain == "old.example.com"
+    assert "domain  : old.example.com" in report.render()
 
 
 def test_upgrade_without_configuration_is_refused(tmp_path: Path) -> None:
@@ -325,3 +360,114 @@ def test_package_probe_ignores_the_source_tree_on_pythonpath(
     )
     monkeypatch.setenv("PYTHONPATH", str(REPO / "src"))
     assert installer._package_imports(venv) is False
+
+
+def test_preflight_imports_without_pyyaml(tmp_path: Path) -> None:
+    """The distribution Python has no PyYAML before the venv is created."""
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-S",
+            "-c",
+            "import sys; sys.path.insert(0, 'src'); import deizzen.installer; print('ok')",
+        ],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
+def test_default_ports_are_kept_when_they_are_free() -> None:
+    ports = installer.select_installation_ports({22: "sshd"})
+    assert (ports.ssh_ws, ports.ssh_ws_listener) == (80, 10022)
+    assert (ports.xray_trojan, ports.xray_vless, ports.xray_vmess) == (8443, 8444, 8445)
+    assert ports.xray_api == 10085
+    assert not ports.warnings
+
+
+def test_busy_defaults_are_replaced_and_explained() -> None:
+    ports = installer.select_installation_ports(
+        {80: "nginx", 10022: "other", 8443: "xray", 10085: "old"}
+    )
+    assert ports.ssh_ws == 8080
+    assert ports.ssh_ws_listener == 10023
+    assert ports.xray_trojan == 8446
+    assert ports.xray_api == 10086
+    assert any("80" in warning and "nginx" in warning for warning in ports.warnings)
+
+
+def test_an_explicit_busy_port_is_refused() -> None:
+    with pytest.raises(installer.InstallError, match="already in use by nginx"):
+        installer.select_installation_ports({80: "nginx"}, installer.RequestedPorts(ssh_ws=80))
+
+
+def test_http01_reserves_port_80_and_chooses_8080() -> None:
+    ports = installer.select_installation_ports({}, http_challenge=True)
+    assert ports.ssh_ws == 8080
+    with pytest.raises(installer.InstallError, match="port 80 must stay free"):
+        installer.select_installation_ports(
+            {}, installer.RequestedPorts(ssh_ws=80), http_challenge=True
+        )
+
+
+def test_install_writes_selected_ports_and_reports_dns(tmp_path: Path) -> None:
+    paths = temp_paths(tmp_path)
+    runner = FakeInstallRunner()
+    report = installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, domain="panel.example.com"),
+        runner=runner,
+        report=good_preflight(),
+        listeners={80: "nginx", 8443: "old-xray"},
+        host_addresses=("203.0.113.10",),
+        dns_lookup=lambda host: ["203.0.113.10"],
+    )
+    text = paths.config_file.read_text(encoding="utf-8")
+    assert "ssh_ws_port: 8080" in text
+    assert "ssh_ws_listener_port: 10022" in text
+    assert "xray_trojan_port: 8446" in text
+    assert "xray_vless_port: 8444" in text
+    assert report.dns is not None and report.dns.ok
+    assert "203.0.113.10" in report.render()
+    assert "8080" in report.render()
+
+
+def test_a_dns_mismatch_is_a_warning_not_an_install_failure(tmp_path: Path) -> None:
+    paths = temp_paths(tmp_path)
+    report = installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, domain="panel.example.com"),
+        runner=FakeInstallRunner(),
+        report=good_preflight(),
+        listeners={},
+        host_addresses=("203.0.113.10",),
+        dns_lookup=lambda host: ["198.51.100.5"],
+    )
+    assert report.dns is not None and not report.dns.ok
+    assert any("resolves to" in warning for warning in report.warnings)
+    assert paths.config_file.is_file()
+
+
+def test_shell_installer_parses_and_documents_the_component_flags() -> None:
+    import subprocess
+
+    syntax = subprocess.run(
+        ["bash", "-n", str(REPO / "scripts" / "install.sh")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+    help_text = subprocess.run(
+        ["bash", str(REPO / "scripts" / "install.sh"), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_text.returncode == 0
+    for flag in ("--with-xray", "--with-relay", "--with-schedule", "--acme-email", "--ssh-ws-port"):
+        assert flag in help_text.stdout

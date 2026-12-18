@@ -13,7 +13,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from deizzen.config import Config
-from deizzen.console import PLAIN, Theme, strip_ansi, usage_bar
+from deizzen.console import PLAIN, Theme, strip_ansi, usage_bar, visible_len
 from deizzen.dashboard import (
     DashboardData,
     DatabaseInfo,
@@ -135,11 +135,23 @@ def rendered(config: Config, theme: Theme = PLAIN, **overrides: object) -> str:
     return render_dashboard(make_data(**overrides), config, theme, WIDTH)
 
 
-def test_usage_bar_is_ascii_and_bounded() -> None:
-    assert usage_bar(0.0, width=4) == "[----]"
-    assert usage_bar(1.0, width=4) == "[====]"
-    assert usage_bar(0.5, width=4) == "[==--]"
-    assert usage_bar(None, width=4) == "[----]"
+def test_usage_bar_is_bounded_at_zero_mid_and_full() -> None:
+    assert usage_bar(0.0, width=4) == "░░░░"
+    assert usage_bar(1.0, width=4) == "████"
+    assert usage_bar(0.5, width=4) == "██░░"
+    assert usage_bar(None, width=4) == "░░░░"
+
+
+def test_dashboard_matches_the_reference_shell_and_never_overflows(config: Config) -> None:
+    text = rendered(config)
+    assert "◷" in text
+    assert "Total Accounts" in text
+    assert "Powered by DEIZZEN" in text
+    assert "Prepared by DEIZZEN" in text
+    for width in (40, 54, 78, 100):
+        page = render_dashboard(make_data(), config, PLAIN, width)
+        for line in page.splitlines():
+            assert visible_len(line) <= width
 
 
 def test_dashboard_has_the_five_required_panels(config: Config) -> None:
@@ -291,6 +303,11 @@ def test_http_custom_payload_format() -> None:
     assert payload.endswith("[crlf][crlf]")
 
 
+def test_http_custom_payload_uses_the_configured_relay_path() -> None:
+    payload = build_http_custom_payload("panel.example.com", "/orbit")
+    assert payload.startswith("GET /orbit HTTP/1.1[crlf]")
+
+
 def make_account(**overrides: object) -> Account:
     defaults = {
         "id": 1,
@@ -334,6 +351,7 @@ def test_receipt_contains_the_configured_connection_details(config: Config) -> N
     assert "CONNECT panel.example.com:80 HTTP/1.1[crlf]" in receipt
     assert "Host: panel.example.com:80[crlf]" in receipt
     assert "HTTP CUSTOM PAYLOAD" in receipt
+    assert "GET / HTTP/1.1[crlf]" in receipt
     assert "Host: panel.example.com[crlf]" in receipt
     assert "Store the password securely" in receipt
 
@@ -446,7 +464,7 @@ def test_account_lines_for_a_permanent_account(config: Config) -> None:
 
 def flat(text: str) -> str:
     """Collapse frames so a wrapped label can be found."""
-    return " ".join(text.replace("|", " ").split())
+    return " ".join(text.replace("|", " ").replace("│", " ").split())
 
 
 def make_usage(measured: int = 1, samples: int = 3) -> UsageOverview:

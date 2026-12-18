@@ -39,6 +39,7 @@ def write_nginx_config(tmp_path: Path, *, include: Path | None = None) -> Path:
     """Write an isolated config that never writes to the host log directory."""
     nginx_config = tmp_path / "nginx.conf"
     included = include if include is not None else tmp_path / "sites-enabled" / "*.conf"
+    (tmp_path / "nginx-tmp").mkdir(exist_ok=True)
     nginx_config.write_text(
         "\n".join(
             [
@@ -47,10 +48,15 @@ def write_nginx_config(tmp_path: Path, *, include: Path | None = None) -> Path:
                 f"error_log {tmp_path / 'error.log'} notice;",
                 "events { worker_connections 64; }",
                 "http {",
-                # Without this, Nginx opens its compiled-in
-                # /var/log/nginx/access.log, which an unprivileged CI user
+                # Without these, Nginx opens its compiled-in /var/log/nginx
+                # and /var/lib/nginx paths, which an unprivileged CI user
                 # cannot write even though the generated site is valid.
                 f"    access_log {tmp_path / 'access.log'} combined;",
+                f"    client_body_temp_path {tmp_path / 'nginx-tmp' / 'client_body'};",
+                f"    proxy_temp_path {tmp_path / 'nginx-tmp' / 'proxy'};",
+                f"    fastcgi_temp_path {tmp_path / 'nginx-tmp' / 'fastcgi'};",
+                f"    uwsgi_temp_path {tmp_path / 'nginx-tmp' / 'uwsgi'};",
+                f"    scgi_temp_path {tmp_path / 'nginx-tmp' / 'scgi'};",
                 f"    include {included};",
                 "}",
                 "",
@@ -110,6 +116,18 @@ def test_apply_writes_a_site_that_nginx_accepts_and_includes(
     manager.remove()
     assert not settings.site.exists()
     assert not settings.enabled.exists()
+
+
+def test_status_reports_a_missing_nginx_binary_as_unavailable(
+    config: Config, tmp_path: Path
+) -> None:
+    configured = make_config(config, tmp_path)
+    configured = replace(configured, nginx_binary=tmp_path / "missing-nginx")
+    status = nginx.NginxManager(configured, HybridRunner()).status()
+    assert status.config_valid is False
+    assert status.included is False
+    assert "not installed" in status.detail
+    assert status.state_label != "ACTIVE"
 
 
 def test_apply_rolls_back_when_the_site_is_not_included(config: Config, tmp_path: Path) -> None:

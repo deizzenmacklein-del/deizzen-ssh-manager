@@ -31,6 +31,8 @@ class PortRunner:
     fail_validate: bool = False
     fail_reload: bool = False
     keep_old_listener: bool = False
+    remove_port: int | None = None
+    loopback_ports: set[int] = field(default_factory=lambda: {10022})
     socket_activation: bool = False
     ssh_active: bool = True
     commands: list[Command] = field(default_factory=list)
@@ -44,6 +46,12 @@ class PortRunner:
             if self.fail_validate:
                 return CommandResult(command=command, returncode=1, stderr="bad configuration")
             return CommandResult(command=command, returncode=0)
+        if binary == "ss":
+            lines = []
+            for port in sorted(self.ports):
+                address = "127.0.0.1" if port in self.loopback_ports else "0.0.0.0"
+                lines.append(f"LISTEN 0 128 {address}:{port} 0.0.0.0:*")
+            return CommandResult(command=command, returncode=0, stdout="\n".join(lines) + "\n")
         if binary == "systemctl":
             action = command.argv[1] if len(command.argv) > 1 else ""
             if action == "list-unit-files":
@@ -68,13 +76,16 @@ class PortRunner:
                 )
             if action == "is-failed":
                 return CommandResult(command=command, returncode=1, stdout="inactive\n")
-            if action == "reload":
+            unit = command.argv[-1] if len(command.argv) > 1 else ""
+            if action == "reload" or (action == "restart" and unit == "ssh.socket"):
                 if self.fail_reload:
                     return CommandResult(command=command, returncode=1, stderr="reload failed")
                 if self.new_port is not None:
                     if not self.keep_old_listener:
                         self.ports.clear()
                     self.ports[self.new_port] = "tcp"
+                if self.remove_port is not None:
+                    self.ports.pop(self.remove_port, None)
                 return CommandResult(command=command, returncode=0)
         return CommandResult(command=command, returncode=0)
 
@@ -89,6 +100,7 @@ def make_config(tmp_path: Path, text: str) -> Config:
         config_file=tmp_path / "deizzen.yaml",
         state_dir=tmp_path / "state",
         log_dir=tmp_path / "log",
+        systemd_dir=tmp_path / "systemd",
         sshd_config=sshd,
     )
     return Config(paths=paths, timezone="UTC", environment="lab")
@@ -212,6 +224,199 @@ def test_status_reports_the_port_and_the_running_service(tmp_path: Path) -> None
     assert status.service_state is ServiceState.RUNNING
     assert status.listening is True
     assert status.state_label == "ACTIVE"
+
+
+def test_add_ws_listener_keeps_the_direct_ssh_port(tmp_path: Path) -> None:
+    config = make_config(tmp_path, "Port 22\nPermitRootLogin no\n")
+    runner = PortRunner(ports={22: "tcp"}, new_port=10022, keep_old_listener=True)
+    change = manager(config, runner).add_ws_listener(10022)
+    assert change.action == "add"
+    assert change.port == 10022
+    assert "ListenAddress 127.0.0.1:10022" in config.paths.sshd_config.read_text(encoding="utf-8")
+    assert ssh_manager.WS_LISTENER_BEGIN in config.paths.sshd_config.read_text(encoding="utf-8")
+    assert change.backup_dir is not None
+    assert 22 in runner.ports and 10022 in runner.ports
+
+
+def test_add_ws_listener_uses_the_sshd_dropin_when_included(tmp_path: Path) -> None:
+    include = tmp_path / "sshd_config.d" / "*.conf"
+    config = make_config(tmp_path, f"Include {include}\n")
+    runner = PortRunner(ports={22: "tcp"}, new_port=10022, keep_old_listener=True)
+    change = manager(config, runner).add_ws_listener(10022)
+    drop_in = tmp_path / "sshd_config.d" / ssh_manager.WS_LISTENER_FILE
+    assert drop_in.is_file()
+    assert "ListenAddress 127.0.0.1:10022" in drop_in.read_text(encoding="utf-8")
+    assert change.changed == (drop_in,)
+
+
+def test_add_ws_listener_is_idempotent(tmp_path: Path) -> None:
+    config = make_config(tmp_path, "Port 22\n")
+    runner = PortRunner(ports={22: "tcp"}, new_port=10022, keep_old_listener=True)
+    manager_obj = manager(config, runner)
+    manager_obj.add_ws_listener(10022)
+    before = config.paths.sshd_config.read_text(encoding="utf-8")
+    again = manager_obj.add_ws_listener(10022)
+    assert again.action == "already present"
+    assert again.changed == ()
+    assert config.paths.sshd_config.read_text(encoding="utf-8") == before
+
+
+def test_remove_ws_listener_is_idempotent_when_absent(tmp_path: Path) -> None:
+    config = make_config(tmp_path, "Port 22\n")
+    runner = PortRunner(ports={22: "tcp"})
+    change = manager(config, runner).remove_ws_listener(10022)
+    assert change.action == "absent"
+    assert change.changed == ()
+    assert config.paths.sshd_config.read_text(encoding="utf-8") == "Port 22\n"
+
+
+def test_add_ws_listener_refuses_when_main_addresses_are_unknown(tmp_path: Path) -> None:
+    original = "Port 22\n"
+    config = make_config(tmp_path, original)
+    runner = PortRunner(ports={})  # sshd is down; ss reports no main binding
+    with pytest.raises(ValidationError, match="could not be read"):
+        manager(config, runner).add_ws_listener(10022)
+    assert config.paths.sshd_config.read_text(encoding="utf-8") == original
+
+
+def test_a_public_ws_listener_is_rolled_back(tmp_path: Path) -> None:
+    original = "Port 22\n"
+    config = make_config(tmp_path, original)
+    runner = PortRunner(
+        ports={22: "tcp"},
+        new_port=10022,
+        keep_old_listener=True,
+        loopback_ports=set(),
+    )
+    with pytest.raises(BackendError, match="instead of loopback"):
+        manager(config, runner).add_ws_listener(10022)
+    assert config.paths.sshd_config.read_text(encoding="utf-8") == original
+
+
+def test_remove_ws_listener_leaves_the_main_port(tmp_path: Path) -> None:
+    config = make_config(tmp_path, "Port 22\n")
+    runner = PortRunner(ports={22: "tcp"}, new_port=10022, keep_old_listener=True)
+    manager(config, runner).add_ws_listener(10022)
+    runner.remove_port = 10022
+    change = manager(config, runner).remove_ws_listener(10022)
+    assert change.action == "remove"
+    assert "ListenAddress 127.0.0.1:10022" not in config.paths.sshd_config.read_text(
+        encoding="utf-8"
+    )
+    assert "Port 22" in config.paths.sshd_config.read_text(encoding="utf-8")
+    assert 22 in runner.ports and 10022 not in runner.ports
+
+
+def test_ws_listener_is_refused_when_the_port_is_already_used(tmp_path: Path) -> None:
+    original = "Port 22\n"
+    config = make_config(tmp_path, original)
+    runner = PortRunner(ports={22: "tcp", 10022: "nginx"})
+    with pytest.raises(ValidationError, match="already listening"):
+        manager(config, runner).add_ws_listener(10022)
+    assert config.paths.sshd_config.read_text(encoding="utf-8") == original
+
+
+def test_ws_listener_is_refused_when_it_equals_the_main_port(tmp_path: Path) -> None:
+    original = "Port 22\n"
+    config = make_config(tmp_path, original)
+    runner = PortRunner(ports={22: "tcp"})
+    with pytest.raises(ValidationError, match="main SSH listener"):
+        manager(config, runner).add_ws_listener(22)
+    assert config.paths.sshd_config.read_text(encoding="utf-8") == original
+
+
+def test_the_effective_port_is_read_when_no_port_directive_exists(tmp_path: Path) -> None:
+    """Stock Ubuntu comments out "Port"; sshd still reports its default."""
+    config = make_config(tmp_path, "#Port 22\n")
+    runner = PortRunner(ports={22: "tcp"})
+    assert manager(config, runner).effective_port() == 22
+
+
+def test_status_reports_the_daemon_port_when_the_file_has_no_port(tmp_path: Path) -> None:
+    config = make_config(tmp_path, "#Port 22\n")
+    runner = PortRunner(ports={22: "tcp"})
+    status = manager(config, runner).status()
+    assert status.port == 22
+    assert status.source == "sshd -T"
+    assert status.listening is True
+
+
+def test_add_ws_listener_uses_ssh_socket_when_socket_activation_is_active(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path, "#Port 22\n")
+    runner = PortRunner(
+        ports={22: "tcp"},
+        socket_activation=True,
+        ssh_active=False,
+        new_port=10022,
+        keep_old_listener=True,
+    )
+    change = manager(config, runner).add_ws_listener(10022)
+    drop_in = config.paths.systemd_dir / "ssh.socket.d" / ssh_manager.WS_SOCKET_FILE
+    assert drop_in.is_file()
+    assert "ListenStream=127.0.0.1:10022" in drop_in.read_text(encoding="utf-8")
+    assert change.action == "add"
+    assert change.reloaded_unit == "ssh.socket"
+    assert 22 in runner.ports and 10022 in runner.ports
+    assert any(command.argv[:2] == ("systemctl", "restart") for command in runner.commands)
+    assert any(command.argv[:2] == ("systemctl", "daemon-reload") for command in runner.commands)
+    assert "Port 10022" not in config.paths.sshd_config.read_text(encoding="utf-8")
+
+
+def test_remove_ws_listener_removes_the_ssh_socket_dropin(tmp_path: Path) -> None:
+    config = make_config(tmp_path, "#Port 22\n")
+    runner = PortRunner(
+        ports={22: "tcp"},
+        socket_activation=True,
+        ssh_active=False,
+        new_port=10022,
+        keep_old_listener=True,
+    )
+    manager(config, runner).add_ws_listener(10022)
+    drop_in = config.paths.systemd_dir / "ssh.socket.d" / ssh_manager.WS_SOCKET_FILE
+    runner.new_port = None
+    runner.remove_port = 10022
+    change = manager(config, runner).remove_ws_listener(10022)
+    assert change.action == "remove"
+    assert not drop_in.exists()
+    assert 22 in runner.ports and 10022 not in runner.ports
+
+
+def test_an_unmanaged_ssh_socket_dropin_is_not_overwritten(tmp_path: Path) -> None:
+    config = make_config(tmp_path, "#Port 22\n")
+    drop_in = config.paths.systemd_dir / "ssh.socket.d" / ssh_manager.WS_SOCKET_FILE
+    drop_in.parent.mkdir(parents=True)
+    drop_in.write_text("[Socket]\nListenStream=0.0.0.0:2222\n", encoding="utf-8")
+    runner = PortRunner(ports={22: "tcp"}, socket_activation=True, ssh_active=False)
+    with pytest.raises(ValidationError, match="not managed"):
+        manager(config, runner).add_ws_listener(10022)
+    assert "0.0.0.0:2222" in drop_in.read_text(encoding="utf-8")
+
+
+def test_a_socket_listener_on_a_busy_port_is_refused(tmp_path: Path) -> None:
+    config = make_config(tmp_path, "#Port 22\n")
+    runner = PortRunner(ports={22: "tcp", 10022: "nginx"}, socket_activation=True, ssh_active=False)
+    with pytest.raises(ValidationError, match="already listening"):
+        manager(config, runner).add_ws_listener(10022)
+    drop_in = config.paths.systemd_dir / "ssh.socket.d" / ssh_manager.WS_SOCKET_FILE
+    assert not drop_in.exists()
+
+
+def test_a_failed_ssh_socket_restart_rolls_the_dropin_back(tmp_path: Path) -> None:
+    config = make_config(tmp_path, "#Port 22\n")
+    runner = PortRunner(
+        ports={22: "tcp"},
+        socket_activation=True,
+        ssh_active=False,
+        new_port=10022,
+        keep_old_listener=True,
+        fail_reload=True,
+    )
+    with pytest.raises(BackendError, match="restart ssh.socket"):
+        manager(config, runner).add_ws_listener(10022)
+    drop_in = config.paths.systemd_dir / "ssh.socket.d" / ssh_manager.WS_SOCKET_FILE
+    assert not drop_in.exists()
 
 
 def test_socket_activation_is_refused_with_an_explanation(tmp_path: Path) -> None:

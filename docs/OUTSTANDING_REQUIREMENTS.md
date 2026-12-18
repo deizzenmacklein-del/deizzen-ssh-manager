@@ -38,13 +38,13 @@ holds the row-by-row status of the master specification, and
 | ORB-007 | SSH-WS relay and real client connection formats | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, relay in 8 | Relay accepts a restricted WebSocket path and forwards to a dedicated sshd listener; a real OpenSSH client logged in through it, including through Nginx on booted Ubuntu and after reboot | A third-party HTTP Custom/HTTP Injector client was not driven |
 | ORB-008 | Welcome message management | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 5, implemented in 8 | A managed `sshd_config.d` banner was applied, validated with `sshd -t/-T`, displayed on a real SSH login and removed again | Proxy clients do not display an SSH banner; no third-party SSH app was driven |
 | ORB-009 | DNS verification after a domain change | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7 | `domain set` and `domain check` resolve the name and distinguish match, mismatch and unresolved | A real public DNS change/propagation was not performed |
-| ORB-010 | Installer, OS preflight, dependency checks and the domain prompt | `IMPLEMENTED AND VERIFIED` | 7 | End-to-end on Ubuntu 22.04.5 and 24.04.5 filesystems; preflight, install, schema, launcher and upgrade verified | None for filesystem install; booted timers are ORB-004/ORB-005 |
+| ORB-010 | Installer, OS preflight, dependency checks and the domain prompt | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7, extended in 8 | The core tree was installed end to end on Ubuntu 22.04.5 and 24.04.5 filesystems; preflight, install, schema, launcher and upgrade verified. The one-command component path (`deizzen setup`) is covered by tests and a temporary-root run, but has not been executed on a booted Ubuntu host | A clean booted Ubuntu run of the full installer (Xray + relay + timers) remains; booted timers are ORB-004/ORB-005 |
 | ORB-011 | Backup and restore with integrity checks | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7 | Create/list/verify/restore on Ubuntu 22.04.5/24.04.5 and in tests; manifest, checksums, safety copy, rollback and migration | No built-in encryption or off-host copy; a clean-host disaster restore was not performed |
 | ORB-012 | Administrator authentication, roles and permissions | `IMPLEMENTED AND VERIFIED` | 7 | Backend role checks, scrypt hashes, eight-hour root-only sessions, audited login; viewer refusal and bootstrap exercised on Ubuntu 22.04.5/24.04.5 trees | Sessions identify the OS actor; no MFA or sudoers split |
 | ORB-013 | Proxy session monitoring, forced disconnect and proxy connection limits | `PARTIALLY IMPLEMENTED` | 5 | Real proxy sessions observed and one identity disconnected with unrelated clients untouched (done); per-account connection limit still unsupported | Xray exposes online counts/IPs but no per-account simultaneous-connection limit; a shared source address cannot be disconnected safely |
 | ORB-014 | Nginx integration: managed sites, reverse proxy and safe reload | `IMPLEMENTED AND VERIFIED` | 4, implemented in 8 | Real Nginx on booted Ubuntu 22.04.5/24.04.3: `nginx -t`/`-T`, `systemctl reload nginx`, `/` 404, `/orbit` 400 without Upgrade, a real SSH login through Nginx -> relay -> sshd, and the same after reboot | None for the managed-site scope; ACME is ORB-015 |
-| ORB-015 | TLS certificate lifecycle: issue, renew, validate, deploy, verify, roll back | `PARTIALLY IMPLEMENTED` | 4, implemented in 8 | Certificate dates, key match and chain are read with `openssl`; the managed Nginx site deploys a supplied certificate and refuses an expired or mismatched one | No ACME issuance/renewal is performed; the operator supplies and renews the certificate |
-| ORB-016 | Port conflict detection and safe port changes | `IMPLEMENTED AND VERIFIED` | 7, relay/SSH in 8 | `relay set-port` checks/rewrites/verifies with rollback; `ssh-port set` backs up, validates with `sshd -t`, reloads, verifies the new banner and old-port closure, and restores on failure. Changed 22 -> 2200 on booted Ubuntu 22.04/24.04; an existing SSH session survived a 2222 -> 2223 change on a real sshd. A host using `ssh.socket` is refused with instructions because the socket unit owns the port | External firewall/NAT is not verifiable by DEIZZEN |
+| ORB-015 | TLS certificate lifecycle: issue, renew, validate, deploy, verify, roll back | `PARTIALLY IMPLEMENTED` | 4, implemented in 8 | Certificate dates, key match and chain are read with `openssl`; the managed Nginx site deploys a supplied certificate and refuses an expired or mismatched one. `tls issue`/`tls renew` drive certbot, with either a webroot or the standalone HTTP-01 challenge, and validate before deployment. `deizzen setup` publishes the pair where the managed Xray group can read it | No live public-CA issuance/renewal run; renewal is not yet driven by a DEIZZEN timer |
+| ORB-016 | Port conflict detection and safe port changes | `IMPLEMENTED AND VERIFIED` | 7, relay/SSH in 8 | `relay set-port` checks/rewrites/verifies with rollback; `ssh-port set` backs up, validates with `sshd -t`, reloads, verifies the new banner and old-port closure, and restores on failure. Changed 22 -> 2200 on booted Ubuntu 22.04/24.04; an existing SSH session survived a 2222 -> 2223 change on a real sshd. A main-port change on a host using `ssh.socket` is refused with instructions because the socket unit owns it; the relay's separate loopback listener is added through a managed `ssh.socket` drop-in (simulated tests only, no booted socket host yet) | External firewall/NAT is not verifiable by DEIZZEN |
 | ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | `BLOCKED` | 6 | Define the protocol, authentication, client and accounting first; then a real protocol test | Scope and protocol definitions are unconfirmed; do not add menu-only code |
 | ORB-018 | Update management | `PARTIALLY IMPLEMENTED` | 6 | The versioned-venv upgrade and database safety copy exist; a real version-to-version update, health gate and rollback are still missing | No staged update/rollback workflow exists |
 | ORB-019 | Scheduled expiry and health runs | `IMPLEMENTED AND VERIFIED` | 7/8 | Expiry timer installed, survived reboot and recorded a `source=timer` sweep; the health timer fired automatically on booted Ubuntu 22.04.5/24.04.3, recorded a `health`/`timer`/`success` row, and fired again after reboot (1 -> 2) | None for the timer; the health checks are read-only diagnostics |
@@ -123,6 +123,54 @@ The release-gate run did **not** test a third-party HTTP Custom/Android client, 
 ACME issuance/renewal, an encrypted or off-host backup, a clean-host disaster
 recovery that recreates Linux users/Xray clients, or an external firewall/NAT.
 Those gaps are recorded below and in [`VERIFICATION.md`](VERIFICATION.md).
+
+## Production integration update (2026-12-18)
+
+This follow-up did not create a new phase or change the status vocabulary. It
+added an explicit setup path for a host that already runs OpenLiteSpeed,
+CyberPanel and X-UI:
+
+| ID | What changed | Evidence / remaining gap |
+| --- | --- | --- |
+| ORB-001 | `deizzen provision xray` installs a checksum-verified binary and hardened unit; `xray setup` can then create the managed inbounds | Unit tests for digest mismatch, ambiguous archive, failed binary, unit conflict, restore and API-only configuration. A third-party client and the owner's VPS remain untested |
+| ORB-006 | The same installer removes the "binary/config/unit missing" blocker before the lifecycle starts | Lifecycle code is unchanged; a real provisioned engine has not been driven by a third-party client |
+| ORB-007 | `deizzen ssh-port ws-add/ws-remove` creates only the dedicated loopback listener; `relay install` now refuses a target that is not listening | Simulated sshd validation/rollback; real relay still needs the owner's host and an HTTP Custom client |
+| ORB-010 | At that point the installer did not install Xray/Nginx; the separate `provision` workflow was the explicit setup path and showed conflicts before changes (superseded by the one-command setup follow-up below) | `provision plan` tests; build/install on Ubuntu is unchanged |
+| ORB-015 | `deizzen provision tls` discovers Let's Encrypt/acme.sh/DEIZZEN pairs, validates them and updates managed Xray inbounds; ACME issuance/renewal was still absent in this phase (a certbot wrapper was added in the later follow-up) | Certificate tests with a supplied reading; no ACME run |
+| ORB-016 | The dedicated SSH-WS listener is added with `sshd -t`, reload, both-listener verification and rollback, without changing the direct SSH port | New simulated tests; a live second-listener change remains to be repeated on the owner's host |
+| ORB-014 / ORB-003 | No change to the managed Nginx site or sample-time quota enforcement | Existing limitations remain |
+
+The production setup guide is [`PRODUCTION_SETUP.md`](PRODUCTION_SETUP.md). It
+does not claim that the owner's Contabo VPS, DNS, firewall or CyberPanel reverse
+proxy was modified.
+
+## Production repair update (2026-12-18)
+
+This update added a one-command pinned Xray download, live inbound activation
+through `adi`, per-protocol `--port`, distinct proxy defaults, and listener
+evidence in the dashboard and `xray status`. It also fixed case-preserving
+usernames and the single visible password prompt in account creation. It does
+**not** close ORB-001, ORB-006 or ORB-016: the owner's VPS, the systemd unit and a
+third-party client were not available. The new evidence is in
+[`VERIFICATION.md`](VERIFICATION.md#production-repair-update-2026-12-18).
+
+| ID | What changed | Evidence | Status unchanged because |
+| --- | --- | --- | --- |
+| ORB-001 | Pinned download and live inbound activation; default proxy ports no longer collide | Real Xray 26.11.9 `adi`/`lsi`/stats check on high ports; `tests/test_xray_install.py`, `tests/test_xray_setup.py` | Third-party client, shared-address disconnect and booted systemd engine remain |
+| ORB-006 | `xray setup` now activates the live engine and rolls back a failed listener | Real adi check; command-level rollback tests | No third-party client connection was made |
+| ORB-007 | The relay now accepts the `CONNECT host:port` payload as well as the WebSocket path; the CONNECT target is validated but never dialled | Real OpenSSH login through the CONNECT tunnel to a real sshd | A third-party HTTP Custom/Injector app was still not driven |
+| ORB-016 | `xray setup --port` moves one inbound and refuses a used port; `relay set-port` can establish the first public port instead of requiring an existing one | Unit tests plus real listener check | CyberPanel/OpenLiteSpeed/NAT routing was not touched |
+
+## Client configuration and ACME follow-up (2026-12-18)
+
+This follow-up added two production-facing pieces without changing the Phase 1-8
+account, Xray, relay or timer behaviour.
+
+| ID | What changed | Evidence / remaining gap |
+| --- | --- | --- |
+| ORB-006 | A proxy receipt now embeds a complete Xray/v2ray client JSON, and `deizzen client-config <user> --protocol <p> --output <path>` writes the same document as a 0600 file. Trojan uses the protocol's `servers` block (password, port, SNI, transport, path); VLESS/VMess use `vnext` with the UUID. The viewer role is denied `secret:read`. | Unit tests parse the JSON for all three protocols, check the WS/TLS fields, the Trojan password, mode 0600, symlink/overwrite refusal and the audit row. No third-party client imported it |
+| ORB-015 | `deizzen tls issue --email ... --webroot ...` and `deizzen tls renew` drive the host's certbot webroot challenge, then validate and deploy the pair. `--staging` never deploys an untrusted certificate; a missing certbot or invalid email/services fail before any host change. (The standalone challenge was added in the later follow-up.) | Simulated command tests only; no public CA, DNS-01 or live HTTP-01 challenge was run. ORB-015 stays partial |
+| ORB-010 | The installer completion report now prints the effective primary domain, including the preserved domain on an upgrade, instead of only the config path. | `tests/test_installer.py` asserts both a fresh install and an upgrade; the domain prompt itself was already present |
 
 ## ORB-001 - Trojan, VLESS and VMess bandwidth accounting
 
@@ -447,12 +495,12 @@ items above do not become the only visible backlog.
 | ORB-007 | SSH-WebSocket relay and the Nginx/HTTP Custom payload verification | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, implemented in 8 | Relay and real SSH login through it are proven on booted Ubuntu, including after reboot; a real HTTP Custom client remains, and both payloads stay reference-only until that test passes |
 | ORB-008 | Welcome message management with preview, apply and per-client support notes | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 5, implemented in 8 | Managed banner applied and displayed on a real SSH login; proxy clients cannot show it, and no third-party SSH app was driven |
 | ORB-009 | DNS check after a domain change (does the domain resolve to this host?) | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7 | Resolving, matching and mismatch reporting are implemented; a real public DNS change is still the verification step |
-| ORB-010 | Installer with OS preflight, dependency checks and the domain prompt | `IMPLEMENTED AND VERIFIED` | 7 | Installed end to end on Ubuntu 22.04.5 and 24.04.5 filesystems; no remaining filesystem step |
+| ORB-010 | Installer with OS preflight, dependency checks, free-port selection and the domain prompt | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7, extended in 8 | Core tree installed end to end on Ubuntu 22.04.5 and 24.04.5 filesystems. The full one-command path (packages + Xray + relay + timers) is covered by tests and a temporary-root install; run it on a clean booted Ubuntu before closing |
 | ORB-011 | Backup and restore with manifest, checksum, safe restore and rollback | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7 | Archive, verify, safety copy and rollback restore are done; add archive encryption/off-host copy and a clean-host disaster rehearsal |
 | ORB-012 | Administrator authentication, roles and backend permissions | `IMPLEMENTED AND VERIFIED` | 7 | Backend roles, sessions and audit are proven; optional MFA or a sudoers split would be a new requirement, not a gap in this one |
 | ORB-013 | Proxy session monitoring, forced disconnect and per-account proxy connection limits | `PARTIALLY IMPLEMENTED` | 5 | Real sessions are read and a unique-address identity is disconnected; a shared address is refused. A per-account connection limit is still unsupported by the selected Xray API |
 | ORB-014 | Nginx integration and safe reload | `IMPLEMENTED AND VERIFIED` | 4, implemented in 8 | Real Nginx accepted and included the site, `/` was 404, `/orbit` refused a plain GET, a real SSH login passed through, `systemctl reload nginx` ran on booted Ubuntu, and the service survived reboot |
-| ORB-015 | TLS certificate lifecycle | `PARTIALLY IMPLEMENTED` | 4, implemented in 8 | Dates, key match, chain and deployment are implemented; ACME issuance/renewal is still external |
+| ORB-015 | TLS certificate lifecycle | `PARTIALLY IMPLEMENTED` | 4, implemented in 8 | Dates, key match, chain and deployment are implemented; `tls issue`/`tls renew` wrap certbot's webroot or standalone challenge and `setup` publishes the engine-readable copy. No live public-CA run or DEIZZEN renewal timer yet |
 | ORB-016 | Port conflict detection and safe port changes | `IMPLEMENTED AND VERIFIED` | 7, relay/SSH in 8 | Relay and SSH port changes both check the target, back up, validate, reload, verify the listener/banner and roll back; 22 -> 2200 was run on booted Ubuntu, and an existing SSH session survived a real reload. Socket-activated hosts are refused with clear instructions |
 | ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | `BLOCKED` | 6 | Agree the protocol, authentication and scope first; do not add a menu entry without a real service behind it |
 | ORB-018 | Update management | `PARTIALLY IMPLEMENTED` | 7 | The versioned-venv upgrade and database safety copy exist; a real version-to-version update, health gate and rollback are still missing |
@@ -463,11 +511,57 @@ items above do not become the only visible backlog.
 It does not install a protocol engine, create a systemd unit, or mark a phase
 complete. It records the work and the evidence that will be required. The current
 implementation is the Phase 8 state described in
-[`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md). ORB-002, ORB-004, ORB-005, ORB-010,
+[`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md). ORB-002, ORB-004, ORB-005,
 ORB-012, ORB-014, ORB-016 and ORB-019 are closed on the evidence named above.
+ORB-010's core installer is proven, but the new full component path still needs a
+clean booted Ubuntu run.
 ORB-001 and ORB-006 now have booted Ubuntu Xray evidence but stay open until a
 third-party client is tested. ORB-007 is implemented and exercised with a real
 SSH client through Nginx and the relay but still needs a real HTTP Custom/HTTP
 Injector run. ORB-011 still lacks encryption/off-host copy and host
-reconstruction; ORB-015 still lacks ACME issuance/renewal; ORB-017 remains
+reconstruction; ORB-015 has a certbot wrapper but no live CA run; ORB-017 remains
 blocked on scope definitions.
+
+## One-command setup follow-up (2026-12-18)
+
+This follow-up made `scripts/install.sh` a complete first-run path: it installs
+the distribution packages by default, chooses free ports from real listeners,
+asks for the domain, and calls `deizzen setup --xray --relay --schedule`.
+`deizzen setup` installs the pinned Xray engine, publishes the certificate pair
+for the unprivileged engine, creates the inbounds, adds the relay listener and
+installs the timers, in dependency order. A failed component is reported and
+does not hide the others.
+
+| ID | What changed | Evidence / remaining gap |
+| --- | --- | --- |
+| ORB-010 | Installer is now the one-command path for the optional components as well as the core tree; it no longer needs PyYAML before the venv exists; it selects free ports and reports DNS, internet and firewall state | `tests/test_installer.py`, `tests/test_bootstrap.py`; a real temporary-root install built the venv, config, database and launcher and rendered the dashboard. A fresh booted Ubuntu run of the new full path was not available in this container, so the previous Ubuntu tree evidence remains the core OS proof; the status is therefore `IMPLEMENTED BUT NOT FULLY VERIFIED` for the full path |
+| ORB-015 | `--acme-standalone` was added to `tls issue`; `deizzen setup --acme-email` uses it (or a supplied webroot), then publishes the key into `/etc/deizzen/tls` with group read for `deizzen-xray`; `tls renew` republishes when the configured paths are in that store | `tests/test_acme.py` and `tests/test_certificates.py` cover the standalone argv, busy-port refusal, publication modes and the engine group. No public CA was contacted |
+| ORB-001 / ORB-006 / ORB-007 | The setup path uses the existing Xray, relay and lifecycle commands; it does not change their accounting or termination rules | The real Xray 26.11.9 download/configuration run is recorded in `VERIFICATION.md`; a third-party client and the booted systemd unit remain outstanding |
+| ORB-003 | Unchanged: enforcement is still at sample time | No new overshoot claim |
+
+## Final Nginx and CI correction (2026-12-18)
+
+This pass corrected the three CI test failures without changing any requirement
+status.
+
+| ID | What changed | Evidence / remaining gap |
+| --- | --- | --- |
+| ORB-010 | This CI correction did not change installer behaviour. The CI workflow now installs Nginx before pytest, and the current-tree temporary-root install was repeated with a real venv and pip | 1011 tests pass on Python 3.10.22/3.12.16 with Nginx 1.30.7; temporary-root install reached schema 8, saved the domain and selected ports, and `installer verify` returned 4/4 PASS. The status stays `IMPLEMENTED BUT NOT FULLY VERIFIED` because the full package + Xray + relay + timer path was not run on a booted Ubuntu 22.04/24.04 host |
+| ORB-014 | `deizzen nginx status` now reports a missing Nginx binary as an unavailable configuration instead of exiting with only the backend error; `apply` still refuses to claim success | All eight tests in `tests/test_nginx.py` pass: three exercise real Nginx (site acceptance, include check, rollback), one simulates the missing binary, and four cover rendering/TLS without Nginx. ORB-014 remains `IMPLEMENTED AND VERIFIED` for the managed-site scope |
+| Others | No status change | ORB-001/003/006/007/008/009/011/013/015/018 keep their recorded gaps; ORB-002/004/005/012/016/019 remain verified; ORB-017 remains blocked |
+
+GitHub Actions was not observable from the sandbox, so this section does not
+claim that CI is green. It records that the workflow now supplies the binary the
+tests require and that the suite passes locally on both supported Pythons.
+
+## Installation repair (2026-12-18)
+
+The preceding follow-up reported four fixes found by a booted Ubuntu install,
+but that working tree was never committed: the repository at `320b661` still had
+all four defects. They were re-implemented with regression tests; no requirement
+status was changed.
+
+| ID | What changed | Evidence / remaining gap |
+| --- | --- | --- |
+| ORB-010 | The venv and pip steps now carry a 900-second command deadline instead of the 60-second default; `deizzen setup --relay` installs the relay unit instead of calling `set-port` with the port it already has; a receipt with no active `Port` line asks `sshd -T` for the effective port | `tests/test_run.py`, `tests/test_installer.py`, `tests/test_bootstrap.py`, `tests/test_commands.py`; a real `sshd -T` on a comment-only config reported `port 22`. The full one-command install on a booted Ubuntu host is still unverified, so ORB-010 stays `IMPLEMENTED BUT NOT FULLY VERIFIED` |
+| ORB-016 | On a socket-activated host the relay's loopback listener is written to a managed `ssh.socket.d/99-deizzen-ssh-ws.conf` drop-in and verified after the restart; the main SSH port still refuses socket activation. A failed restart restores the previous drop-in | `tests/test_ssh_port.py` covers add/remove, an unmanaged file, a busy port and rollback; `systemd-analyze verify` accepted the drop-in shape on systemd 252. No booted `ssh.socket` guest was available, so the socket path remains simulated |

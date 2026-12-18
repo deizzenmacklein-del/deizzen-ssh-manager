@@ -22,7 +22,10 @@ from deizzen.validation import (
 
 
 class TestUsername:
-    @pytest.mark.parametrize("name", ["alice", "bob_2", "user-01", "_svc", "a"])
+    @pytest.mark.parametrize(
+        "name",
+        ["alice", "bob_2", "user-01", "_svc", "a", "Home", "Deizzen", "DEIZZEN", "HomeUser"],
+    )
     def test_accepts_valid_names(self, name: str) -> None:
         assert validate_username(name) == name
 
@@ -30,14 +33,15 @@ class TestUsername:
         "name",
         [
             "",
-            "Alice",
             "1alice",
             "alice!",
             "alice bob",
             "a" * 33,
             "root",
-            "deizzen",
+            "Root",
             "www-data",
+            "deizzen",
+            "orbit",
             "-alice",
         ],
     )
@@ -45,9 +49,11 @@ class TestUsername:
         with pytest.raises(ValidationError):
             validate_username(name)
 
-    def test_uppercase_is_rejected_with_an_explanation(self) -> None:
-        with pytest.raises(ValidationError, match="lowercase"):
-            validate_username("Alice")
+    def test_preserves_the_exact_case_the_administrator_entered(self) -> None:
+        assert validate_username("Home") == "Home"
+        assert validate_username("HomeUser") == "HomeUser"
+        assert validate_username("homeuser") == "homeuser"
+        assert validate_username("DEIZZEN-USER") == "DEIZZEN-USER"
 
 
 class TestPassword:

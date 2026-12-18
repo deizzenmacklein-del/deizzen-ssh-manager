@@ -27,9 +27,11 @@ from .commands import (
     activate_ssh_account,
     add_admin,
     backup_entry,
+    certificate_discovery_text,
     change_admin_password,
     change_ssh_password,
     collect_usage,
+    configure_certificate,
     create_backup,
     create_proxy_account,
     create_ssh_account,
@@ -41,6 +43,7 @@ from .commands import (
     disconnect_proxy_account,
     domain_set,
     domain_show,
+    integration_plan_text,
     list_admins,
     list_backups,
     login,
@@ -49,6 +52,8 @@ from .commands import (
     nginx_remove,
     nginx_status_text,
     prompt_password,
+    provision_xray_download,
+    provision_xray_engine,
     proxy_connection_info,
     relay_install,
     relay_remove,
@@ -72,6 +77,9 @@ from .commands import (
     set_connection_limit,
     ssh_port_status_text,
     ssh_set_port,
+    ssh_ws_listener_add,
+    ssh_ws_listener_remove,
+    ssh_ws_listener_status_text,
     suspend_proxy_account,
     suspend_ssh_account,
     tls_status_text,
@@ -81,13 +89,16 @@ from .commands import (
     welcome_preview,
     welcome_set,
     welcome_status_text,
+    xray_setup,
+    xray_uninstall,
+    xray_verify,
 )
-from .errors import DeizzenError
+from .errors import DeizzenError, ValidationError
 from .models import Account, AccountStatus, Protocol
 from .protocols import ProtocolKey
 from .validation import validate_username
 
-PROMPT = "\n-> Select option: "
+PROMPT = "\n➜ Select option: "
 DEFAULT_WIDTH = console.DEFAULT_WIDTH
 
 
@@ -126,18 +137,62 @@ class InteractiveMenu:
     def show_menu(
         self, title: str, options: tuple[navigation.MenuOption, ...], count: int = 1
     ) -> None:
+        labels = []
+        for option in options:
+            label = option.render()
+            if option.action == "back":
+                label = label.replace("[B]", "[B] ←", 1)
+            labels.append(label)
         content = console.columns(
-            navigation.labels(options), theme=self.theme, width=self.width - 4, count=count
+            tuple(labels), theme=self.theme, width=self.width - 4, count=count
         )
         self.say("\n".join(console.boxed(title, content, self.theme, self.width)))
 
     def show_more_actions(self) -> None:
+        self.context.refresh_time()
+        clock = self.context.now.astimezone(self.context.config.tz).strftime("%H:%M:%S")
+        self.say(
+            "\n".join(
+                console.banner(
+                    "DEIZZEN ORBIT",
+                    "MORE ACTIONS",
+                    "Online",
+                    self.theme,
+                    self.width,
+                    left=f"◷ {clock}",
+                )
+            )
+        )
         lines: list[str] = []
+        icons = {
+            "more.domain": "🌐",
+            "more.welcome": "💬",
+            "more.server": "⚙",
+            "more.protocols": "🧩",
+            "more.maintenance": "📅",
+            "more.logs": "📜",
+            "more.database": "🗄",
+            "backup": "💾",
+            "diagnostics": "🩺",
+            "version": "ℹ",
+            "more.admin": "👤",
+            "more.relay": "🔌",
+            "more.nginx": "🛡",
+            "more.sshport": "🔑",
+            "more.integration": "🚀",
+            "back": "←",
+        }
         for option in navigation.MORE_ACTIONS_MENU:
-            lines.append(self.theme.cyan(option.render()))
+            icon = icons.get(option.action, "•")
+            prefix = f"[{int(option.key):02d}]" if option.numbered else f"[{option.key}]"
+            label = option.render().replace(prefix, f"{prefix} {icon}", 1)
+            lines.append(self.theme.cyan(label))
             if option.hint:
-                lines.append("      " + self.theme.dim(option.hint))
-        self.say("\n".join(console.boxed("MORE ACTIONS", lines, self.theme, self.width)))
+                for piece in console.wrap(option.hint, max(16, self.width - 12)):
+                    lines.append("      " + self.theme.dim(piece))
+            elif option.action == "back":
+                lines.append("      " + self.theme.dim("Return to dashboard"))
+        self.say("\n".join(console.boxed("", lines, self.theme, self.width)))
 
     def error(self, exc: DeizzenError) -> None:
         self.say(self.theme.red(f"error: {exc}"))
@@ -177,6 +232,7 @@ class InteractiveMenu:
             "more.relay": self.relay_menu,
             "more.nginx": self.nginx_menu,
             "more.sshport": self.ssh_port_menu,
+            "more.integration": self.integration_menu,
         }
 
     def admin_actions(self) -> dict[str, Callable[[], object]]:
@@ -284,6 +340,9 @@ class InteractiveMenu:
             "relay.restart": self.restart_relay,
             "relay.port": self.change_relay_port,
             "relay.remove": self.remove_relay,
+            "relay.ws": self.show_ws_listener,
+            "relay.ws_add": self.add_ws_listener,
+            "relay.ws_remove": self.remove_ws_listener,
         }
 
     def relay_menu(self) -> None:
@@ -328,6 +387,85 @@ class InteractiveMenu:
 
     def show_tls(self) -> None:
         self.say(tls_status_text(self.context))
+
+    def integration_actions(self) -> dict[str, Callable[[], object]]:
+        return {
+            "integration.plan": self.show_integration_plan,
+            "integration.xray": self.install_xray,
+            "integration.xray_download": self.install_pinned_xray,
+            "integration.certificates": self.show_certificates,
+            "integration.tls": self.apply_certificate_paths,
+            "integration.verify": self.verify_xray,
+            "integration.xray_remove": self.remove_xray_unit,
+        }
+
+    def integration_menu(self) -> None:
+        self._submenu(
+            "PRODUCTION INTEGRATION", navigation.INTEGRATION_MENU, self.integration_actions()
+        )
+
+    def show_integration_plan(self) -> None:
+        self.say(integration_plan_text(self.context))
+
+    def install_xray(self) -> None:
+        self.say(integration_plan_text(self.context))
+        archive = _ask("Reviewed Xray release zip: ")
+        if not archive:
+            self.say("cancelled")
+            return
+        digest = _ask("SHA-256 of the zip: ")
+        if not digest:
+            self.say("cancelled")
+            return
+        if _ask("Install this binary and managed unit? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(provision_xray_engine(self.context, archive, digest))
+
+    def install_pinned_xray(self) -> None:
+        self.say(integration_plan_text(self.context))
+        version = _ask("Xray release (blank for the pinned release): ")
+        self.say(
+            "Only the official GitHub release archive is used and its SHA-256 is checked "
+            "before the binary is installed."
+        )
+        if _ask("Download and install this release? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(provision_xray_download(self.context, version=version))
+
+    def show_certificates(self) -> None:
+        self.say(certificate_discovery_text(self.context))
+
+    def apply_certificate_paths(self) -> None:
+        cert = _ask("Certificate/full chain PEM: ")
+        key = _ask("Private key PEM: ")
+        if not cert or not key:
+            self.say("cancelled")
+            return
+        service = _ask("Apply to both, nginx or xray? [both]: ") or "both"
+        restart = _ask("Restart the managed Xray unit now? [y/N]: ").lower() in {"y", "yes"}
+        self.context.refresh_time()
+        self.say(configure_certificate(self.context, cert, key, services=service, restart=restart))
+
+    def verify_xray(self) -> None:
+        report, failed = xray_verify(self.context)
+        self.say(report)
+        if failed:
+            self.say("One or more Xray checks failed; nothing was changed by this check.")
+
+    def remove_xray_unit(self) -> None:
+        self.say(
+            "This stops and removes only deizzen-xray.service. The binary, configuration, "
+            "accounts and usage rows are kept."
+        )
+        if _ask("Remove the managed Xray unit? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(xray_uninstall(self.context))
 
     def ssh_actions(self) -> dict[str, Callable[[], object]]:
         return {
@@ -448,6 +586,7 @@ class InteractiveMenu:
             "proxy.status": partial(self.show_protocol, ProtocolKey(protocol.value)),
             "proxy.sessions": partial(self.show_proxy_sessions, protocol),
             "proxy.disconnect": partial(self.disconnect_proxy_sessions, protocol),
+            "proxy.setup": partial(self.setup_proxy_inbound, protocol),
         }
 
     def protocol_menu(self, protocol: Protocol) -> None:
@@ -702,6 +841,37 @@ class InteractiveMenu:
         self.say(relay_set_port(self.context, port))
         self.say(relay_status_text(self.context))
 
+    def show_ws_listener(self) -> None:
+        self.say(ssh_ws_listener_status_text(self.context))
+
+    def add_ws_listener(self) -> None:
+        self.say(ssh_ws_listener_status_text(self.context))
+        port = _ask("Dedicated sshd listener port: ")
+        if not port:
+            self.say("cancelled")
+            return
+        self.say(
+            "DEIZZEN will add a second Port to sshd, validate it with 'sshd -t', reload "
+            "SSH and verify that both the direct and relay listeners answer. The direct "
+            "SSH port and its existing sessions are not changed."
+        )
+        if _ask("Add the relay listener? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(ssh_ws_listener_add(self.context, port))
+
+    def remove_ws_listener(self) -> None:
+        self.say(ssh_ws_listener_status_text(self.context))
+        if _ask("Remove the DEIZZEN-managed relay listener? [y/N]: ").lower() not in {
+            "y",
+            "yes",
+        }:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(ssh_ws_listener_remove(self.context))
+
     def remove_relay(self) -> None:
         self.say(
             "This stops and removes the DEIZZEN relay unit. Accounts, usage and the "
@@ -800,7 +970,10 @@ class InteractiveMenu:
         # Reject a bad username before asking for a password, so the operator is
         # not typing a secret for an account that cannot exist.
         validate_username(username)
-        password = prompt_password(username)
+        # The account password is shown once while it is typed: the administrator
+        # can see the value that will be sent, and a second confirmation would
+        # only ask for the same secret again.
+        password = prompt_password(username, confirm=False, visible=True)
         expiry = _ask("Expiry (days, e.g. 30, or YYYY-MM-DD): ")
         quota = _ask("Bandwidth quota (GB, or 0 for unlimited): ") or "unlimited"
         connections = _ask("Maximum simultaneous connections (blank or 0 for unlimited): ")
@@ -823,7 +996,7 @@ class InteractiveMenu:
         validate_username(username)
         password = None
         if protocol is Protocol.TROJAN:
-            password = prompt_password(username)
+            password = prompt_password(username, confirm=False, visible=True)
         expiry = _ask("Expiry (days, e.g. 30, or YYYY-MM-DD): ")
         quota = _ask("Bandwidth quota (GB, or 0 for unlimited): ") or "unlimited"
         notes = _ask("Note (optional): ")
@@ -839,6 +1012,21 @@ class InteractiveMenu:
                 notes=notes,
             )
         )
+
+    def setup_proxy_inbound(self, protocol: Protocol) -> None:
+        self.say(
+            f"DEIZZEN validates the {protocol.label} inbound with the engine before it is "
+            "activated. Existing clients are kept when a new listener is added."
+        )
+        value = _ask("Port (blank keeps the configured port): ")
+        port = None
+        if value:
+            try:
+                port = int(value)
+            except ValueError:
+                raise ValidationError("the port must be a number between 1 and 65535") from None
+        self.context.refresh_time()
+        self.say(xray_setup(self.context, protocol, port=port))
 
     def renew_proxy(self, protocol: Protocol) -> None:
         username = _ask("Username: ")
@@ -1020,7 +1208,11 @@ class InteractiveMenu:
     def change_password(self) -> None:
         username = _ask("Username: ")
         validate_username(username)
-        change_ssh_password(self.context, username, prompt_password(username))
+        change_ssh_password(
+            self.context,
+            username,
+            prompt_password(username, confirm=False, visible=True),
+        )
         self.say(f"{username}: password updated")
 
     def change_domain(self) -> None:

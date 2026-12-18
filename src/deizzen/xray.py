@@ -314,6 +314,10 @@ class XrayBackend(TypingProtocol):
 
     def remove_user(self, protocol: Protocol, email: str) -> None: ...
 
+    def add_inbound_live(self, protocol: Protocol) -> None: ...
+
+    def remove_inbound_live(self, protocol: Protocol) -> None: ...
+
     def user_exists(self, protocol: Protocol, email: str) -> bool: ...
 
 
@@ -459,6 +463,27 @@ class XrayEngine:
                 return client
         return None
 
+    def inbound_tls(self, protocol: Protocol) -> tuple[Path, Path] | None:
+        """The certificate/key pair a managed inbound actually uses, if any."""
+        raw = self._require_inbound(self.load(), protocol)
+        stream = raw.get("streamSettings")
+        if not isinstance(stream, dict) or str(stream.get("security", "")) != "tls":
+            return None
+        tls = stream.get("tlsSettings")
+        if not isinstance(tls, dict):
+            return None
+        certificates = tls.get("certificates")
+        if not isinstance(certificates, list) or not certificates:
+            return None
+        first = certificates[0]
+        if not isinstance(first, dict):
+            return None
+        cert = first.get("certificateFile")
+        key = first.get("keyFile")
+        if not isinstance(cert, str) or not isinstance(key, str) or not cert or not key:
+            return None
+        return Path(cert), Path(key)
+
     # -- validation and staging -------------------------------------------- #
 
     def validate_text(self, text: str) -> CommandResult:
@@ -508,8 +533,15 @@ class XrayEngine:
         raw["settings"]["clients"] = remaining
         return self._stage(document)
 
-    def stage_setup(self, protocol: Protocol) -> ConfigTransaction:
-        """Create the managed inbound (and the API plumbing) with explicit consent."""
+    def stage_setup(self, protocol: Protocol, port: int | None = None) -> ConfigTransaction:
+        """Create or repair the managed inbound (and the API plumbing).
+
+        ``port`` moves an existing managed inbound in the same validated
+        transaction. A port already used by another inbound is refused before
+        anything is written.
+        """
+        if port is not None and not 1 <= port <= 65535:
+            raise ValidationError("the inbound port must be between 1 and 65535")
         if self.config_file.exists():
             document = self.load()
         else:
@@ -517,13 +549,60 @@ class XrayEngine:
         self._ensure_api(document)
         raw = self._find_inbound(document, self.tag_for(protocol))
         if raw is None:
-            raw = self._new_inbound(protocol, document)
+            raw = self._new_inbound(protocol, document, port)
             document.setdefault("inbounds", []).append(raw)
-        elif str(raw.get("protocol", "")).lower() != protocol.value:
-            raise BackendError(
-                f"inbound '{self.tag_for(protocol)}' is {raw.get('protocol')!r}, "
-                f"not {protocol.value!r}"
-            )
+        else:
+            if str(raw.get("protocol", "")).lower() != protocol.value:
+                raise BackendError(
+                    f"inbound '{self.tag_for(protocol)}' is {raw.get('protocol')!r}, "
+                    f"not {protocol.value!r}"
+                )
+            if port is not None and raw.get("port") != port:
+                self._check_port_available(document, port, self.tag_for(protocol))
+                raw["port"] = port
+        return self._stage(document)
+
+    def stage_api(self) -> ConfigTransaction:
+        """Create the loopback API and statistics plumbing without an inbound.
+
+        Installers use this to write a valid first configuration before the
+        administrator chooses Trojan, VLESS or VMess. It is validated like any
+        other candidate and does not add a proxy listener.
+        """
+        if self.config_file.exists():
+            document = self.load()
+        else:
+            document = {"inbounds": [], "outbounds": [{"protocol": "freedom", "tag": "direct"}]}
+        self._ensure_api(document)
+        return self._stage(document)
+
+    def stage_set_tls(self, protocol: Protocol, cert: Path, key: Path) -> ConfigTransaction:
+        """Point one managed inbound at a certificate without changing its port."""
+        return self.stage_set_tls_many((protocol,), cert, key)
+
+    def stage_set_tls_many(
+        self, protocols: tuple[Protocol, ...], cert: Path, key: Path
+    ) -> ConfigTransaction:
+        """Point several managed inbounds at one certificate in a single transaction.
+
+        Staging each protocol separately would snapshot the same pre-change
+        document every time, so committing them in sequence would leave only the
+        last change. This method loads once, applies every change, and validates
+        the combined candidate before it can replace the live file.
+        """
+        document = self.load()
+        for protocol in protocols:
+            raw = self._require_inbound(document, protocol)
+            stream = raw.get("streamSettings")
+            if not isinstance(stream, dict):
+                stream = {}
+            tls = stream.get("tlsSettings")
+            if not isinstance(tls, dict):
+                tls = {}
+            tls["certificates"] = [{"certificateFile": str(cert), "keyFile": str(key)}]
+            stream["security"] = "tls"
+            stream["tlsSettings"] = tls
+            raw["streamSettings"] = stream
         return self._stage(document)
 
     def commit(self, transaction: ConfigTransaction) -> None:
@@ -532,7 +611,8 @@ class XrayEngine:
         try:
             if transaction.previous_text:
                 _atomic_write(transaction.backup_path, transaction.previous_text, mode=0o600)
-            _atomic_write(transaction.path, transaction.new_text, mode=0o600)
+            mode, uid, gid = _metadata_for(transaction.path)
+            _atomic_write(transaction.path, transaction.new_text, mode=mode, uid=uid, gid=gid)
         except OSError as exc:
             raise BackendError(f"cannot write the Xray configuration: {exc}") from exc
 
@@ -540,7 +620,10 @@ class XrayEngine:
         """Put the previous file back after a failed activation."""
         try:
             if transaction.previous_text:
-                _atomic_write(transaction.path, transaction.previous_text, mode=0o600)
+                mode, uid, gid = _metadata_for(transaction.path)
+                _atomic_write(
+                    transaction.path, transaction.previous_text, mode=mode, uid=uid, gid=gid
+                )
             else:
                 transaction.path.unlink(missing_ok=True)
         except OSError as exc:
@@ -671,6 +754,54 @@ class XrayEngine:
         if self.user_exists(protocol, email):
             raise VerificationError(f"Xray still reports the user {email} after removal")
 
+    def add_inbound_live(self, protocol: Protocol) -> None:
+        """Add the managed inbound to the running engine, without a restart.
+
+        Xray's HandlerService supports ``adi``, so a new listener can go live
+        while every existing proxy client keeps its connection. The
+        configuration file was already written, so a later restart to the same
+        file is idempotent. The API is asked for the inbound list afterwards;
+        exit status 0 alone is not proof that the listener exists.
+        """
+        tag = self.tag_for(protocol)
+        raw = self._require_inbound(self.load(), protocol)
+        payload = self._temporary_json({"inbounds": [raw]})
+        try:
+            result = self._run_api("adi", "--server", self.api, str(payload))
+        finally:
+            payload.unlink(missing_ok=True)
+        if not result.ok:
+            raise BackendError(
+                f"Xray refused the new {protocol.value} inbound: "
+                f"{result.output() or 'xray api adi failed'}"
+            )
+        listing = self._run_api("lsi", "--server", self.api)
+        if not listing.ok:
+            raise VerificationError(
+                f"the {protocol.value} inbound was added but the engine would not list it: "
+                f"{listing.output() or 'xray api lsi failed'}"
+            )
+        try:
+            data = json.loads(listing.stdout or "{}")
+        except json.JSONDecodeError as exc:
+            raise VerificationError(f"cannot parse the Xray inbound list: {exc}") from exc
+        tags = {
+            str(item.get("tag", ""))
+            for item in (data.get("inbounds", []) if isinstance(data, dict) else [])
+            if isinstance(item, dict)
+        }
+        if tag not in tags:
+            raise VerificationError(f"Xray did not report the new {protocol.value} inbound {tag}")
+
+    def remove_inbound_live(self, protocol: Protocol) -> None:
+        """Best-effort removal of an inbound that was just added live."""
+        result = self._run_api("rmi", "--server", self.api, self.tag_for(protocol))
+        if not result.ok:
+            raise BackendError(
+                f"Xray refused to remove inbound {self.tag_for(protocol)}: "
+                f"{result.output() or 'xray api rmi failed'}"
+            )
+
     def user_exists(self, protocol: Protocol, email: str) -> bool:
         tag = self.tag_for(protocol)
         result = self._run_api("inbounduser", "--server", self.api, "-tag", tag, "-email", email)
@@ -766,14 +897,21 @@ class XrayEngine:
                 return client
         return None
 
-    def _new_inbound(self, protocol: Protocol, document: dict[str, Any]) -> dict[str, Any]:
-        port = self.port_for(protocol)
+    def _check_port_available(self, document: dict[str, Any], port: int, tag: str) -> None:
         for inbound in self.inbounds(document):
+            if inbound.get("tag") == tag:
+                continue
             if inbound.get("port") == port:
                 raise ValidationError(
                     f"port {port} is already used by inbound '{inbound.get('tag', '')}'; "
-                    f"choose another xray_{protocol.value}_port"
+                    f"choose another xray_{tag.rsplit('-', 1)[-1]}_port"
                 )
+
+    def _new_inbound(
+        self, protocol: Protocol, document: dict[str, Any], port: int | None = None
+    ) -> dict[str, Any]:
+        port = self.port_for(protocol) if port is None else port
+        self._check_port_available(document, port, self.tag_for(protocol))
         if protocol is Protocol.TROJAN and not (
             self._config.xray_tls_cert and self._config.xray_tls_key
         ):
@@ -900,7 +1038,23 @@ def _address_host(address: str) -> str:
     return host
 
 
-def _atomic_write(path: Path, text: str, mode: int) -> None:
+def _metadata_for(path: Path) -> tuple[int, int | None, int | None]:
+    """The mode and owner/group a replaced configuration must keep.
+
+    The managed unit runs as ``deizzen-xray`` and reads a root-owned,
+    group-readable configuration. A plain ``os.replace`` would create a new
+    root-owned 0600 inode and break the next engine start.
+    """
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        return 0o600, None, None
+    return status.st_mode & 0o777, status.st_uid, status.st_gid
+
+
+def _atomic_write(
+    path: Path, text: str, mode: int, uid: int | None = None, gid: int | None = None
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(dir=str(path.parent), prefix=".deizzen-", suffix=".tmp")
     try:
@@ -909,6 +1063,8 @@ def _atomic_write(path: Path, text: str, mode: int) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(name, mode)
+        if uid is not None and gid is not None:
+            os.chown(name, uid, gid)
         os.replace(name, path)
     except Exception:
         Path(name).unlink(missing_ok=True)

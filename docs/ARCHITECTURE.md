@@ -1,6 +1,6 @@
 # DEIZZEN architecture
 
-The current Phase 6 state implements the application foundation, the ORBIT
+The current 0.8.0 state implements the application foundation, the ORBIT
 console, real SSH account management, the full account receipt, PAM-enforced
 simultaneous login limits, measured per-account bandwidth and quota enforcement,
 SSH vs SSH-WebSocket transport accounting, genuine Trojan, VLESS and VMess
@@ -45,12 +45,15 @@ ssh_manager.py    xray.py (config, API, credential store)
       |                 |
 login_limits.py   relay.py / nginx.py / welcome.py (managed host units)
       |                 |
+integration.py (read-only)  xray_install.py / certificates.py (explicit setup)
+      |                 |
 accounts.py + audit.py + database.py
       |
 run.py (argv)     filesystem (atomic) + SQLite (WAL, foreign keys, migrations)
       |
 Linux host: useradd, usermod, chage, chpasswd, userdel
 sshd: dedicated listener, banner drop-in
+Existing panels: inspected, never modified (OpenLiteSpeed/CyberPanel/X-UI)
 Nginx: one managed site, validated before reload
 Xray engine: configuration, loopback HandlerService/StatsService
 ```
@@ -99,12 +102,17 @@ result instead of a guessed value:
 | `proxy_usage.py` | Xray counter deltas, engine-restart handling and per-protocol ledger |
 | `proxy_sessions.py` | Xray online map, session counts/addresses, shared-address guard and `ss -K` termination |
 | `login_limits.py` | PAM `maxlogins` detection and the managed limits file block |
-| `relay.py` | Restricted SSH-WebSocket listener, framing, unit generation and its install/restart/port lifecycle |
+| `relay.py` | Restricted SSH-WebSocket/CONNECT listener, framing, unit generation and its install/restart/port lifecycle |
 | `nginx.py` | One managed Nginx site, `nginx -t`/`-T` validation, TLS inspection and rollback |
+| `integration.py` | Read-only host inventory: components, listener owners, port conflicts and certificate discovery |
+| `xray_install.py` | Checksum-verified Xray binary install, service account and hardened unit with rollback |
+| `certificates.py` | Validate an existing certificate pair, save its paths and update managed Xray inbounds |
+| `acme.py` | Drive the host's certbot webroot or standalone HTTP-01 challenge for issuance/renewal, then validate and deploy the pair |
 | `welcome.py` | Managed SSH banner file/drop-in, `sshd -t`/`-T` validation and reload |
 | `expiry.py` | Timezone-aware expiry sweep |
 | `scheduler.py` | Systemd unit generation, timer installation, the sampling `flock` and `maintenance_runs` history |
-| `receipt.py` | Account receipts, quick connection field and payloads |
+| `receipt.py` | Account receipts, quick connection field, payloads and embedded client JSON |
+| `clientconfig.py` | Importable Xray/v2ray JSON built from the real inbound and credential |
 | `system_monitor.py` | Host measurements with explicit "unavailable" results |
 | `services.py` | systemd unit inspection |
 | `diagnostics.py` | Read-only health checks |
@@ -331,9 +339,11 @@ so no hand-edited PAM file was involved.
 /usr/local/bin/deizzen         launcher (scripts/deizzen-launcher.sh)
 ```
 
-`scripts/install.sh` and `deizzen.installer` install this layout. The optional
-`deizzen-ssh-ws.service` is a separate unit installed by `deizzen relay install`;
-Nginx configuration is optional and only written by `deizzen nginx apply`.
+`scripts/install.sh` and `deizzen.installer` install this layout. The wrapper
+then calls `deizzen setup` for the selected optional components: Xray, the
+certificate publication, the protocol inbounds, the `deizzen-ssh-ws.service`
+relay and the timers. Nginx configuration remains optional and is only written
+by `deizzen nginx apply`.
 
 ## Dashboard, protocols and measurement
 
@@ -424,7 +434,7 @@ the build.
 | Ubuntu 22.04 / 24.04 | official Ubuntu base images (22.04.5, 24.04.3): the then-current test suite (797 tests at the time; 864 now on the development host) on their own Python, `deizzen diagnose`, account lifecycle and PAM enforcement. Booted QEMU guests with systemd PID 1 also ran the collector/expiry/health timers, `Persistent` catch-up, a recorded failure and recovery, disable/re-enable/interval/removal, the relay, Nginx, Xray under systemd, a safe SSH port change, and a real reboot that preserved the SSH ledger, quota/expiry state and timers with no double count |
 | Per-account bandwidth and quota enforcement | a real Ubuntu 22.04.5 root filesystem with a real `sshd` and client: byte-exact attribution, an idempotent second sample, and a quota lock that removed the shell, locked the password, terminated the open sessions and refused the next login |
 | Xray integration | Xray 26.11.9 on the development host and under systemd on booted Ubuntu: validated setup, real clients, distinct StatsService counters, replay, engine restart, quota revocation, targeted session termination and the full lifecycle; see `docs/VERIFICATION.md` |
-| Client connection formats | proxy links exercised with an Xray client; the SSH-WebSocket relay exercised with a real OpenSSH client; no third-party HTTP Custom app. See `docs/CLIENT_COMPATIBILITY.md` |
+| Client connection formats | proxy links exercised with an Xray client; the SSH-WebSocket and CONNECT relay transports exercised with a real OpenSSH client; no third-party HTTP Custom app. See `docs/CLIENT_COMPATIBILITY.md` |
 | Unit, integration and rendering tests | `pytest` (864 tests), on Python 3.10 and 3.12 |
 | Lint, format, strict typing | `ruff check`, `ruff format --check`, `mypy` |
 

@@ -10,9 +10,10 @@ The connection formats are descriptive, not a promise of client compatibility:
 * the ``host:port@user:password`` field is used by HTTP Custom and documented by
   its published setup guides, but DEIZZEN has not driven the Android app itself;
 * the payloads are the HTTP request a WebSocket relay expects. They only work
-  once the SSH-WebSocket relay is installed and running, which this release does
-  not do;
-* no importable ``.hc``/profile file is generated.
+  once the SSH-WebSocket relay is installed and running; that is a separate,
+  explicit administrator action;
+* an SSH receipt never generates an HTTP Custom ``.hc`` profile. A proxy receipt
+  includes an Xray/v2ray JSON client file, built from the real inbound.
 
 ``docs/CLIENT_COMPATIBILITY.md`` records exactly what was and was not verified.
 """
@@ -24,6 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from .clientconfig import render_client_config
 from .models import Account, Protocol
 from .timeutil import format_local, human_duration
 from .validation import format_bytes, password_warnings
@@ -42,6 +44,7 @@ class ReceiptContext:
     ssh_port: int | None
     ssh_ws_port: int | None = None
     payload_host: str | None = None
+    ssh_ws_path: str = "/"
     ssh_port_source: str = ""
     #: Whether the SSH-WebSocket relay service is running. ``None`` means the
     #: state could not be read, which is different from "not running".
@@ -288,7 +291,7 @@ def _append_payloads(
     lines.extend(["", "NGINX PAYLOAD"])
     lines.append(build_nginx_payload(context.payload_host, context.ssh_ws_port))
     lines.extend(["", "HTTP CUSTOM PAYLOAD"])
-    lines.append(build_http_custom_payload(context.payload_host))
+    lines.append(build_http_custom_payload(context.payload_host, context.ssh_ws_path))
     if context.ssh_ws_active is not True:
         lines.append("")
         _append_wrapped(
@@ -388,6 +391,16 @@ def build_proxy_receipt(
     lines.extend(["", "CLIENT FIELDS"])
     for label, value in _client_fields(protocol, credential, inbound, host).items():
         lines.append(f"{label}: {value}")
+
+    lines.extend(["", "CLIENT CONFIGURATION (JSON)"])
+    _append_wrapped(
+        lines,
+        "A complete Xray/v2ray client file with a local SOCKS inbound on 127.0.0.1:10808. "
+        "It contains the account secret, so store it as an administrator-only file.",
+        "  ",
+    )
+    config = render_client_config(protocol, credential, inbound, host, account.username)
+    lines.extend(config.splitlines())
 
     lines.extend(["", "COMPATIBILITY"])
     _append_wrapped(

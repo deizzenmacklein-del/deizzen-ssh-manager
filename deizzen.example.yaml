@@ -47,8 +47,9 @@
 
 # Local sshd port that the relay forwards to. When set, DEIZZEN separates
 # SSH-WebSocket bytes from direct SSH by the port sshd accepted the login on.
-# The relay must use this listener; setting it alone does not create the relay.
-# Bind it to loopback only, otherwise it is a second public SSH entrance.
+# Create it with 'deizzen ssh-port ws-add 10022 --yes'; the relay refuses to
+# start until that target is listening. Bind it to loopback only, otherwise it
+# is a second public SSH entrance.
 # ssh_ws_listener_port: 10022
 
 # Timezone used for displayed dates and expiry boundaries (UTC by default).
@@ -101,18 +102,22 @@
 # the expiry boundary.
 # maintenance_time: "00:15"
 
-# Xray integration. DEIZZEN does not install Xray; it manages accounts in an
-# engine that is already installed. The API address must stay on loopback.
+# Xray integration. Install the pinned release with
+# 'deizzen provision xray --download', or a reviewed archive with
+# 'deizzen provision xray --archive ... --sha256 ...'. DEIZZEN never downloads an
+# unpinned installer. The API address must stay on loopback.
 # xray_binary: /usr/local/bin/xray
 # xray_config: /usr/local/etc/xray/config.json
 # xray_unit: deizzen-xray
 # xray_api: 127.0.0.1:10085
 
 # Ports used when `deizzen xray setup <protocol>` creates a managed inbound.
-# Existing inbounds keep their own port; the dashboard reads the real one.
-# xray_trojan_port: 443
-# xray_vless_port: 443
-# xray_vmess_port: 443
+# Each managed inbound needs its own free TCP port; one listener cannot serve
+# two protocols. Existing inbounds keep their own port and the dashboard reads
+# the real one. Run 'deizzen provision plan' to see current owners/conflicts.
+# xray_trojan_port: 8443
+# xray_vless_port: 8444
+# xray_vmess_port: 8445
 
 # Tags of the inbounds DEIZZEN owns. Unrelated inbounds are left untouched.
 # xray_trojan_tag: deizzen-trojan

@@ -64,6 +64,7 @@ class FakeHost:
             "chage": self._chage,
             "userdel": self._userdel,
             "ss": self._ss,
+            "sshd": self._sshd,
             "kill": self._kill,
             "systemctl": self._systemctl,
         }
@@ -83,6 +84,11 @@ class FakeHost:
         )
 
     # -- command handlers -------------------------------------------------- #
+
+    def _sshd(self, command: Command) -> CommandResult:
+        if "-T" in command.argv:
+            return CommandResult(command=command, returncode=0, stdout="port 22\n")
+        return CommandResult(command=command, returncode=0)
 
     def _useradd(self, command: Command) -> CommandResult:
         argv = list(command.argv[1:])
@@ -273,13 +279,18 @@ def utmp_file(state_dir: Path) -> Path:
 
 @pytest.fixture
 def paths(state_dir: Path, utmp_file: Path) -> Paths:
+    ssh_dir = state_dir / "ssh"
+    ssh_dir.mkdir(parents=True, exist_ok=True)
+    sshd_config = ssh_dir / "sshd_config"
+    sshd_config.write_text("# managed by tests\n", encoding="utf-8")
     return Paths(
         config_file=state_dir / "deizzen.yaml",
         state_dir=state_dir,
         log_dir=state_dir / "log",
         utmp_file=utmp_file,
-        # Keep the credential store and units inside the test directory: a test
-        # must never read or write the real /etc/deizzen/secrets.
+        # Keep host files inside the test directory: a test must never read or
+        # write /etc/ssh, /etc/deizzen/secrets or the real systemd units.
+        sshd_config=sshd_config,
         secrets_dir=state_dir / "secrets",
         systemd_dir=state_dir / "systemd",
     )

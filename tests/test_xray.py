@@ -61,6 +61,8 @@ class FakeXrayRunner:
         self.fail_remove = False
         self.online_users: list[dict[str, object]] = []
         self.online_counts: dict[str, int] = {}
+        self.live_inbounds: list[dict[str, object]] = [{"tag": "api"}]
+        self.lsi_ok = True
 
     def run(self, command: Command) -> CommandResult:
         self.commands.append(command)
@@ -124,6 +126,25 @@ class FakeXrayRunner:
             email = args[-1]
             self.users.pop((tag, email), None)
             return CommandResult(command=command, returncode=0, stdout="removed")
+        if args[0] == "adi":
+            path = Path(args[-1])
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            self.live_inbounds.extend(payload.get("inbounds", []))
+            return CommandResult(command=command, returncode=0, stdout="adding")
+        if args[0] == "lsi":
+            if not self.lsi_ok:
+                return CommandResult(command=command, returncode=1, stderr="lsi failed")
+            return CommandResult(
+                command=command,
+                returncode=0,
+                stdout=json.dumps({"inbounds": self.live_inbounds}),
+            )
+        if args[0] == "rmi":
+            tag = args[-1]
+            self.live_inbounds = [
+                item for item in self.live_inbounds if str(item.get("tag", "")) != tag
+            ]
+            return CommandResult(command=command, returncode=0, stdout="removed")
         if args[0] == "inbounduser":
             tag = args[args.index("-tag") + 1]
             email = args[args.index("-email") + 1] if "-email" in args else ""
@@ -164,6 +185,50 @@ def test_setup_creates_the_api_policy_and_managed_inbound(
     assert inbound.clients == 0
 
 
+def test_stage_api_creates_a_valid_engine_without_a_proxy_inbound(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, _runner, _ = engine
+    transaction = xray.stage_api()
+    xray.commit(transaction)
+    document = json.loads(xray.config_file.read_text(encoding="utf-8"))
+    assert any(item["tag"] == "api" for item in document["inbounds"])
+    assert [item["protocol"] for item in document["inbounds"]] == ["dokodemo-door"]
+
+
+def test_stage_set_tls_updates_only_the_managed_inbound(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config], tmp_path: Path
+) -> None:
+    xray, _runner, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    cert = tmp_path / "fullchain.pem"
+    key = tmp_path / "privkey.pem"
+    xray.commit(xray.stage_set_tls(Protocol.VLESS, cert, key))
+    document = json.loads(xray.config_file.read_text(encoding="utf-8"))
+    inbound = next(item for item in document["inbounds"] if item["tag"] == "deizzen-vless")
+    tls = inbound["streamSettings"]["tlsSettings"]
+    assert tls["certificates"] == [{"certificateFile": str(cert), "keyFile": str(key)}]
+    assert xray.inbound_tls(Protocol.VLESS) == (cert, key)
+
+
+def test_stage_set_tls_many_updates_every_inbound_in_one_transaction(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config], tmp_path: Path
+) -> None:
+    xray, _runner, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    xray.commit(xray.stage_setup(Protocol.VMESS))
+    cert = tmp_path / "fullchain.pem"
+    key = tmp_path / "privkey.pem"
+    transaction = xray.stage_set_tls_many((Protocol.VLESS, Protocol.VMESS), cert, key)
+    xray.commit(transaction)
+    document = json.loads(xray.config_file.read_text(encoding="utf-8"))
+    for tag in ("deizzen-vless", "deizzen-vmess"):
+        inbound = next(item for item in document["inbounds"] if item["tag"] == tag)
+        assert inbound["streamSettings"]["tlsSettings"]["certificates"] == [
+            {"certificateFile": str(cert), "keyFile": str(key)}
+        ]
+
+
 def test_trojan_setup_requires_tls(tmp_path: Path) -> None:
     xray = XrayEngine(config_for(tmp_path), FakeXrayRunner())
     with pytest.raises(ValidationError, match="TLS"):
@@ -195,6 +260,20 @@ def test_a_validation_error_does_not_echo_a_credential(
         xray.stage_add_user(Protocol.VLESS, credential)
     assert VLESS_ID not in str(raised.value)
     assert "<redacted>" in str(raised.value)
+
+
+def test_commit_preserves_the_managed_config_mode_and_owner(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, _, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    os.chmod(xray.config_file, 0o640)
+    before = xray.config_file.stat()
+    credential = new_credential(Protocol.VLESS)
+    xray.commit(xray.stage_add_user(Protocol.VLESS, credential))
+    after = xray.config_file.stat()
+    assert after.st_mode & 0o777 == 0o640
+    assert (after.st_uid, after.st_gid) == (before.st_uid, before.st_gid)
 
 
 def test_commit_keeps_one_previous_configuration(
@@ -431,3 +510,38 @@ def test_online_state_requires_the_policy_flag(
     assert not reading.available
     assert "statsUserOnline" in reading.detail
     assert xray.online_count("orbit-vless-a") is None
+
+
+def test_a_new_inbound_can_be_added_to_the_running_engine(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, runner, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    xray.add_inbound_live(Protocol.VLESS)
+    assert any(item.get("tag") == "deizzen-vless" for item in runner.live_inbounds)
+    commands = [list(command.argv) for command in runner.commands]
+    assert any("adi" in command for command in commands)
+    assert any("lsi" in command for command in commands)
+
+
+def test_adding_an_inbound_live_fails_when_the_engine_does_not_list_it(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, runner, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    runner.lsi_ok = False
+    with pytest.raises(VerificationError, match="would not list"):
+        xray.add_inbound_live(Protocol.VLESS)
+
+
+def test_setup_can_move_an_existing_inbound_but_refuses_a_duplicate_port(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, _runner, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    xray.commit(xray.stage_setup(Protocol.VMESS))
+    moved = xray.stage_setup(Protocol.VLESS, port=10009)
+    xray.commit(moved)
+    assert xray.inbound(Protocol.VLESS).port == 10009
+    with pytest.raises(ValidationError, match="already used"):
+        xray.stage_setup(Protocol.VLESS, port=10002)

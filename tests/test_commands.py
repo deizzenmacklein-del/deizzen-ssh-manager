@@ -7,6 +7,7 @@ themselves with real provisioning against a fake machine, so behaviour such as
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -43,10 +44,14 @@ def context(
     (pam_dir / "sshd").write_text("session required pam_limits.so\n", encoding="utf-8")
     utmp_file = tmp_path / "utmp"
     utmp_file.touch()
+    sshd_config = tmp_path / "ssh" / "sshd_config"
+    sshd_config.parent.mkdir()
+    sshd_config.write_text("# managed by tests\n", encoding="utf-8")
     paths = Paths(
         config_file=config_file,
         state_dir=tmp_path / "state",
         log_dir=tmp_path / "log",
+        sshd_config=sshd_config,
         limits_file=tmp_path / "limits.d" / "deizzen.conf",
         pam_dir=pam_dir,
         utmp_file=utmp_file,
@@ -73,6 +78,7 @@ def context(
         clock=NOW,
         lookup=fake_host.lookup,
         proc_root=make_proc(tmp_path),
+        host_root=tmp_path,
     )
 
 
@@ -93,6 +99,15 @@ def add_process(context: commands.AppContext, pid: int, uid: int, name: str = "s
 
 def create(context: commands.AppContext, username: str = "alice") -> str:
     return commands.create_ssh_account(context, username, PASSWORD, "30d", "10G")
+
+
+def test_the_ssh_port_falls_back_to_the_daemon_when_the_config_has_none(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context.config = replace(context.config, ssh_port=None)
+    context.config.paths.sshd_config.write_text("#Port 22\n", encoding="utf-8")
+    monkeypatch.setattr("deizzen.ssh_manager.shutil.which", lambda name: "sshd")
+    assert commands.resolved_ssh_port(context) == (22, "sshd -T")
 
 
 def test_create_returns_a_receipt_with_server_details(context: commands.AppContext) -> None:
@@ -140,6 +155,19 @@ def test_account_detail_flags_a_missing_linux_account(
     create(context)
     del fake_host.users["alice"]
     assert "missing on this host" in commands.account_detail(context, "alice")
+
+
+def test_a_mixed_case_account_completes_the_lifecycle(
+    context: commands.AppContext, fake_host: FakeHost
+) -> None:
+    receipt = create(context, "HomeUser")
+    assert "Username: HomeUser" in receipt
+    assert "HomeUser" in fake_host.users
+    assert "homeuser" not in fake_host.users
+    assert commands.suspend_ssh_account(context, "HomeUser").status is AccountStatus.SUSPENDED
+    assert commands.activate_ssh_account(context, "HomeUser").status is AccountStatus.ACTIVE
+    commands.delete_ssh_account(context, "HomeUser")
+    assert "HomeUser" not in fake_host.users
 
 
 def test_suspend_and_activate_round_trip(context: commands.AppContext) -> None:

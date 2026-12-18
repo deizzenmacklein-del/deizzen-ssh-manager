@@ -11,10 +11,16 @@ The project is built in phases and this document only describes what exists.
 welcome banner, a relay port change and a guarded SSH port change with rollback.**
 Phase 7 had already added the installer, checksummed backups with restore, local
 administrator roles with backend authorization, a scheduled health run, DNS and
-port checks and `xray verify`. The release-gate run then exercised the relay,
-Nginx, Xray, health timer, SSH port change and a real reboot on booted Ubuntu
-22.04 and 24.04. ACME certificate issuance/renewal and encrypted or off-host
-backups are still not implemented.
+port checks and `xray verify`. A production-integration follow-up adds a
+read-only coexistence plan, a checksum-verified Xray binary/unit installer, a
+certificate discovery and hand-off path, and the dedicated loopback sshd
+listener the relay needs. The release-gate run exercised the relay, Nginx, Xray,
+health timer, SSH port change and a real reboot on booted Ubuntu 22.04 and
+24.04. This follow-up adds importable client configuration files, a certbot wrapper for
+webroot or standalone ACME issuance/renewal, and a one-command installer that
+selects free ports and configures the Xray engine, certificate, relay and timers
+through `deizzen setup`. Encrypted or off-host backups are still not
+implemented.
 [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) classifies every
 requirement of the master specification, and
 [`docs/OUTSTANDING_REQUIREMENTS.md`](docs/OUTSTANDING_REQUIREMENTS.md) tracks the
@@ -24,13 +30,17 @@ open work by ID so it cannot disappear between phases.
 
 **Console**
 
-* `deizzen status` (or `deizzen menu`) draws the DEIZZEN ORBIT dashboard: server
-  information, CPU/RAM/storage bars, network totals, a protocol and service
-  status table, and the main menu. Deep-navy console identity, cyan frames,
-  green values; colour is dropped automatically when the output is not a
-  terminal.
-* Twelve numbered main functions, `[L] MORE ACTIONS` for everything else, and
-  `B` to go back. No number is spent on navigation and no option is decorative.
+* `deizzen status` (or `deizzen menu`) draws the DEIZZEN ORBIT dashboard: a
+  clocked title bar, server information, CPU/RAM/storage usage tracks, network
+  totals, a protocol and service status table, the twelve-function main menu and
+  the footer. It uses the reference console's cyan Unicode frames, green live
+  values and solid-block usage bars; a wide emoji is counted as two terminal
+  columns so panels stay aligned. Colour is dropped automatically when the
+  output is not a terminal.
+* The same twelve numbered functions, `[L] MORE ACTIONS` with the existing
+  grouped entries and icons, and `B` to go back. No number is spent on
+  navigation; no menu was added, removed, renamed or reordered. `MORE ACTIONS`
+  is a full-screen view with a live clock, per-entry subtitles and a Back row.
 * Trojan, VLESS and VMess each have their own account menu with the same
   lifecycle operations as SSH.
 
@@ -54,15 +64,34 @@ open work by ID so it cannot disappear between phases.
   the candidate with `sshd -t`, reloads without terminating the current session,
   reads the new SSH banner, confirms the old port closed and restores everything
   on failure. The same action is under More Actions -> SSH SERVICE & PORT. A
-  host using `ssh.socket` is refused with instructions, because the socket unit
-  owns the port rather than `sshd_config`.
+  host using `ssh.socket` refuses a main-port change, because the socket unit
+  owns that listener; the relay's separate loopback listener is added through a
+  managed `ssh.socket` drop-in instead.
 
 **Xray proxy accounts**
 
-* `deizzen xray setup trojan|vless|vmess` explicitly creates a managed inbound
-  and the loopback API/stats plumbing in the Xray configuration. It validates
-  the candidate with `xray run -test`, keeps the previous file as a backup, and
-  never installs Xray. Trojan setup requires TLS certificate paths.
+* `deizzen provision plan` is a read-only inventory of SSH, OpenLiteSpeed,
+  CyberPanel, X-UI, Nginx, Xray, the relay, every listening port and the
+  certificate pairs already on the host. It explains a conflict and offers a
+  free port; it never stops or rebinds an existing service.
+* `deizzen provision xray --download` downloads the pinned official release,
+  verifies its SHA-256, then installs it. `deizzen provision xray --archive
+  <release.zip> --sha256 <digest>` remains the offline path for a reviewed
+  archive; any release other than the pinned one needs an administrator-supplied
+  digest. The installer creates a valid loopback-API configuration, a dedicated
+  `deizzen-xray` service account and a hardened `deizzen-xray.service` with only
+  `CAP_NET_BIND_SERVICE`. A failed configuration test restores the previous
+  binary. Replacing a binary while the unit is already installed prints a
+  restart warning instead of silently leaving the old process running. It never
+  uses an unpinned URL and never reuses X-UI's binary, configuration or unit.
+* `deizzen xray setup trojan|vless|vmess [--port <free-port>]` explicitly
+  creates or moves a managed inbound and the loopback API/stats plumbing. It
+  validates the candidate with `xray run -test`, keeps the previous file as a
+  backup, and refuses a port owned by another service. A new inbound is added to
+  the running engine through `adi`, so existing proxy clients are not
+  disconnected; a port change restarts the unit. The command verifies that the
+  port is really listening and rolls the configuration back on failure. Trojan
+  setup requires TLS paths.
 * `create trojan|vless|vmess` creates a genuine Xray client identity and adds it
   to the running engine through the HandlerService. The credential is written to
   a root-only file (`/etc/deizzen/secrets/xray`, mode 0600) and never to the
@@ -75,9 +104,13 @@ open work by ID so it cannot disappear between phases.
   `email`, stored in `xray_account_map` and generated once. Renewal keeps it; a
   new account never reuses it.
 * Connection receipts contain the server, port, transport, security, SNI/host
-  and path from the actual inbound, plus a VLESS/Trojan share link or a VMess
-  JSON link. A later `SHOW CLIENT CONFIGURATION` reads the root-only credential
-  again instead of pretending it can be guessed.
+  and path from the actual inbound, a VLESS/Trojan share link or a VMess JSON
+  link, and a complete Xray/v2ray client JSON file. The file has a local SOCKS
+  inbound and the real outbound settings, so it can be imported or started
+  directly. A later `SHOW CLIENT CONFIGURATION` reads the root-only credential
+  again instead of pretending it can be guessed. `deizzen client-config alice
+  --protocol trojan --output /secure/trojan.json` writes the same document as a
+  `0600` file; it refuses to overwrite or follow a symlink.
 
 **Bandwidth**
 
@@ -111,13 +144,20 @@ open work by ID so it cannot disappear between phases.
 
 **SSH-WebSocket relay**
 
-* `deizzen relay install` writes and enables `deizzen-ssh-ws.service`. The
-  process runs as a dynamic system user with only `CAP_NET_BIND_SERVICE`, not
-  root; it accepts one configured path, requires a real WebSocket handshake and
-  forwards binary frames only to the dedicated loopback sshd listener.
+* `deizzen ssh-port ws-add <port> --yes` adds a marked, dedicated `sshd`
+  listener for the relay, validates it with `sshd -t`, reloads SSH and verifies
+  both the direct and relay ports. `ws-remove` removes only that block.
+* `deizzen relay set-port <port>` writes the first public port, enables
+  `deizzen-ssh-ws.service` and verifies the listener; `relay install` updates an
+  already-configured unit. Both refuse to start when the relay target port is
+  not listening, so a relay that forwards nowhere is not reported as working.
+  The process runs as a dynamic system user with only `CAP_NET_BIND_SERVICE`,
+  not root. It accepts the configured WebSocket path and the `CONNECT host:port`
+  form; both forward only to the dedicated loopback sshd listener.
 * Every other HTTP request is rejected before sshd is contacted. The relay is
-  not a general proxy: the target comes from configuration, never from the
-  client, and there is no CONNECT, DNS lookup or redirect.
+  not a general proxy: the CONNECT target is validated but never dialled, and
+  the forwarding target always comes from configuration, never from the client.
+  There is no DNS lookup or redirect.
 * `relay status`, `restart`, `set-port` and `remove` are in the CLI and the
   More Actions relay submenu. `set-port` checks the new port, rewrites and
   restarts the unit, verifies the listener, then saves the setting; a failure
@@ -132,10 +172,18 @@ open work by ID so it cannot disappear between phases.
   and only then reloads. Only the configured WebSocket path is proxied; every
   other path returns 404. A failed check restores the previous site and symlink.
 * `deizzen tls status` reads certificate dates, subject, issuer, key match and
-  chain with `openssl`. An expired certificate or a certificate/key mismatch is
-  refused before it can be deployed. DEIZZEN does not issue or renew
-  certificates; use an ACME client and point `nginx_tls_cert`/`nginx_tls_key` at
-  the files.
+  chain with `openssl`. `deizzen provision tls` finds the usual Let's Encrypt,
+  acme.sh and DEIZZEN locations, or accepts an explicit pair, and refuses an
+  expired or mismatched pair. With `--cert/--key` it saves both the Nginx and
+  Xray paths and updates existing managed Xray inbounds.
+* `deizzen tls issue --email <address> --webroot <dir>` drives the host's
+  `certbot` with the HTTP-01 webroot or standalone challenge; `deizzen tls renew` renews one
+  named certificate. A successful pair goes through the same key-match, expiry
+  and chain checks before deployment. `--staging` uses an isolated
+  `/etc/letsencrypt-staging` tree, deliberately issues an untrusted test
+  certificate and does not deploy it. DEIZZEN does not bundle an
+  ACME client: if `certbot` is absent, the command says so and changes nothing.
+  No live CA issuance was performed in this environment.
 * `deizzen welcome set/preview/disable/clear` manages a static SSH login banner.
   It writes one marked `sshd_config.d` drop-in, validates with `sshd -t`, proves
   the effective banner with `sshd -T`, reloads SSH when present and rolls back
@@ -163,12 +211,14 @@ open work by ID so it cannot disappear between phases.
   not only in the menu. Failed logins and every privileged action are audited.
   With no administrator configured, the previous sudo-only model still applies
   until `admin add` creates the first owner.
-* `scripts/install.sh` supports Ubuntu 22.04 and 24.04, verifies the OS,
-  architecture, Python, venv, timezone data, commands, memory, disk and watched
-  ports, then creates the directories, virtual environment, launcher,
-  configuration and database. It never installs Xray, Nginx or a relay and never
-  overwrites an existing configuration. `--upgrade` takes a database safety
-  copy and keeps accounts, usage history and settings.
+* `scripts/install.sh` supports Ubuntu 22.04 and 24.04. It verifies the OS,
+  architecture, Python, venv, timezone data, commands, memory, disk, internet
+  access, host firewall and watched ports, then creates the directories, virtual
+  environment, launcher, configuration and database and calls `deizzen setup`
+  for the selected Xray/relay/timer components. The installer chooses free
+  ports from real listeners, asks for the domain once and never overwrites an
+  existing configuration. `--upgrade` takes a database safety copy and keeps
+  accounts, usage history and settings.
 
 **Scheduled automation**
 
@@ -224,21 +274,28 @@ open work by ID so it cannot disappear between phases.
   without it; the timer units are only installed by `deizzen schedule install`.
 * For the SSH-WebSocket relay: a dedicated local sshd listener
   (`ssh_ws_listener_port`, bound to loopback) and a free public relay port.
-  `deizzen relay install` does not change sshd; the listener must already exist.
+  `deizzen ssh-port ws-add <port> --yes` creates the listener; `relay install`
+  refuses to start when that target is not listening.
 * For the Nginx front end: Nginx installed and its `sites-enabled` directory
   included by `nginx.conf`; a certificate/key pair for port 443. DEIZZEN does
   not install Nginx or issue certificates.
-* For proxy protocols: an Xray binary and an existing configuration. DEIZZEN
-  does **not** install Xray, enable a service, or open a firewall port. The
-  engine must have a loopback API inbound with `StatsService` and
-  `HandlerService`; `deizzen xray setup` adds that plumbing explicitly.
+* For proxy protocols: a reviewed Xray release archive and its SHA-256, or an
+  existing managed engine. `deizzen provision xray` installs the binary and
+  unit; `deizzen xray setup` adds the loopback API, `StatsService` and
+  `HandlerService` explicitly. DEIZZEN never opens a firewall port and never
+  installs Xray without that command.
+* For ACME issuance/renewal: the distribution `certbot` package (the installer
+  adds it when `--acme-email` is used). With `--acme-standalone` Certbot must own
+  port 80 during issuance and renewal; ORBIT therefore selects 8080 for SSH-WS.
+  With `--acme-webroot` the existing web server keeps port 80. DEIZZEN never
+  takes a port that is already listening.
 
 ## Verification status
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest` (864 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.22 and 3.12.16; the 797-test Phase 7 suite also passed on Ubuntu 22.04.5 (3.10.12) and 24.04.3 (3.12.3). Release-gate relay, Nginx, Xray, timer and port checks ran on both booted guests, not the full suite inside them |
-| Installer | Ran end to end on official Ubuntu 22.04.5 and 24.04.5 root filesystems: preflight passed, venv built, the package installed, the launcher and config were written, schema 8 was created, `deizzen diagnose` ran, and a second `--upgrade` kept the configuration and database. The trees had no PID 1, so timers were not started |
+| Tests, lint, format, strict typing | `pytest` (1011 passed on Python 3.10.22 and 3.12.16 with Nginx 1.30.7 installed, so the Nginx configuration suite runs rather than being omitted), `ruff check`, `ruff format --check` and `mypy --strict` pass on both. CI installs Nginx before the tests. A previous full run on Python 3.10.22 and 3.12.16 was 978 passed; the 978-test run before this follow-up also covered Ubuntu 22.04.5 (3.10.12) and 24.04.3 (3.12.3) inside the guests. The new installer/bootstrap/TLS tests are simulated; a real pinned Xray download and `run -test` check are recorded in `docs/VERIFICATION.md`. No third-party app imported a generated client file |
+| Installer | Ran end to end on official Ubuntu 22.04.5 and 24.04.5 root filesystems in the Phase 7 verification: preflight passed, venv built, the package installed, the launcher and config were written, schema 8 was created, `deizzen diagnose` ran, and a second `--upgrade` kept the configuration and database. The current one-command component setup is covered by `tests/test_installer.py` and `tests/test_bootstrap.py`; the latest container had no Ubuntu/systemd host to boot |
 | Administrator roles | On those Ubuntu trees: the first owner bootstrapped the model, `login` created a `0600` session, `backup create` was refused without a session, a viewer was refused `backup:create` while account reads still worked, and the audit rows were written |
 | Backup and restore | Created, listed, verified and restored on the Ubuntu trees and in the test suite; the restore kept accounts, settings and audit history, wrote a safety archive, migrated schema 8 and reported the files it replaced |
 | Health run | `deizzen health` and the generated `deizzen-health.timer` fired automatically on booted Ubuntu 22.04.5/24.04.3, recorded a `health`/`timer`/`success` row, and fired again after reboot (ORB-019) |
@@ -254,7 +311,7 @@ open work by ID so it cannot disappear between phases.
 | Proxy quota enforcement | Removing the VLESS client made the next VLESS connection fail; a VMess client on the same engine still connected. An established VLESS session is now closed by targeted `ss -K` when its address is unique to that identity; a shared address is skipped and reported |
 | Real HTTP Custom client | **not tested**: the relay accepts a WebSocket upgrade and a real OpenSSH client logged in through it, including through Nginx on booted Ubuntu, but no Android HTTP Custom/HTTP Injector app was driven (ORB-007) |
 | SSH-WS relay and split accounting | **verified with real software**: a real relay forwarded a real OpenSSH login to a dedicated sshd listener. One account made a 1 MiB direct transfer and a 2 MiB WebSocket transfer; the ledger stored `ssh 3201/1052065` and `ssh-ws 3237/2101793` bytes. A quota lock through the relay ended the session and refused the next login (ORB-002) |
-| Nginx and TLS | **Nginx verified; TLS deployment verified, ACME not implemented**: real Nginx accepted the site, `nginx -T` showed it included, `/` returned 404, `/orbit` returned 101, and an SSH login passed through Nginx -> relay -> sshd. A self-signed TLS run on 9443 returned 101 and passed SSH through TLS. `openssl` read dates and key match; an expired/mismatched pair is refused (ORB-014/ORB-015) |
+| Nginx and TLS | **Nginx and TLS deployment verified; ACME implemented, no live CA run**: real Nginx accepted the site, `nginx -T` showed it included, `/` returned 404, `/orbit` returned 101, and an SSH login passed through Nginx -> relay -> sshd. A self-signed TLS run on 9443 returned 101 and passed SSH through TLS. `openssl` read dates and key match; an expired/mismatched pair is refused. `tls issue/renew` build the certbot webroot command, refuse a missing certbot, never deploy a staging certificate and validate the renewed pair; a public ACME run was not possible here (ORB-014/ORB-015) |
 | Welcome banner | **verified on a real sshd**: `welcome set` wrote the marked drop-in, `sshd -t`/`-T` accepted it, the message appeared on a real SSH login, and `welcome disable` returned `banner none` (ORB-008) |
 | Automatic sampling and reboot | **verified on booted hosts**: on Ubuntu 22.04.5 (systemd 249.11) and 24.04.3 (255.4), the collector, expiry and health timers activated, the collector and health timer fired, a missed run was caught up, a missing `ss` produced a recorded failure and recovery, disable/re-enable and interval changes worked, removal kept the database, and a real reboot preserved the ledger, quota/expiry state and timers with no double counting (ORB-004, ORB-005, ORB-019) |
 | Third-party proxy clients | **not tested**: an Xray client is a real protocol client, but no Android/desktop VPN application was driven |
@@ -266,9 +323,9 @@ session termination, systemd timers and reboot recovery on booted Ubuntu
 22.04.5 and 24.04.3 guests, a real SSH-WebSocket relay with separated accounting,
 a real Nginx front end with a live reload, Xray under systemd with restart
 continuity and quota suspension, a guarded SSH port change, and a real SSH
-welcome banner. It has not proven a third-party HTTP Custom/Android client, ACME
-issuance, encrypted/off-host backups, or reconstruction of Linux users after a
-disaster.
+welcome banner. It has not proven a third-party HTTP Custom/Android client, live ACME
+issuance against a public CA, encrypted/off-host backups, or reconstruction of
+Linux users after a disaster.
 Test one real client before handing accounts to customers;
 `docs/CLIENT_COMPATIBILITY.md` states exactly which format is verified and which
 is not, and `docs/VERIFICATION.md` records the commands used and how to repeat
@@ -284,11 +341,20 @@ cd deizzen-ssh-manager
 sudo ./scripts/install.sh --domain panel.example.com
 ```
 
-The installer prints a FAIL/WARN preflight. `--install-packages` installs the
-distribution packages it needs; without it the installer changes nothing when a
-FAIL row is present. It does not install Xray, Nginx or a relay. The layout is
-described in [`docs/INSTALLATION.md`](docs/INSTALLATION.md) and
-[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). For development:
+The installer asks for the primary domain, installs the distribution packages it
+needs, chooses free ports from the real listeners and then prompts for the
+managed Xray engine, the SSH-WebSocket relay and the automatic timers (default:
+all three). It finishes by printing the dashboard. Non-interactive examples,
+TLS choices and port fallbacks are in
+[`docs/INSTALLATION.md`](docs/INSTALLATION.md). The existing-control-panel
+workflow (OpenLiteSpeed/CyberPanel/X-UI, reverse proxy and SNI decisions) is in
+[`docs/PRODUCTION_SETUP.md`](docs/PRODUCTION_SETUP.md).
+
+The installer prints a FAIL/WARN preflight. `--install-packages` is the default;
+`--no-install-packages` fails instead of changing the package set. It never
+stops or rebinds another service and never changes the provider firewall. The
+layout is described in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). For
+development:
 
 ```bash
 python3 -m venv .venv
@@ -319,11 +385,12 @@ ssh_ws_path: /               # path used by HTTP Custom
 # ssh_ws_relay_port: 10080   # relay port when Nginx owns the public port
 ```
 
-`deizzen relay install` writes and starts `deizzen-ssh-ws.service`; it does not
-change sshd. When the listener is set, DEIZZEN separates SSH-WebSocket bytes
-from direct SSH bytes in the daily ledger. Bind the sshd listener to loopback
-only, otherwise it is a second public SSH entrance that bypasses the relay's
-controls.
+`deizzen ssh-port ws-add 10022 --yes` creates the dedicated listener and keeps
+the direct SSH port unchanged. `deizzen relay install` then writes and starts
+`deizzen-ssh-ws.service`; it refuses to start if `127.0.0.1:10022` is not
+listening. When the listener is set, DEIZZEN separates SSH-WebSocket bytes from
+direct SSH bytes in the daily ledger. Bind the sshd listener to loopback only,
+otherwise it is a second public SSH entrance that bypasses the relay's controls.
 
 The optional Nginx TLS front end uses:
 
@@ -340,7 +407,10 @@ nginx_tls_key: /etc/deizzen/tls/privkey.pem
 `nginx_enabled` requires the relay on loopback with a different relay port, so
 the public port is not a second unmanaged entrance. `deizzen nginx apply`
 validates and includes the site before reloading; `deizzen tls status` reports
-the certificate state. DEIZZEN does not issue or renew certificates.
+the certificate state. For a public certificate, install the distribution
+`certbot` package and run `deizzen tls issue --email <address> --webroot <dir>`
+or `deizzen tls renew`; DEIZZEN wraps certbot rather than bundling an ACME
+client.
 
 Xray settings are optional until you manage a proxy protocol:
 
@@ -349,18 +419,20 @@ xray_binary: /usr/local/bin/xray
 xray_config: /usr/local/etc/xray/config.json
 xray_unit: deizzen-xray
 xray_api: 127.0.0.1:10085       # must be loopback
-xray_trojan_port: 443
-xray_vless_port: 443
-xray_vmess_port: 443
+xray_trojan_port: 8443        # each managed inbound needs its own free port
+xray_vless_port: 8444
+xray_vmess_port: 8445
 xray_tls_cert: /etc/deizzen/tls/fullchain.pem
 xray_tls_key: /etc/deizzen/tls/privkey.pem
 ```
 
 `deizzen xray setup` adds a `deizzen-trojan`, `deizzen-vless` or `deizzen-vmess`
 inbound, plus the API/statistics plumbing, after asking the engine to validate
-the result. It never installs or starts Xray. Review the generated inbounds;
-change the tags/ports in `deizzen.yaml` if your existing configuration uses
-different ones. An inbound that DEIZZEN does not own is left untouched.
+the result. The defaults are 8443, 8444 and 8445: one TCP listener cannot serve
+three inbounds, so they must differ. If a preferred public port such as 443 is
+free and you want to use it, pass it once with `--port 443`; the value is saved
+to `deizzen.yaml`. The integration plan warns when configured proxy ports
+collide. An inbound that DEIZZEN does not own is left untouched.
 
 The quota settings are optional:
 
@@ -387,8 +459,12 @@ sudo deizzen activate alice --protocol vless
 sudo deizzen delete alice --protocol vless --yes
 sudo deizzen xray status
 sudo deizzen xray verify
-sudo deizzen xray setup vless --restart
+sudo deizzen xray setup vless             # add and activate without disconnecting clients
+sudo deizzen xray setup trojan --port 8443
 sudo deizzen usage                               # server traffic and every account
+sudo deizzen client-config alice --protocol trojan --output /secure/alice.json
+sudo deizzen tls issue --email admin@example.com --webroot /var/www/html
+sudo deizzen tls renew
 sudo deizzen usage sample                        # measure now, lock over-quota accounts
 sudo deizzen schedule status                    # timers, last runs and next run
 sudo deizzen schedule install                   # install DEIZZEN's systemd units
@@ -409,15 +485,21 @@ sudo deizzen whoami
 sudo deizzen admin list
 sudo deizzen domain check
 sudo deizzen ports check
-sudo deizzen relay status
-sudo deizzen relay install
+sudo deizzen provision plan                     # components, ports and certificates
+sudo deizzen provision xray --download    # pinned release, SHA-256 verified
+sudo deizzen provision xray --archive Xray.zip --sha256 <digest>
+sudo deizzen provision tls                      # find existing certificate pairs
+sudo deizzen ssh-port ws-add 10022 --yes
 sudo deizzen relay set-port 8080
+sudo deizzen relay status
 sudo deizzen relay restart
 sudo deizzen relay remove --yes
 sudo deizzen nginx status
 sudo deizzen nginx apply
 sudo deizzen nginx remove
 sudo deizzen tls status
+sudo deizzen ssh-port ws-status
+sudo deizzen ssh-port ws-remove --yes
 sudo deizzen welcome status
 sudo deizzen welcome set --text "DEIZZEN ORBIT\nServer: {server}\nDomain: {domain}"
 sudo deizzen welcome preview
@@ -435,7 +517,11 @@ host. Passwords are never accepted as a command-line argument; use the prompt or
 
 The interactive form asks for the username, password where the protocol uses
 one, expiry in days, bandwidth quota and, for SSH, maximum simultaneous
-connections. Expiry is calculated from the chosen number of days.
+connections. Expiry is calculated from the chosen number of days. Usernames are
+case-sensitive: `Home`, `HomeUser` and `homeuser` are three different candidates
+and DEIZZEN stores exactly what was entered. The account password is shown once
+while it is typed and is not asked for twice; it is still written only to
+`chpasswd` on stdin and never to a log or the database.
 
 SSH receipts contain the account details, the detected public address, the
 configured domain and actual SSH/SSH-WS ports, the `host:port@user:password`

@@ -40,12 +40,16 @@ def installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: FakeHost
     pam_dir.mkdir()
     (pam_dir / "sshd").write_text("session required pam_limits.so\n", encoding="utf-8")
     (pam_dir / "utmp").touch()
+    sshd_config = state / "ssh" / "sshd_config"
+    sshd_config.parent.mkdir()
+    sshd_config.write_text("# managed by tests\n", encoding="utf-8")
     config.write_text(
         "primary_domain: panel.example.com\n"
         "ssh_port: 22\n"
         "ssh_ws_port: 80\n"
         "timezone: UTC\n"
         "environment: lab\n"
+        f"sshd_config_path: {sshd_config}\n"
         f"limits_file: {state / 'limits.d' / 'deizzen.conf'}\n"
         f"pam_dir: {pam_dir}\n"
         f"utmp_file: {pam_dir / 'utmp'}\n",
@@ -60,7 +64,13 @@ def installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: FakeHost
     original_build = AppContext.build
 
     def build_with_fake_host(**kwargs: object) -> AppContext:
-        return original_build(runner=host, lookup=host.lookup, actor="tester", **kwargs)  # type: ignore[arg-type]
+        return original_build(
+            runner=host,
+            lookup=host.lookup,
+            actor="tester",
+            host_root=tmp_path,
+            **kwargs,  # type: ignore[arg-type]
+        )
 
     monkeypatch.setattr(AppContext, "build", staticmethod(build_with_fake_host))
     monkeypatch.setattr("os.geteuid", lambda: 0, raising=False)
@@ -297,9 +307,9 @@ def test_invalid_username_is_reported(
     installation: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("sys.stdin", io.StringIO("correct-horse-battery\n"))
-    code, _, err = create_account(capsys, "Alice")
+    code, _, err = create_account(capsys, "1alice")
     assert code == 1
-    assert "lowercase" in err
+    assert "username" in err
 
 
 def test_short_password_is_accepted_with_a_warning(
@@ -711,3 +721,84 @@ def test_ssh_port_set_requires_explicit_confirmation(
     code, _out, err = run(capsys, "ssh-port", "set", "2222")
     assert code == 1
     assert "--yes" in err
+
+
+def test_cli_parser_accepts_provision_and_ws_listener_commands() -> None:
+    parser = cli_module.build_parser()
+    plan = parser.parse_args(["provision", "plan"])
+    assert plan.action == "plan"
+    xray = parser.parse_args(
+        ["provision", "xray", "--archive", "/tmp/xray.zip", "--sha256", "a" * 64]
+    )
+    assert xray.archive == Path("/tmp/xray.zip")
+    download = parser.parse_args(["provision", "xray", "--download"])
+    assert download.download is True
+    setup = parser.parse_args(["xray", "setup", "vless", "--port", "8444"])
+    assert setup.port == 8444
+    ws_status = parser.parse_args(["ssh-port", "ws-status"])
+    assert ws_status.action == "ws-status"
+    ws_add = parser.parse_args(["ssh-port", "ws-add", "10022", "--yes"])
+    assert ws_add.port == 10022 and ws_add.yes is True
+
+
+def test_ws_listener_add_and_remove_require_confirmation(
+    installation: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, _out, err = run(capsys, "ssh-port", "ws-add", "10022")
+    assert code == 1
+    assert "--yes" in err
+    code, _out, err = run(capsys, "ssh-port", "ws-remove")
+    assert code == 1
+    assert "--yes" in err
+
+
+def test_provision_plan_is_read_only(
+    installation: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = run(capsys, "provision", "plan")
+    assert code == 0
+    assert "production integration plan" in out
+    assert "COMPONENTS" in out and "ORBIT PORTS" in out
+
+
+def test_provision_tls_without_arguments_only_discovers(
+    installation: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = run(capsys, "provision", "tls")
+    assert code == 0
+    assert "certificate discovery" in out
+
+
+def test_provision_tls_rejects_a_half_supplied_pair(
+    installation: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = run(capsys, "provision", "tls", "--cert", "/tmp/cert.pem")
+    assert code == 1
+    assert out == ""
+    assert "--cert and --key" in err
+
+
+def test_tls_issue_reports_a_missing_certbot_without_writing(
+    capsys: pytest.CaptureFixture[str], installation: Path
+) -> None:
+    code, out, err = run(
+        capsys, "tls", "issue", "--email", "admin@example.com", "--webroot", str(installation)
+    )
+    assert code == 1
+    assert "certbot is not installed" in err or "certbot is not installed" in out
+
+
+def test_client_config_requires_a_known_proxy_account(
+    capsys: pytest.CaptureFixture[str], installation: Path
+) -> None:
+    code, out, err = run(
+        capsys,
+        "client-config",
+        "missing",
+        "--protocol",
+        "vless",
+        "--output",
+        str(installation / "missing.json"),
+    )
+    assert code == 1
+    assert "missing" in (out + err).lower()

@@ -348,7 +348,13 @@ class NginxManager:
         service = self._probe.status(ServiceSpec("nginx", "Nginx"))
         site_present = settings.site.is_file()
         enabled_present = settings.enabled.exists()
-        valid, included, detail = self._inspect(settings)
+        try:
+            valid, included, detail = self._inspect(settings)
+        except BackendError as exc:
+            # A host without the Nginx binary is a reportable state, not a
+            # traceback. ``apply`` still raises so the caller knows nothing was
+            # activated.
+            valid, included, detail = False, False, str(exc)
         tls = check_tls(settings.cert, settings.key, self.runner)
         return NginxStatus(
             True,

@@ -12,7 +12,7 @@ only "verified" when the check ran and its result was seen.
 | A stored limit is enforced by PAM at login | second `ssh` session refused with `There were too many logins for '<user>'` (exit status 254); limit 2 refused the third session; removing the limit let the next session through | Amazon Linux 2023, Ubuntu 22.04.5, Ubuntu 24.04.5 |
 | The password on the receipt is the real one | the printed password authenticated a real `ssh` login | all three hosts |
 | Detection follows the distribution's PAM chain | Ubuntu ships `session required pam_limits.so` in `/etc/pam.d/sshd`; the Red Hat family reaches it through `session include password-auth`; both are detected, a non-session include is not | unit tests plus the three hosts |
-| Ubuntu 22.04 and 24.04 compatibility | 864-test suite on Python 3.10.22/3.12.16 (861 at the release gate); the 797-test Phase 7 suite also passed on the distro Pythons. `deizzen diagnose`, account lifecycle, PAM enforcement, systemd 249/255 validation, and booted systemd runs with relay, Nginx, Xray, timers, port change and reboots | Ubuntu base images and booted QEMU guests, 22.04.5/24.04.3; the booted guests ran scripted operational checks, not the full suite |
+| Ubuntu 22.04 and 24.04 compatibility | 1011-test suite on Python 3.10.22/3.12.16 with Nginx 1.30.7 (996 passed with 3 Nginx-test failures before the correction); the 797-test Phase 7 suite also passed on the distro Pythons. `deizzen diagnose`, account lifecycle, PAM enforcement, systemd 249/255 validation, and booted systemd runs with relay, Nginx, Xray, timers, port change and reboots | Ubuntu base images and booted QEMU guests, 22.04.5/24.04.3; the booted guests ran scripted operational checks, not the full suite |
 | No password reaches a log, the database or a command line | `grep` over `application.log` and `audit.log` after a full lifecycle | development host |
 | Per-account bandwidth is measured, not estimated | a real 4 MiB transfer attributed to the right account to the byte (`bytes_acked:5681942` stored as `5681942`), a second sample adding `0 B`, unrelated connections excluded | Ubuntu 22.04.5 with a real `sshd` and client |
 | An exhausted SSH quota really stops the account | quota 1 MiB -> `1 suspended`; `/usr/sbin/nologin`, locked password, both open sessions terminated, next login `Permission denied` (exit 5); raise quota + `activate` restored login | Ubuntu 22.04.5 |
@@ -165,9 +165,11 @@ identity that appears on a later sample.
   recreates Linux users or Xray clients (ORB-011).
 * A production-like network, external firewall/NAT behaviour and a public DNS
   change (ORB-009/ORB-016).
-* OpenSSH socket activation (`ssh.socket`). `ssh-port set` refuses it with an
-  explanation because the socket unit owns the port; the verified path is
-  `ssh.service`.
+* A booted socket-activated guest for the relay drop-in. `ssh-port set` refuses
+  a main-port change because the socket unit owns that listener. The relay's
+  separate loopback listener is now written to a managed `ssh.socket` drop-in
+  and covered by simulated tests, but no socket-activated Ubuntu guest was
+  booted in this pass.
 
 ## Phase 7 evidence (2026-12-17)
 
@@ -467,9 +469,11 @@ listener:
 5. Repeat on both Ubuntu targets and record the listeners before and after a
    reboot. A second `Port` directive for the relay listener is a separate,
    deliberate step; `ssh-port set` refuses more than one active `Port` so it
-   cannot silently remove the dedicated SSH-WS listener. A host using
-   `ssh.socket` is refused because the socket unit, not `sshd_config`, owns the
-   listening port; the recipe above assumes `ssh.service`.
+   cannot silently remove the dedicated SSH-WS listener. On `ssh.socket` the
+   main port is refused because the socket unit, not `sshd_config`, owns that
+   listener; the relay's loopback listener is added to a managed
+   `ssh.socket.d/99-deizzen-ssh-ws.conf` drop-in instead, so this recipe works
+   on both service and socket-activated hosts.
 
 ### ORB-004: automatic sampler (run on booted Ubuntu; result recorded above)
 
@@ -808,11 +812,11 @@ pytest
 
 Result on 2026-12-18: lint, format and strict typing clean; `pytest` 861 passed
 on Python 3.12.16 and on Python 3.10.22. The post-gate proxy-accounting drift fix
-adds three regression tests; the current suite is 864 and passes on both
-development Pythons. The 797-test Phase 7 suite had passed on
-Python 3.10.12 and 3.12.3 in the Ubuntu 22.04.5/24.04.3 userspaces. The
-release-gate section above then ran the scripted operational matrix inside the
-booted guests.
+added three regression tests (864). The later production-integration follow-up
+takes the suite to 954 and passes on both development Pythons. The 797-test
+Phase 7 suite had passed on Python 3.10.12 and 3.12.3 in the Ubuntu
+22.04.5/24.04.3 userspaces. The release-gate section above then ran the scripted
+operational matrix inside the booted guests.
 
 ### What the release gate still did not verify
 
@@ -821,3 +825,432 @@ booted guests.
 * ACME issuance/renewal, encrypted archives, off-host backup copy, automatic
   Linux-user/Xray-client reconstruction after a disaster, and an external
   firewall/NAT or public DNS change.
+
+## Production integration follow-up (2026-12-18)
+
+This section records a code-level follow-up, not a production deployment. No
+Contabo VPS, CyberPanel site, X-UI engine or public DNS record was accessed.
+
+### What was added
+
+* `deizzen provision plan`: read-only OpenSSH/OpenLiteSpeed/CyberPanel/X-UI/
+  Nginx/Xray/relay inventory, listener-owner report, port-conflict report,
+  certificate discovery and next actions.
+* `deizzen provision xray --archive ... --sha256 ...`: reviewed archive only,
+  checksum verified, one `xray` member, API-only first configuration, dedicated
+  `deizzen-xray` account and hardened unit, binary backup and rollback.
+* `deizzen provision tls [--cert --key]`: discovery under `/etc/deizzen/tls`,
+  Let's Encrypt and acme.sh; refuses unreadable/mismatched/expired pairs; saves
+  paths and rewrites existing managed Xray inbound TLS settings. It does not
+  issue or renew a certificate.
+* `deizzen ssh-port ws-add <port>` / `ws-remove`: a marked
+  `ListenAddress 127.0.0.1:<port>` listener for the relay, with `sshd -t`,
+  reload, both-listener verification, a timestamped backup and rollback. The
+  loopback address prevents a second public SSH entrance. The direct SSH
+  listener is not changed.
+* `relay install` now refuses to start when the configured relay target is not
+  listening; `relay status` shows the target socket.
+* `xray verify` now separately checks the TLS material embedded in each managed
+  inbound. `xray uninstall` stops and removes only the DEIZZEN unit.
+
+### Automated evidence
+
+```bash
+python3 -m pytest -q                 # 921 passed at the time: Python 3.10.22 and 3.12.16
+python3 -m ruff check .
+python3 -m ruff format --check .
+python3 -m mypy                       # strict
+```
+
+New tests cover checksum mismatch, ambiguous archives, a binary that does not
+run, an existing unmanaged unit, a replaced binary backup, invalid configuration
+rollback, API-only configuration, TLS path selection and matching, multi-inbound
+certificate staging in one transaction, certificate rollback, the binary-update
+restart warning, the SSH-WS listener add/remove/refusal paths, relay target
+refusal and the integration plan's conflict reporting.
+
+Two syntax-level checks were also run locally:
+
+* `systemd-analyze verify` accepted the generated `deizzen-xray.service` on
+  systemd 252.23.
+* A temporary OpenSSH 9.9p1 instance with `Port 2222`,
+  `ListenAddress 0.0.0.0` and `ListenAddress 127.0.0.1:10022` opened both
+  listeners. This confirms the preservation strategy: a bare `ListenAddress`
+  keeps the main wildcard port, while the explicit loopback port is separate.
+  The DEIZZEN command itself was exercised by the simulated tests, not by
+  starting the development host's sshd.
+
+### What is still not verified
+
+The tests use a simulated host. The following require the owner's environment
+and explicit approval: running `provision plan` on the Contabo VPS, installing
+the reviewed Xray archive there, changing the dedicated sshd listener, issuing or
+renewing a real certificate, an HTTP Custom/Android client connection, a
+CyberPanel/OpenLiteSpeed reverse-proxy route, the external firewall/NAT, and a
+real public DNS change. Those remain open and are not claimed as working.
+
+## Production repair update (2026-12-18)
+
+This section records code-level and disposable-engine checks. No Contabo VPS,
+CyberPanel site, X-UI engine, public DNS record or production service was
+accessed.
+
+### Account names and password entry
+
+* `useradd` from the development host's shadow-utils accepted `Home`, `Deizzen`,
+  `DEIZZEN`, `HomeUser` and `homeuser` as five distinct accounts using
+  `--prefix`, so the case-preserving validation matches the host tool. The
+  real-account lifecycle test remains the earlier Amazon Linux/Ubuntu run.
+* The interactive menu now reads the account password once with visible input
+  (`input`, not `getpass`), and no longer asks for a repeat. Administrator login
+  and administrator creation keep the hidden prompt and confirmation. Unit
+  tests drive the menu with typed input and assert exactly one password prompt.
+* A mixed-case account completed create, suspend, activate and delete against
+  the simulated host; `fake_host` confirms `HomeUser` and `homeuser` are
+  different entries.
+* On the disposable development host (Amazon Linux 2023, OpenSSH 9.9p1), ORBIT
+  created a real Linux account named `OrbitHome`. `getent passwd` showed the
+  exact name and `chage --list` showed the 30-day expiry. A real password login
+  on port 2222 returned `uid=1001(OrbitHome)`; suspend changed the shell to
+  `/usr/sbin/nologin` and the next login was refused; activate restored login;
+  delete removed the user. The password came from the receipt and never
+  appeared in the argv of any command.
+
+### Xray provisioning and activation
+
+* The pinned release resolver returned
+  `v26.11.9 Xray-linux-64.zip sha256=b651f7e1…95f82`; `download_release`
+  downloaded the official archive (16,754,078 bytes) and accepted it only after
+  the digest matched. A tampered fake response was discarded by the unit test.
+* `deizzen provision xray --download --no-unit` then installed that archive to
+  a temporary binary path: the binary reported `Xray 26.11.9`, `xray run -test`
+  accepted the generated API configuration, and the file modes were `0755` for
+  the binary and `0600` for the configuration.
+* A real `XrayAccountService` run on that engine created a VLESS account named
+  `HomeUser`, reported the engine identity, showed the user through
+  `xray api inbounduser`, and kept the configured listener open. Suspend removed
+  the client from the engine, activate added it back, and delete removed it
+  again. This confirms the account path is real, not a database-only record.
+* The relay's new CONNECT transport was driven end to end: a real `ssh` client
+  used a CONNECT tunnel to the relay, the relay forwarded raw bytes to a real
+  sshd on port 2222, and the account printed by ORBIT authenticated
+  (`CONNECT_LOGIN_OK`). The relay validates the CONNECT target but always dials
+  its configured loopback target, so it is not an open proxy. A third-party
+  HTTP Custom/Injector app was still not driven.
+* Real Xray 26.11.9, run as an unprivileged process on high ports, accepted
+  `xray api adi` with the managed VLESS inbound. `xray api lsi` listed
+  `deizzen-vless`, port 18445 appeared in `/proc/net/tcp6`, and StatsService
+  answered. The new engine methods were exercised directly, not through a
+  systemd unit.
+* A failed live add falls back to a unit restart; a missing listener restores
+  the previous configuration and removes the live inbound. Both paths are
+  covered by `tests/test_xray_setup.py`.
+
+### Ports and status
+
+* Proxy defaults are now 8443, 8444 and 8445 so three inbounds do not collide.
+  `xray setup --port` moves an inbound and writes the new setting.
+* The dashboard now requires the configured port to appear in the host LISTEN
+  table before it reports ACTIVE. A running unit with no socket is INACTIVE and
+  says which port is missing. `xray status` marks each managed inbound
+  `listening` or `NOT listening`; `xray verify` already checks the listeners.
+
+### Commands and results
+
+```bash
+PYTHONPATH=src python -m pytest -q
+# 978 passed on Python 3.10.22 and 3.12.16
+
+PYTHONPATH=src python -m pytest -q --ignore=tests/test_nginx.py
+# 971 passed without an Nginx binary; the remaining seven tests exec it.
+# After installing nginx in the sandbox, the complete suite passed.
+
+ruff check .                  # clean
+ruff format --check .         # clean
+mypy --strict                 # clean
+```
+
+## Client configuration and ACME follow-up (2026-12-18)
+
+This run covered the importable proxy client files, the certbot wrapper and the
+installer's domain summary. It did not repeat the booted Ubuntu matrix.
+
+```bash
+pytest -q tests/test_clientconfig.py tests/test_config_export.py tests/test_acme.py
+# 18 passed
+pytest -q
+# 978 passed on Python 3.10.22 and 3.12.16
+ruff check .                  # clean
+ruff format --check .         # clean
+mypy --strict                 # clean
+```
+
+* A Trojan client JSON contains `protocol: trojan`, the administrator's
+  password, the real port, SNI, WS path and host header; VLESS and VMess use
+  `vnext` with the generated UUID. All three parse as JSON and the receipt
+  embeds the same document.
+* `client-config --output` wrote a regular file with mode 0600, audited
+  `proxy.config_export` with the path (not the secret), refused an existing
+  file without `--force` and refused a symlink.
+* `tls issue` built the certbot webroot argv with the domain, email and webroot;
+  a missing certbot produced a clear error before any change; `--staging`
+  returned without calling the deployment path; `tls renew` used `--cert-name`
+  and validated the expected live pair before deployment.
+* The installer completion report printed `domain : panel.example.com`; an
+  upgrade that preserved the old configuration reported the preserved domain.
+* Terminal QA at 78 and 54 columns: the clocked title, five panels, protocol
+  table, two-column main menu, `[L] MORE ACTIONS` with icons/subtitles/Back and
+  the footer rendered without overflow; an invalid `99` was reported and the
+  menu continued; `B` returned to the dashboard.
+* Xray 26.11.9 `run -test` accepted one generated client file per protocol
+  (`trojan.json`, `vless.json`, `vmess.json`), reporting `Configuration OK`.
+  The warnings were Xray's deprecation notices for Trojan/VMess and the
+  `headers.host` WS form, not parse failures. See
+  `docs/CLIENT_COMPATIBILITY.md`.
+* **Not run:** a public CA issuance, a real HTTP-01 challenge, import of the
+  generated JSON into a third-party app, or a live import/connect test.
+
+### Still unverified
+
+The owner's VPS, Xray under the `deizzen-xray` systemd unit, a live TLS
+certificate path, a third-party HTTP Custom/Android client and the real
+CyberPanel/OpenLiteSpeed/NAT/firewall path were not touched. ORB-001, ORB-006,
+ORB-007 and ORB-015 remain open at their recorded status.
+
+## One-command install and setup verification (2026-12-18)
+
+This follow-up changed the installer, so the checks below were run again. They
+were executed in the development container on **Amazon Linux 2023**, Python
+3.12.11, with no booted Ubuntu/systemd host and no public DNS. A clean Ubuntu
+guest was therefore **not** available, and this section does not claim one.
+
+### Installer tree
+
+A real `installer.install()` run (temporary root, real venv and pip, simulated
+preflight and listener data) produced:
+
+```
+DEIZZEN ORBIT installation
+  version : 0.8.0
+  config  : /tmp/orbit-install-demo/etc/deizzen/deizzen.yaml
+  data    : /tmp/orbit-install-demo/var/lib/deizzen
+  launcher: /tmp/orbit-install-demo/usr/local/bin/deizzen
+  schema  : 8
+  domain  : panel.example.com
+  ports   : SSH-WS public 8080, SSH-WS sshd 127.0.0.1:10022, Trojan 8446, VLESS 8444, VMess 8445, Xray API 127.0.0.1:10085
+  dns     : panel.example.com resolves to 203.0.113.10, which matches this host.
+  warning : SSH-WS: port 80 is already in use by nginx; using 8080
+  warning : Xray trojan: port 8443 is already in use by old-xray; using 8446
+```
+
+The generated launcher answered `deizzen 0.8.0`, and `deizzen status` rendered
+the dashboard from the installed tree. The preflight import was also run with
+`python3 -S` (no site-packages, therefore no PyYAML) and succeeded; this fixed a
+real fresh-host failure where `python3 -m deizzen.installer preflight` crashed
+with `ModuleNotFoundError: yaml` before the virtual environment existed.
+
+### Pinned Xray release and configuration
+
+`xray_install.provision_xray_release(..., install_unit=False)` against the
+official pinned release:
+
+```
+installed: Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.3 linux/amd64)
+binary: /tmp/xray-verify/bin/xray bytes 35434620
+warning : downloaded .../v26.11.9/Xray-linux-64.zip and verified its SHA-256
+managed: [('vless', 18444)]
+config test: True ... Configuration OK.
+listener 18444: listening
+stats api rc: 0 output: {}
+```
+
+The same command was run twice; the second run did not replace the binary and
+reported no restart warning. This proves the digest check, config generation,
+`xray run -test`, a real listener and the loopback Stats API. It does not prove a
+real client transfer; that evidence is earlier in this record.
+
+### Dashboard
+
+The rendered dashboard was checked at 78, 54 and 40 columns. Panels and tables
+stay inside the width. The 40-column header previously cut the subtitle to
+`VPS MANA`; it now drops the subtitle and keeps the product name and live state:
+
+```
+┌──────────────────────────────────────┐
+│ ◷ 13:44:58  DEIZZEN ORBIT   ● Online │
+└──────────────────────────────────────┘
+```
+
+### Automated checks
+
+```bash
+pytest
+# 996 passed, 3 failed on both Python 3.10.18 and 3.12.11.
+# The three failures are tests/test_nginx.py, which execs /usr/sbin/nginx;
+# this container has no Nginx binary. The suite passed in full on the earlier
+# Nginx-equipped verification host.
+ruff check .                  # clean
+ruff format --check .         # clean
+mypy --strict                 # clean
+```
+
+### What this run does not prove
+
+* A clean booted Ubuntu 22.04/24.04 install, systemd timer activation, or a
+  reboot after the new `deizzen setup` path.
+* Certbot issuance/renewal against a public CA, or a third-party HTTP Custom /
+  Android client.
+* A relay/Nginx/Xray run on the owner's production VPS. None was touched.
+
+The previous booted-Ubuntu evidence for relay, Nginx, Xray, timers and reboot
+remains the reference for those components; the new installer orchestration is
+covered by unit tests and the tree run above, not by a new guest boot.
+
+
+## Final Nginx and CI correction (2026-12-18)
+
+This pass investigated the three CI failures, fixed them, and re-ran the
+complete suite with Nginx installed.
+
+### Root cause
+
+`tests/test_nginx.py` deliberately execs the real `/usr/sbin/nginx`. The two
+release images used for the previous checks had Nginx, but the CI runner and
+the final development container did not. The tests therefore failed before they
+could validate the generated site, not because the site was invalid. The
+earlier log-path defect (`/var/log/nginx/access.log` opened by `nginx -t`) had
+already been fixed by writing access and error logs under pytest's temporary
+directory.
+
+### Code and test changes
+
+* `.github/workflows/ci.yml` installs the distribution `nginx` package before
+  running pytest. The tests remain unskipped and still use real Nginx.
+* `NginxManager.status()` now catches a missing Nginx binary and reports
+  `config_valid=False` with the underlying reason. Previously `deizzen nginx
+  status` exited non-zero with only the backend error when the binary was
+  missing; it now prints the full status report. `apply()` still raises,
+  because it must not claim a site was activated.
+* `tests/test_nginx.py` adds a regression test for that missing-binary status.
+  Of the eight tests, three exercise the real Nginx binary (site acceptance,
+  include check and reload rollback), one simulates the missing binary, and four
+  cover rendering, certificate/key refusal and TLS reading without Nginx.
+
+### Commands and results
+
+```bash
+# Amazon Linux 2023, nginx 1.30.7
+pytest -q tests/test_nginx.py
+# 8 passed on Python 3.10.22 and 3.12.16
+
+pytest
+# 1011 passed on Python 3.10.22 and 3.12.16
+
+ruff check .                  # clean
+ruff format --check .         # clean
+mypy --strict                 # clean (100 source files)
+```
+
+The four remaining warnings are the pre-existing `tarfile` extraction warnings
+in the backup tests; they are unrelated to Nginx and do not fail the suite.
+
+### Installer smoke run (not Ubuntu)
+
+A current-tree temporary-root install used a real venv and real pip:
+
+```
+schema 8
+domain : panel.example.com
+ports  : SSH-WS public 8080, SSH-WS sshd 127.0.0.1:10023,
+         Trojan 8443, VLESS 8444, VMess 8445, Xray API 127.0.0.1:10085
+verify : 4/4 PASS
+config mode 0600, secrets mode 0700, launcher mode 0755
+```
+
+The simulated listeners on 80 and 10022 produced the expected warnings and
+free replacements; a deliberately mismatched DNS answer was reported as a
+warning, not an install failure. The installed launcher rendered the dashboard,
+including the saved domain.
+
+### Still not proven by this pass
+
+* No booted Ubuntu 22.04 or 24.04 guest was available, so the full one-command
+  package + Xray + relay + timer installation on a clean boot remains ORB-010.
+  The temporary-root run above is not a substitute for that.
+* GitHub Actions was not observable from this sandbox; the workflow now installs
+  Nginx, but the first real CI run is the proof.
+* No third-party HTTP Custom/Android client, public ACME issuance, or production
+  VPS was used.
+
+
+## Final installation repair (2026-12-18)
+
+The preceding follow-up reported a 12-file fix for four defects found by a
+genuine booted-Ubuntu install. That working tree was never committed: this
+repository at `320b661` still had all four defects and `git status` was clean,
+so the claimed fix could not be re-verified or preserved. The four were
+re-implemented here, each with a regression test.
+
+### Defects and corrections
+
+1. **Installer deadline.** Every command inherited the 60-second default, so a
+   slow `python -m venv` or pip download could be killed mid-install. `Command`
+   now carries an optional `timeout`; only the venv and pip steps get the
+   installer's 900-second deadline. A hung `ss` or `systemctl` still stops after
+   the short default.
+2. **Setup did not install the relay.** `deizzen setup --relay` called
+   `relay set-port <configured port>`. The installer had just written that same
+   port to `deizzen.yaml`, and `set-port` returned "nothing changed" before
+   writing or starting `deizzen-ssh-ws.service`. Setup now calls
+   `relay install`, which writes, enables, starts and verifies the unit.
+3. **Socket-activated hosts.** `ssh-port ws-add` refused every host running
+   `ssh.socket` (stock Ubuntu 24.04). It now writes a managed
+   `ssh.socket.d/99-deizzen-ssh-ws.conf` containing one loopback
+   `ListenStream`, reloads systemd, restarts `ssh.socket`, verifies that both
+   the public and loopback listeners exist, and restores the previous drop-in
+   on failure. The public SSH socket is untouched and a main-port change still
+   refuses socket activation.
+4. **SSH port on stock Ubuntu.** There is no active `Port` line in the shipped
+   `sshd_config`, so receipts and the dashboard showed "SSH port: not
+   configured". `resolved_ssh_port` now asks `sshd -T` when the file has no
+   directive, excluding the dedicated relay listener. If the daemon cannot be
+   read the value stays `None`, never a guess.
+
+### Commands and results
+
+```bash
+# Amazon Linux 2023, nginx 1.30.7, Python 3.10.22 and 3.12.16
+pytest
+# 1011 passed on both (1000 before; 11 new regression tests)
+ruff check .                  # clean
+ruff format --check .         # clean
+mypy --strict                 # clean (101 source files)
+```
+
+A real CLI check on this Amazon Linux host used a temporary `deizzen.yaml`, a
+comment-only `sshd_config` (`#Port 22`) and a generated host key:
+
+```bash
+DEIZZEN_CONFIG=/tmp/orbit-smoke/deizzen.yaml deizzen ssh-port status
+# Port       : 22
+# Source     : sshd -T
+```
+
+New tests cover a per-command timeout and the enforced default
+(`tests/test_run.py`), the long venv/pip deadline (`tests/test_installer.py`),
+setup installing rather than re-setting the relay
+(`tests/test_bootstrap.py`), the `sshd -T` port fallback
+(`tests/test_commands.py`, `tests/test_ssh_port.py`), and the socket drop-in
+add/remove, unmanaged-file refusal, busy-port refusal and restart rollback
+(`tests/test_ssh_port.py`). No test uses a real `ssh.socket`; the socket runner
+is simulated.
+
+### Still not proven by this pass
+
+* A booted Ubuntu 22.04/24.04 guest with `ssh.socket` active for the new relay
+  drop-in, and a full clean one-command install that includes it. ORB-010 stays
+  `IMPLEMENTED BUT NOT FULLY VERIFIED`.
+* A public-CA ACME issuance, a third-party HTTP Custom/Android client, an
+  encrypted or off-host backup, and a clean-host restore.
+* The owner's production VPS. It was not accessed, and nothing was merged,
+  pushed or deployed from the development sandbox.
