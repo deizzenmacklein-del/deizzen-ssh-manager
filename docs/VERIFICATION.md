@@ -808,11 +808,11 @@ pytest
 
 Result on 2026-12-18: lint, format and strict typing clean; `pytest` 861 passed
 on Python 3.12.16 and on Python 3.10.22. The post-gate proxy-accounting drift fix
-adds three regression tests; the current suite is 864 and passes on both
-development Pythons. The 797-test Phase 7 suite had passed on
-Python 3.10.12 and 3.12.3 in the Ubuntu 22.04.5/24.04.3 userspaces. The
-release-gate section above then ran the scripted operational matrix inside the
-booted guests.
+added three regression tests (864). The later production-integration follow-up
+takes the suite to 921 and passes on both development Pythons. The 797-test
+Phase 7 suite had passed on Python 3.10.12 and 3.12.3 in the Ubuntu
+22.04.5/24.04.3 userspaces. The release-gate section above then ran the scripted
+operational matrix inside the booted guests.
 
 ### What the release gate still did not verify
 
@@ -821,3 +821,66 @@ booted guests.
 * ACME issuance/renewal, encrypted archives, off-host backup copy, automatic
   Linux-user/Xray-client reconstruction after a disaster, and an external
   firewall/NAT or public DNS change.
+
+## Production integration follow-up (2026-12-18)
+
+This section records a code-level follow-up, not a production deployment. No
+Contabo VPS, CyberPanel site, X-UI engine or public DNS record was accessed.
+
+### What was added
+
+* `deizzen provision plan`: read-only OpenSSH/OpenLiteSpeed/CyberPanel/X-UI/
+  Nginx/Xray/relay inventory, listener-owner report, port-conflict report,
+  certificate discovery and next actions.
+* `deizzen provision xray --archive ... --sha256 ...`: reviewed archive only,
+  checksum verified, one `xray` member, API-only first configuration, dedicated
+  `deizzen-xray` account and hardened unit, binary backup and rollback.
+* `deizzen provision tls [--cert --key]`: discovery under `/etc/deizzen/tls`,
+  Let's Encrypt and acme.sh; refuses unreadable/mismatched/expired pairs; saves
+  paths and rewrites existing managed Xray inbound TLS settings. It does not
+  issue or renew a certificate.
+* `deizzen ssh-port ws-add <port>` / `ws-remove`: a marked
+  `ListenAddress 127.0.0.1:<port>` listener for the relay, with `sshd -t`,
+  reload, both-listener verification, a timestamped backup and rollback. The
+  loopback address prevents a second public SSH entrance. The direct SSH
+  listener is not changed.
+* `relay install` now refuses to start when the configured relay target is not
+  listening; `relay status` shows the target socket.
+* `xray verify` now separately checks the TLS material embedded in each managed
+  inbound. `xray uninstall` stops and removes only the DEIZZEN unit.
+
+### Automated evidence
+
+```bash
+python3 -m pytest -q                 # 921 passed: Python 3.10.22 and 3.12.16
+python3 -m ruff check .
+python3 -m ruff format --check .
+python3 -m mypy                       # strict
+```
+
+New tests cover checksum mismatch, ambiguous archives, a binary that does not
+run, an existing unmanaged unit, a replaced binary backup, invalid configuration
+rollback, API-only configuration, TLS path selection and matching, multi-inbound
+certificate staging in one transaction, certificate rollback, the binary-update
+restart warning, the SSH-WS listener add/remove/refusal paths, relay target
+refusal and the integration plan's conflict reporting.
+
+Two syntax-level checks were also run locally:
+
+* `systemd-analyze verify` accepted the generated `deizzen-xray.service` on
+  systemd 252.23.
+* A temporary OpenSSH 9.9p1 instance with `Port 2222`,
+  `ListenAddress 0.0.0.0` and `ListenAddress 127.0.0.1:10022` opened both
+  listeners. This confirms the preservation strategy: a bare `ListenAddress`
+  keeps the main wildcard port, while the explicit loopback port is separate.
+  The DEIZZEN command itself was exercised by the simulated tests, not by
+  starting the development host's sshd.
+
+### What is still not verified
+
+The tests use a simulated host. The following require the owner's environment
+and explicit approval: running `provision plan` on the Contabo VPS, installing
+the reviewed Xray archive there, changing the dedicated sshd listener, issuing or
+renewing a real certificate, an HTTP Custom/Android client connection, a
+CyberPanel/OpenLiteSpeed reverse-proxy route, the external firewall/NAT, and a
+real public DNS change. Those remain open and are not claimed as working.

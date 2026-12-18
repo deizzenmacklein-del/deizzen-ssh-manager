@@ -1,0 +1,238 @@
+# Production integration and coexistence
+
+This page is the operational path from an installed ORBIT console to working
+SSH-WebSocket, Trojan, VLESS and VMess listeners on a VPS that already runs
+other software. It describes code that exists in this repository; it does not
+claim that the exact steps were executed on the owner's production VPS.
+
+The safe rule is simple: **inspect first, change one integration at a time, and
+never bind a port that another service owns.**
+
+## 1. Inspect the host (read-only)
+
+```bash
+sudo deizzen provision plan
+```
+
+The plan reports:
+
+* OpenSSH, OpenLiteSpeed, CyberPanel, X-UI, Nginx, the managed Xray engine and
+  the SSH-WebSocket relay, with `RUNNING`, `STOPPED`, `NOT INSTALLED` or
+  `UNKNOWN` rather than a guess;
+* every listening TCP port and its owning process when `ss` can see it;
+* ORBIT's configured public and internal ports and whether each is free, in use
+  by the expected process, or a conflict;
+* certificate pairs found under `/etc/deizzen/tls`, Let's Encrypt and the usual
+  `acme.sh` locations;
+* the exact next commands.
+
+Nothing in `provision plan` writes a file, starts a service, stops a service or
+changes a firewall. `deizzen diagnose`, `deizzen xray verify`, `deizzen tls
+status` and `deizzen ssh-port ws-status` are the other read-only checks.
+
+## 2. Coexistence with OpenLiteSpeed, CyberPanel and X-UI
+
+A typical CyberPanel VPS has OpenLiteSpeed on 80 and 443. X-UI may have its own
+Xray engine on another port. ORBIT must not bind either panel's port.
+
+| Public port | Owned by | ORBIT rule |
+| --- | --- | --- |
+| 22 | OpenSSH | Preserve; never change implicitly |
+| 80 | OpenLiteSpeed | Do not bind a relay here |
+| 443 | OpenLiteSpeed | Do not bind Xray or the relay here |
+| X-UI's port | X-UI | Leave X-UI alone; ORBIT uses a separate engine and paths |
+| A free port | ORBIT | Recommended fallback for SSH-WS and Xray |
+
+There are two legitimate designs:
+
+1. **Dedicated public ports (implemented fallback).** Choose free ports such as
+   `8080` for SSH-WS and `8443`, `8444`, `8445` for the proxy inbounds. Clients
+   connect to those ports. The external firewall/NAT must allow them; DEIZZEN
+   cannot verify that firewall.
+2. **Route through the existing web server (manual, not implemented).** An
+   OpenLiteSpeed reverse-proxy route or SNI routing on 443 would preserve the
+   usual ports, but ORBIT does not edit OpenLiteSpeed vhosts and has no verified
+   SNI-routing implementation. Make that change deliberately in CyberPanel, or
+   accept the dedicated-port fallback.
+
+Do not “fix” a conflict by stopping OpenLiteSpeed. Do not point ORBIT at X-UI's
+`/usr/local/x-ui/bin/config.json` or `x-ui.service`: those belong to X-UI.
+
+The three proxy inbounds also need **distinct** ports. One TCP listener cannot
+serve VLESS and VMess at the same time. The shipped defaults are all 443 for
+historical compatibility, so the plan warns when they collide; set distinct
+free values, for example:
+
+```yaml
+ssh_ws_port: 8080
+ssh_ws_listener_port: 10022
+ssh_ws_bind: 0.0.0.0
+xray_vless_port: 8443
+xray_vmess_port: 8444
+xray_trojan_port: 8445
+```
+
+## 3. Install the managed Xray engine
+
+ORBIT does not download an unpinned installer. Review an official Xray release
+archive, compute its SHA-256, and install those exact bytes:
+
+```bash
+sha256sum Xray-linux-64.zip
+sudo deizzen provision xray --archive Xray-linux-64.zip --sha256 <digest>
+```
+
+This command:
+
+* refuses a mismatched digest, more than one `xray` member, or a different
+  existing binary without `--force`;
+* keeps the previous binary at `xray.deizzen-backup` when replacing one;
+* creates a first configuration that contains the loopback API inbound and the
+  `StatsService`/`HandlerService`;
+* validates that configuration with `xray run -test`;
+* creates the `deizzen-xray` system account and a hardened
+  `deizzen-xray.service` with `CAP_NET_BIND_SERVICE` instead of root;
+* enables and starts the unit, and restores the previous binary if the unit
+  cannot start.
+
+It does **not** create a Trojan/VLESS/VMess inbound. Choose the protocols
+explicitly:
+
+When an existing binary is replaced while the managed unit is already installed,
+the command prints a warning instead of restarting the engine unexpectedly. Run
+`sudo systemctl restart deizzen-xray` (or `deizzen xray setup <protocol>
+--restart` after a configuration change) to run the new binary; until then the
+old process keeps running.
+
+```bash
+sudo deizzen xray setup vless --restart
+sudo deizzen xray setup vmess --restart
+sudo deizzen xray setup trojan --restart
+sudo deizzen xray verify
+```
+
+`xray setup` validates the whole candidate file, keeps the previous file at
+`config.json.deizzen-backup`, and refuses a port already owned by another
+service. `xray verify` checks the binary, version, configuration test, managed
+inbounds, listeners, statistics API, TLS material and the unit. A listening
+port alone is not reported as a working protocol.
+
+The debug API stays on `127.0.0.1:10085`. Do not expose it publicly.
+
+## 4. TLS certificate hand-off
+
+DEIZZEN does not issue or renew certificates. Find what the host already has:
+
+```bash
+sudo deizzen provision tls
+```
+
+The discovery checks the configured paths, `/etc/deizzen/tls`, Let's Encrypt
+`live/<domain>` (including `_ecc`) and the common `acme.sh` locations. If a
+pair exists, validate and save it:
+
+```bash
+sudo deizzen provision tls --cert /etc/letsencrypt/live/sni.example.com/fullchain.pem \
+  --key /etc/letsencrypt/live/sni.example.com/privkey.pem --restart
+```
+
+This refuses an unreadable, mismatched or expired pair. It updates the Nginx
+and/or Xray paths and rewrites the TLS settings of existing managed Xray
+inbounds; it does not issue a certificate. Deploy the Nginx side separately:
+
+```bash
+sudo deizzen nginx status
+sudo deizzen nginx apply
+```
+
+The managed Xray unit runs as `deizzen-xray` with `ProtectHome=yes`. The private
+key must be readable by that group (typically `chgrp deizzen-xray <key>` and
+`chmod 640 <key>`), and must not live under `/root` or `/home`. The installer
+prints a warning when this is wrong instead of changing a key's permissions
+silently.
+
+CyberPanel's certificate paths are not assumed to be Certbot's; discovery looks
+for both, and the explicit `--cert/--key` arguments take precedence.
+
+## 5. Enable the SSH-WebSocket relay
+
+The relay needs a second sshd listener so SSH-WS traffic can be separated from
+direct SSH. Add it with a validated, reversible command:
+
+```bash
+sudo deizzen ssh-port ws-status
+sudo deizzen ssh-port ws-add 10022 --yes
+```
+
+This writes one marked `ListenAddress 127.0.0.1:10022` block (or a marked
+global block when the host has no `sshd_config.d` include), runs `sshd -t`,
+reloads SSH, verifies that both the direct and relay ports answer, and restores
+the previous file on failure. The explicit loopback address is deliberate: a
+bare `Port 10022` would be a second public SSH entrance. If the existing config
+has no `ListenAddress`, DEIZZEN first writes the addresses sshd currently uses
+for the direct port, so the new loopback line cannot replace the main public
+listener. It refuses if those addresses cannot be observed. `ws-remove --yes`
+removes only that block.
+
+Then install the relay:
+
+```bash
+sudo deizzen relay install
+sudo deizzen relay status
+```
+
+`relay install` refuses to start when `127.0.0.1:10022` is not listening, so a
+unit that forwards nowhere cannot look healthy. Bind the dedicated sshd port to
+loopback in the firewall; it is an internal target, not a second public portal.
+
+With Nginx, the relay binds loopback and Nginx owns the public TLS port. Without
+Nginx, the relay itself owns the public port. A plain relay on public 443 is not
+TLS and should not be sold as HTTPS.
+
+## 6. Account formats
+
+The SSH receipt uses the configured primary domain and the actual SSH/WS ports.
+It includes the quick field, the Nginx payload and the HTTP Custom WebSocket
+payload. Those payloads were exercised against the real relay with an OpenSSH
+client; a third-party HTTP Custom/Android client has **not** been driven, so its
+compatibility row remains unverified in
+[`CLIENT_COMPATIBILITY.md`](CLIENT_COMPATIBILITY.md).
+
+Proxy receipts use the actual inbound port, transport, TLS/SNI and path. Generate
+a fresh receipt after changing a port or certificate; do not edit an old link by
+hand.
+
+## 7. Safe rollout and rollback
+
+Before a change:
+
+```bash
+sudo deizzen provision plan
+sudo deizzen diagnose
+sudo deizzen backup create --label before-integration
+```
+
+Apply one step at a time and verify after each. Roll back with the component's
+own boundary:
+
+| Change | Rollback |
+| --- | --- |
+| Xray unit | `sudo deizzen xray uninstall --yes` (keeps binary/config/data) |
+| Replaced Xray binary | restore `<xray>.deizzen-backup` |
+| Xray configuration | restore `config.json.deizzen-backup` |
+| Managed SSH-WS listener | `sudo deizzen ssh-port ws-remove --yes` |
+| Relay unit | `sudo deizzen relay remove --yes` |
+| Managed Nginx site | `sudo deizzen nginx remove` |
+| TLS paths | restore the previous `deizzen.yaml` from a backup, then `nginx apply` |
+
+Do not delete an account or a backup during rollback. A failed change should
+leave the previous working file and the account database intact.
+
+## 8. What remains unverified
+
+The setup, Xray installer, certificate hand-off, SSH-WS listener and relay-target
+checks have automated tests. They were not run against a production VPS, a
+third-party HTTP Custom client, an ACME issuer, or a CyberPanel/OpenLiteSpeed
+reverse-proxy route. Those remain explicit limitations in
+[`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md) and
+[`VERIFICATION.md`](VERIFICATION.md).

@@ -295,6 +295,13 @@ class RelayManager:
 
     def install(self, *, enable: bool = True) -> RelayChange:
         settings = self.settings()
+        target = netcheck.check_ports([settings.target_port], self.listening)[0]
+        if not target.in_use:
+            raise ValidationError(
+                f"the relay target 127.0.0.1:{settings.target_port} is not listening. Add "
+                "the dedicated sshd listener first: deizzen ssh-port ws-add "
+                f"{settings.target_port}"
+            )
         status = self.status()
         if (
             status.service is not None

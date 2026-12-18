@@ -138,6 +138,12 @@ MORE_ACTIONS_MENU: tuple[MenuOption, ...] = (
         "more.sshport",
         "Inspect or safely change the SSH listener port",
     ),
+    MenuOption(
+        "15",
+        "PRODUCTION INTEGRATION",
+        "more.integration",
+        "Setup plan, Xray engine, certificates",
+    ),
     BACK,
 )
 
@@ -154,6 +160,19 @@ NGINX_MENU: tuple[MenuOption, ...] = (
     MenuOption("2", "APPLY / UPDATE SITE", "nginx.apply", "Validate, include-check and reload"),
     MenuOption("3", "REMOVE MANAGED SITE", "nginx.remove", "Leave every other site untouched"),
     MenuOption("4", "TLS CERTIFICATE STATUS", "nginx.tls", "Dates, key match and chain"),
+    BACK,
+)
+
+#: The integration submenu is deliberately separate from the working account
+#: menus. It installs an engine or points at a certificate; it never creates an
+#: account as a side effect.
+INTEGRATION_MENU: tuple[MenuOption, ...] = (
+    MenuOption("1", "INTEGRATION PLAN", "integration.plan", "Components, ports and conflicts"),
+    MenuOption("2", "INSTALL / UPDATE XRAY", "integration.xray", "Verified archive and unit"),
+    MenuOption("3", "CERTIFICATE DISCOVERY", "integration.certificates", "Existing pairs"),
+    MenuOption("4", "APPLY CERTIFICATE PATHS", "integration.tls", "Save and validate a pair"),
+    MenuOption("5", "VERIFY XRAY ENGINE", "integration.verify", "Binary, config, API and unit"),
+    MenuOption("6", "REMOVE XRAY UNIT", "integration.xray_remove", "Keep binary and account data"),
     BACK,
 )
 
@@ -176,6 +195,9 @@ RELAY_MENU: tuple[MenuOption, ...] = (
     MenuOption("3", "RESTART RELAY", "relay.restart", "Restart and verify the listener"),
     MenuOption("4", "CHANGE PUBLIC PORT", "relay.port", "Rewrite, restart and verify the port"),
     MenuOption("5", "REMOVE RELAY", "relay.remove", "Stop and remove the unit"),
+    MenuOption("6", "SSHD RELAY LISTENER", "relay.ws", "The second sshd port the relay targets"),
+    MenuOption("7", "ADD RELAY LISTENER", "relay.ws_add", "Validate and reload sshd"),
+    MenuOption("8", "REMOVE RELAY LISTENER", "relay.ws_remove", "Leave direct SSH alone"),
     BACK,
 )
 

@@ -20,8 +20,9 @@ from .accounts import XrayAccountMapRepository
 from .audit import AuditLog, OperationLog
 from .auth import Admin, AuthError, Permission, Role
 from .backup import BackupEntry, BackupManager, BackupResult, RestoreResult, Verification
+from .certificates import CertificateChange, apply_certificate
 from .config import Config
-from .config_writer import write_setting
+from .config_writer import write_setting, write_settings
 from .dashboard import DashboardData, DatabaseInfo, render_dashboard
 from .database import Database
 from .diagnostics import (
@@ -34,6 +35,7 @@ from .diagnostics import (
 )
 from .errors import DeizzenError, PrivilegeError, ValidationError
 from .expiry import expire_due, expire_proxy_due, merge_reports
+from .integration import build_plan, discover_certificates
 from .logsetup import get_logger
 from .models import Account, AccountStatus, Protocol
 from .netcheck import check_domain, check_ports
@@ -84,6 +86,9 @@ from .validation import (
     validate_domain,
 )
 from .xray import PROXY_PROTOCOLS, XrayEngine, XrayStatus
+from .xray_install import XrayInstallResult
+from .xray_install import provision_xray as _install_xray_engine
+from .xray_install import remove_unit as _remove_xray_unit
 
 log = get_logger("commands")
 
@@ -300,7 +305,12 @@ def resolved_ssh_port(context: AppContext) -> tuple[int | None, str]:
     """The SSH port sshd uses, and where the number came from."""
     if context.config.ssh_port is not None:
         return context.config.ssh_port, "deizzen.yaml"
-    reading = resolve_ssh_port(context.config.paths.sshd_config)
+    reading = resolve_ssh_port(
+        context.config.paths.sshd_config,
+        exclude=(context.config.ssh_ws_listener_port,)
+        if context.config.ssh_ws_listener_port
+        else (),
+    )
     return reading.port, (reading.source if reading.port else "")
 
 
@@ -1530,6 +1540,126 @@ def xray_status_text(context: AppContext) -> str:
     return "\n".join(lines)
 
 
+def integration_plan_text(context: AppContext) -> str:
+    """Show the read-only coexistence plan for the real host."""
+    plan = build_plan(
+        context.config,
+        context.runner,
+        now=format_local(context.now, context.config.tz),
+    )
+    return plan.render()
+
+
+def certificate_discovery_text(context: AppContext) -> str:
+    """List certificate locations found for the configured domain."""
+    options = discover_certificates(context.config, context.runner)
+    lines = ["DEIZZEN ORBIT certificate discovery"]
+    if context.config.primary_domain is None:
+        lines.append("No primary domain is configured; set one before looking for a certificate.")
+    if not options:
+        lines.append("No certificate/key pair was found in the known locations.")
+        lines.append(
+            "Point nginx_tls_cert/nginx_tls_key and xray_tls_cert/xray_tls_key at an "
+            "existing pair, or issue one with an ACME client. DEIZZEN does not issue certificates."
+        )
+        return "\n".join(lines)
+    for option in options:
+        lines.append(f"  {option.summary()}")
+    lines.append("")
+    lines.append(
+        "Use 'deizzen provision tls --cert <path> --key <path>' to validate and save a pair."
+    )
+    return "\n".join(lines)
+
+
+def provision_xray_engine(
+    context: AppContext,
+    archive: str | os.PathLike[str],
+    sha256: str,
+    *,
+    install_unit: bool = True,
+    force: bool = False,
+) -> str:
+    """Install a checksum-verified Xray binary through the managed unit."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    result: XrayInstallResult = _install_xray_engine(
+        context.config,
+        context.runner,
+        archive=Path(archive),
+        sha256=sha256,
+        install_unit=install_unit,
+        force=force,
+        dry_run=context.dry_run,
+    )
+    if not context.dry_run:
+        with context.database.session() as connection:
+            AuditLog(connection, context.config.environment).record(
+                actor=context.actor,
+                action="xray.install",
+                target=str(result.binary),
+                outcome="success",
+                detail=f"version={result.version}; unit={result.unit or 'none'}",
+                when=context.now,
+            )
+    return result.render()
+
+
+def xray_uninstall(context: AppContext) -> str:
+    """Stop and remove only the DEIZZEN Xray unit, keeping accounts and usage."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    text = _remove_xray_unit(context.config, context.runner, dry_run=context.dry_run)
+    if not context.dry_run:
+        with context.database.session() as connection:
+            AuditLog(connection, context.config.environment).record(
+                actor=context.actor,
+                action="xray.uninstall",
+                target=context.config.xray_unit,
+                outcome="success",
+                detail="unit removed; binary, configuration, accounts and usage kept",
+                when=context.now,
+            )
+    return text
+
+
+def configure_certificate(
+    context: AppContext,
+    cert: str | os.PathLike[str],
+    key: str | os.PathLike[str],
+    *,
+    services: str = "both",
+    restart: bool = False,
+) -> str:
+    """Validate and save one certificate pair for Nginx and/or Xray."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    change: CertificateChange = apply_certificate(
+        context.config,
+        context.runner,
+        cert=Path(cert),
+        key=Path(key),
+        services=services,
+        restart=restart,
+        dry_run=context.dry_run,
+    )
+    if not context.dry_run:
+        with context.database.session() as connection:
+            AuditLog(connection, context.config.environment).record(
+                actor=context.actor,
+                action="tls.configure",
+                target=str(change.cert),
+                outcome="success",
+                detail=(
+                    f"services={change.services}; inbounds="
+                    f"{','.join(change.updated_inbounds) or 'none'}"
+                ),
+                when=context.now,
+            )
+        context.config = Config.load(context.config.paths.config_file)
+    return change.render()
+
+
 def xray_verify(context: AppContext) -> tuple[str, bool]:
     """Operational checks against the real engine, service and API.
 
@@ -1607,6 +1737,60 @@ def xray_verify(context: AppContext) -> tuple[str, bool]:
                     else ("not listening: " + ", ".join(missing)),
                 )
             )
+        for inbound in inbounds:
+            try:
+                pair = engine.inbound_tls(inbound.protocol)
+            except DeizzenError as exc:
+                checks.append(
+                    Check(
+                        f"TLS {inbound.protocol.value}",
+                        CheckStatus.FAIL,
+                        f"cannot read the inbound TLS settings: {exc}",
+                    )
+                )
+                continue
+            if pair is None:
+                checks.append(
+                    Check(
+                        f"TLS {inbound.protocol.value}",
+                        CheckStatus.WARN,
+                        "no TLS configured on this inbound",
+                    )
+                )
+                continue
+            reading = nginx.check_tls(pair[0], pair[1], context.runner)
+            if not reading.available:
+                checks.append(
+                    Check(f"TLS {inbound.protocol.value}", CheckStatus.FAIL, reading.detail)
+                )
+            elif reading.key_matches is False:
+                checks.append(
+                    Check(
+                        f"TLS {inbound.protocol.value}",
+                        CheckStatus.FAIL,
+                        "the certificate and private key do not match",
+                    )
+                )
+            elif reading.days_remaining is not None and reading.days_remaining < 0:
+                checks.append(
+                    Check(
+                        f"TLS {inbound.protocol.value}",
+                        CheckStatus.FAIL,
+                        "the certificate has expired",
+                    )
+                )
+            else:
+                days = reading.days_remaining
+                checks.append(
+                    Check(
+                        f"TLS {inbound.protocol.value}",
+                        CheckStatus.OK,
+                        f"{pair[0]} ({days} day(s) remaining)"
+                        if days is not None
+                        else str(pair[0]),
+                    )
+                )
+
     else:
         checks.append(Check("configuration test", CheckStatus.UNKNOWN, "no configuration to test"))
         checks.append(
@@ -2119,6 +2303,8 @@ def relay_status_text(context: AppContext) -> str:
         lines.append(f"Service     : {status.service.state.value} ({status.service.detail})")
     if status.listening is not None:
         lines.append(f"Socket      : {status.listening.summary()}")
+    target = check_ports([settings.target_port])[0]
+    lines.append(f"Target      : {target.summary()}")
     if not status.running:
         lines.append(
             "The relay is not active. SSH-WS payloads are reference text until it is running."
@@ -2302,7 +2488,7 @@ def ssh_set_port(context: AppContext, value: str) -> str:
         return change.summary()
     if context.config.ssh_port is not None:
         try:
-            write_setting(context.config, "ssh_port", change.new_port)
+            write_settings(context.config, {"ssh_port": change.new_port})
         except Exception as exc:
             # Do not leave receipts pointing at a port sshd no longer uses. The
             # manager can still reach the old port because the new one just
@@ -2327,6 +2513,112 @@ def ssh_set_port(context: AppContext, value: str) -> str:
             ),
             when=context.now,
         )
+    return change.summary()
+
+
+def ssh_ws_listener_status_text(context: AppContext) -> str:
+    """State of the dedicated sshd listener the relay forwards to."""
+    configured = context.config.ssh_ws_listener_port
+    lines = ["SSH-WEBSOCKET SSHD LISTENER"]
+    if configured is None:
+        lines.append("State      : NOT CONFIGURED")
+        lines.append(
+            "Set ssh_ws_listener_port and run 'deizzen ssh-port ws-add <port>' to create the "
+            "second loopback listener. The relay cannot separate SSH-WS bytes without it."
+        )
+        return "\n".join(lines)
+    reading = check_ports([configured])[0]
+    base, source = resolved_ssh_port(context)
+    lines.extend(
+        [
+            f"Port       : {configured}",
+            f"State      : {'LISTENING' if reading.in_use else 'NOT LISTENING'}",
+            f"Direct SSH : {base if base is not None else 'unknown'} ({source or 'not detected'})",
+            f"Socket     : {reading.summary()}",
+        ]
+    )
+    if context.config.ssh_ws_port is not None:
+        lines.append(f"Relay public port: {context.config.ssh_ws_port}")
+    lines.append("")
+    lines.append(
+        "Add it with 'deizzen ssh-port ws-add <port>'; remove it with "
+        "'deizzen ssh-port ws-remove'. The direct SSH listener is never changed by either action."
+    )
+    return "\n".join(lines)
+
+
+def ssh_ws_listener_add(context: AppContext, value: str) -> str:
+    """Create the dedicated relay listener with sshd validation and rollback."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("the SSH-WS listener port must be a number") from exc
+    if not 1 <= port <= 65535:
+        raise ValidationError("the SSH-WS listener port must be between 1 and 65535")
+    if context.config.ssh_ws_listener_port not in (None, port):
+        raise ValidationError(
+            "ssh_ws_listener_port already names a different port; update deizzen.yaml "
+            "before changing the listener"
+        )
+    manager = ssh_port_manager(context)
+    change = manager.add_ws_listener(port)
+    if context.dry_run:
+        return change.summary()
+    if context.config.ssh_ws_listener_port is None:
+        try:
+            write_settings(context.config, {"ssh_ws_listener_port": port})
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                manager.remove_ws_listener(port)
+            raise DeizzenError(
+                f"the listener was added but deizzen.yaml could not be updated ({exc}); "
+                "the listener change was rolled back"
+            ) from exc
+    with context.database.session() as connection:
+        AuditLog(connection, context.config.environment).record(
+            actor=context.actor,
+            action="ssh.ws_listener_add",
+            target=str(port),
+            outcome="success",
+            detail=f"dedicated SSH-WS listener added; backup={change.backup_dir or 'none'}",
+            when=context.now,
+        )
+    context.config = Config.load(context.config.paths.config_file)
+    return change.summary()
+
+
+def ssh_ws_listener_remove(context: AppContext) -> str:
+    """Remove only the managed relay listener and clear its setting."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    port = context.config.ssh_ws_listener_port
+    if port is None:
+        return "No SSH-WebSocket listener is configured; nothing changed."
+    manager = ssh_port_manager(context)
+    change = manager.remove_ws_listener(port)
+    if context.dry_run:
+        return change.summary()
+    try:
+        write_settings(context.config, {"ssh_ws_listener_port": None})
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            manager.add_ws_listener(port)
+        raise DeizzenError(
+            f"the listener was removed but deizzen.yaml could not be updated ({exc}); "
+            "the listener was restored"
+        ) from exc
+    with context.database.session() as connection:
+        AuditLog(connection, context.config.environment).record(
+            actor=context.actor,
+            action="ssh.ws_listener_remove",
+            target=str(port),
+            outcome="success",
+            detail=f"dedicated SSH-WS listener removed; backup={change.backup_dir or 'none'}",
+            when=context.now,
+        )
+    context.config = Config.load(context.config.paths.config_file)
     return change.summary()
 
 

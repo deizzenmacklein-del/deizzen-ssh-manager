@@ -172,12 +172,13 @@ class InstallReport:
         lines.append("")
         lines.append("Next steps:")
         lines.append("  1. deizzen diagnose")
+        lines.append("  2. deizzen provision plan    (components, ports and certificates)")
         lines.append(
-            "  2. deizzen xray status       (install Xray separately if you need proxy protocols)"
+            "  3. deizzen provision xray --archive ... --sha256 ...  (optional proxy engine)"
         )
-        lines.append("  3. deizzen admin add <name> --role owner")
-        lines.append("  4. deizzen login")
-        lines.append("  5. deizzen schedule install  (automatic sampling and expiry)")
+        lines.append("  4. deizzen admin add <name> --role owner")
+        lines.append("  5. deizzen login")
+        lines.append("  6. deizzen schedule install  (automatic sampling and expiry)")
         return "\n".join(lines)
 
 

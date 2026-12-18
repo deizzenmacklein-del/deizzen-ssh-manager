@@ -164,6 +164,50 @@ def test_setup_creates_the_api_policy_and_managed_inbound(
     assert inbound.clients == 0
 
 
+def test_stage_api_creates_a_valid_engine_without_a_proxy_inbound(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, _runner, _ = engine
+    transaction = xray.stage_api()
+    xray.commit(transaction)
+    document = json.loads(xray.config_file.read_text(encoding="utf-8"))
+    assert any(item["tag"] == "api" for item in document["inbounds"])
+    assert [item["protocol"] for item in document["inbounds"]] == ["dokodemo-door"]
+
+
+def test_stage_set_tls_updates_only_the_managed_inbound(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config], tmp_path: Path
+) -> None:
+    xray, _runner, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    cert = tmp_path / "fullchain.pem"
+    key = tmp_path / "privkey.pem"
+    xray.commit(xray.stage_set_tls(Protocol.VLESS, cert, key))
+    document = json.loads(xray.config_file.read_text(encoding="utf-8"))
+    inbound = next(item for item in document["inbounds"] if item["tag"] == "deizzen-vless")
+    tls = inbound["streamSettings"]["tlsSettings"]
+    assert tls["certificates"] == [{"certificateFile": str(cert), "keyFile": str(key)}]
+    assert xray.inbound_tls(Protocol.VLESS) == (cert, key)
+
+
+def test_stage_set_tls_many_updates_every_inbound_in_one_transaction(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config], tmp_path: Path
+) -> None:
+    xray, _runner, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    xray.commit(xray.stage_setup(Protocol.VMESS))
+    cert = tmp_path / "fullchain.pem"
+    key = tmp_path / "privkey.pem"
+    transaction = xray.stage_set_tls_many((Protocol.VLESS, Protocol.VMESS), cert, key)
+    xray.commit(transaction)
+    document = json.loads(xray.config_file.read_text(encoding="utf-8"))
+    for tag in ("deizzen-vless", "deizzen-vmess"):
+        inbound = next(item for item in document["inbounds"] if item["tag"] == tag)
+        assert inbound["streamSettings"]["tlsSettings"]["certificates"] == [
+            {"certificateFile": str(cert), "keyFile": str(key)}
+        ]
+
+
 def test_trojan_setup_requires_tls(tmp_path: Path) -> None:
     xray = XrayEngine(config_for(tmp_path), FakeXrayRunner())
     with pytest.raises(ValidationError, match="TLS"):
@@ -195,6 +239,20 @@ def test_a_validation_error_does_not_echo_a_credential(
         xray.stage_add_user(Protocol.VLESS, credential)
     assert VLESS_ID not in str(raised.value)
     assert "<redacted>" in str(raised.value)
+
+
+def test_commit_preserves_the_managed_config_mode_and_owner(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, _, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    os.chmod(xray.config_file, 0o640)
+    before = xray.config_file.stat()
+    credential = new_credential(Protocol.VLESS)
+    xray.commit(xray.stage_add_user(Protocol.VLESS, credential))
+    after = xray.config_file.stat()
+    assert after.st_mode & 0o777 == 0o640
+    assert (after.st_uid, after.st_gid) == (before.st_uid, before.st_gid)
 
 
 def test_commit_keeps_one_previous_configuration(

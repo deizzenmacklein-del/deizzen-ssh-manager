@@ -711,3 +711,54 @@ def test_ssh_port_set_requires_explicit_confirmation(
     code, _out, err = run(capsys, "ssh-port", "set", "2222")
     assert code == 1
     assert "--yes" in err
+
+
+def test_cli_parser_accepts_provision_and_ws_listener_commands() -> None:
+    parser = cli_module.build_parser()
+    plan = parser.parse_args(["provision", "plan"])
+    assert plan.action == "plan"
+    xray = parser.parse_args(
+        ["provision", "xray", "--archive", "/tmp/xray.zip", "--sha256", "a" * 64]
+    )
+    assert xray.archive == Path("/tmp/xray.zip")
+    ws_status = parser.parse_args(["ssh-port", "ws-status"])
+    assert ws_status.action == "ws-status"
+    ws_add = parser.parse_args(["ssh-port", "ws-add", "10022", "--yes"])
+    assert ws_add.port == 10022 and ws_add.yes is True
+
+
+def test_ws_listener_add_and_remove_require_confirmation(
+    installation: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, _out, err = run(capsys, "ssh-port", "ws-add", "10022")
+    assert code == 1
+    assert "--yes" in err
+    code, _out, err = run(capsys, "ssh-port", "ws-remove")
+    assert code == 1
+    assert "--yes" in err
+
+
+def test_provision_plan_is_read_only(
+    installation: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = run(capsys, "provision", "plan")
+    assert code == 0
+    assert "production integration plan" in out
+    assert "COMPONENTS" in out and "ORBIT PORTS" in out
+
+
+def test_provision_tls_without_arguments_only_discovers(
+    installation: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = run(capsys, "provision", "tls")
+    assert code == 0
+    assert "certificate discovery" in out
+
+
+def test_provision_tls_rejects_a_half_supplied_pair(
+    installation: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = run(capsys, "provision", "tls", "--cert", "/tmp/cert.pem")
+    assert code == 1
+    assert out == ""
+    assert "--cert and --key" in err

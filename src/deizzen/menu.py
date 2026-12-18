@@ -27,9 +27,11 @@ from .commands import (
     activate_ssh_account,
     add_admin,
     backup_entry,
+    certificate_discovery_text,
     change_admin_password,
     change_ssh_password,
     collect_usage,
+    configure_certificate,
     create_backup,
     create_proxy_account,
     create_ssh_account,
@@ -41,6 +43,7 @@ from .commands import (
     disconnect_proxy_account,
     domain_set,
     domain_show,
+    integration_plan_text,
     list_admins,
     list_backups,
     login,
@@ -49,6 +52,7 @@ from .commands import (
     nginx_remove,
     nginx_status_text,
     prompt_password,
+    provision_xray_engine,
     proxy_connection_info,
     relay_install,
     relay_remove,
@@ -72,6 +76,9 @@ from .commands import (
     set_connection_limit,
     ssh_port_status_text,
     ssh_set_port,
+    ssh_ws_listener_add,
+    ssh_ws_listener_remove,
+    ssh_ws_listener_status_text,
     suspend_proxy_account,
     suspend_ssh_account,
     tls_status_text,
@@ -81,6 +88,8 @@ from .commands import (
     welcome_preview,
     welcome_set,
     welcome_status_text,
+    xray_uninstall,
+    xray_verify,
 )
 from .errors import DeizzenError
 from .models import Account, AccountStatus, Protocol
@@ -177,6 +186,7 @@ class InteractiveMenu:
             "more.relay": self.relay_menu,
             "more.nginx": self.nginx_menu,
             "more.sshport": self.ssh_port_menu,
+            "more.integration": self.integration_menu,
         }
 
     def admin_actions(self) -> dict[str, Callable[[], object]]:
@@ -284,6 +294,9 @@ class InteractiveMenu:
             "relay.restart": self.restart_relay,
             "relay.port": self.change_relay_port,
             "relay.remove": self.remove_relay,
+            "relay.ws": self.show_ws_listener,
+            "relay.ws_add": self.add_ws_listener,
+            "relay.ws_remove": self.remove_ws_listener,
         }
 
     def relay_menu(self) -> None:
@@ -328,6 +341,71 @@ class InteractiveMenu:
 
     def show_tls(self) -> None:
         self.say(tls_status_text(self.context))
+
+    def integration_actions(self) -> dict[str, Callable[[], object]]:
+        return {
+            "integration.plan": self.show_integration_plan,
+            "integration.xray": self.install_xray,
+            "integration.certificates": self.show_certificates,
+            "integration.tls": self.apply_certificate_paths,
+            "integration.verify": self.verify_xray,
+            "integration.xray_remove": self.remove_xray_unit,
+        }
+
+    def integration_menu(self) -> None:
+        self._submenu(
+            "PRODUCTION INTEGRATION", navigation.INTEGRATION_MENU, self.integration_actions()
+        )
+
+    def show_integration_plan(self) -> None:
+        self.say(integration_plan_text(self.context))
+
+    def install_xray(self) -> None:
+        self.say(integration_plan_text(self.context))
+        archive = _ask("Reviewed Xray release zip: ")
+        if not archive:
+            self.say("cancelled")
+            return
+        digest = _ask("SHA-256 of the zip: ")
+        if not digest:
+            self.say("cancelled")
+            return
+        if _ask("Install this binary and managed unit? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(provision_xray_engine(self.context, archive, digest))
+
+    def show_certificates(self) -> None:
+        self.say(certificate_discovery_text(self.context))
+
+    def apply_certificate_paths(self) -> None:
+        cert = _ask("Certificate/full chain PEM: ")
+        key = _ask("Private key PEM: ")
+        if not cert or not key:
+            self.say("cancelled")
+            return
+        service = _ask("Apply to both, nginx or xray? [both]: ") or "both"
+        restart = _ask("Restart the managed Xray unit now? [y/N]: ").lower() in {"y", "yes"}
+        self.context.refresh_time()
+        self.say(configure_certificate(self.context, cert, key, services=service, restart=restart))
+
+    def verify_xray(self) -> None:
+        report, failed = xray_verify(self.context)
+        self.say(report)
+        if failed:
+            self.say("One or more Xray checks failed; nothing was changed by this check.")
+
+    def remove_xray_unit(self) -> None:
+        self.say(
+            "This stops and removes only deizzen-xray.service. The binary, configuration, "
+            "accounts and usage rows are kept."
+        )
+        if _ask("Remove the managed Xray unit? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(xray_uninstall(self.context))
 
     def ssh_actions(self) -> dict[str, Callable[[], object]]:
         return {
@@ -701,6 +779,37 @@ class InteractiveMenu:
         self.context.refresh_time()
         self.say(relay_set_port(self.context, port))
         self.say(relay_status_text(self.context))
+
+    def show_ws_listener(self) -> None:
+        self.say(ssh_ws_listener_status_text(self.context))
+
+    def add_ws_listener(self) -> None:
+        self.say(ssh_ws_listener_status_text(self.context))
+        port = _ask("Dedicated sshd listener port: ")
+        if not port:
+            self.say("cancelled")
+            return
+        self.say(
+            "DEIZZEN will add a second Port to sshd, validate it with 'sshd -t', reload "
+            "SSH and verify that both the direct and relay listeners answer. The direct "
+            "SSH port and its existing sessions are not changed."
+        )
+        if _ask("Add the relay listener? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(ssh_ws_listener_add(self.context, port))
+
+    def remove_ws_listener(self) -> None:
+        self.say(ssh_ws_listener_status_text(self.context))
+        if _ask("Remove the DEIZZEN-managed relay listener? [y/N]: ").lower() not in {
+            "y",
+            "yes",
+        }:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(ssh_ws_listener_remove(self.context))
 
     def remove_relay(self) -> None:
         self.say(

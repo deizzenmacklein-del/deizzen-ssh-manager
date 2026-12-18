@@ -25,9 +25,11 @@ from .commands import (
     activate_ssh_account,
     add_admin,
     backup_entry,
+    certificate_discovery_text,
     change_admin_password,
     change_ssh_password,
     collect_usage,
+    configure_certificate,
     create_backup,
     create_proxy_account,
     create_ssh_account,
@@ -39,6 +41,7 @@ from .commands import (
     domain_check,
     domain_set,
     domain_show,
+    integration_plan_text,
     list_admins,
     list_backups,
     list_proxy_accounts,
@@ -53,6 +56,7 @@ from .commands import (
     nginx_status_text,
     port_report,
     prompt_password,
+    provision_xray_engine,
     read_password_from_stdin,
     recent_audit,
     recent_operations,
@@ -78,6 +82,9 @@ from .commands import (
     set_connection_limit,
     ssh_port_status_text,
     ssh_set_port,
+    ssh_ws_listener_add,
+    ssh_ws_listener_remove,
+    ssh_ws_listener_status_text,
     suspend_proxy_account,
     suspend_ssh_account,
     tls_status_text,
@@ -89,6 +96,7 @@ from .commands import (
     welcome_status_text,
     xray_setup,
     xray_status_text,
+    xray_uninstall,
     xray_verify,
 )
 from .errors import DeizzenError, ValidationError
@@ -283,6 +291,22 @@ def build_parser() -> argparse.ArgumentParser:
     ssh_port_set_parser.add_argument(
         "--yes", action="store_true", help="confirm the change without a prompt"
     )
+    ssh_port_subparsers.add_parser(
+        "ws-status", help="show the dedicated SSH-WebSocket sshd listener"
+    )
+    ssh_port_ws_add = ssh_port_subparsers.add_parser(
+        "ws-add", help="add the dedicated loopback sshd listener used by the relay"
+    )
+    ssh_port_ws_add.add_argument("port", type=int)
+    ssh_port_ws_add.add_argument(
+        "--yes", action="store_true", help="confirm the sshd reload without a prompt"
+    )
+    ssh_port_ws_remove = ssh_port_subparsers.add_parser(
+        "ws-remove", help="remove only the DEIZZEN-managed relay listener"
+    )
+    ssh_port_ws_remove.add_argument(
+        "--yes", action="store_true", help="confirm the sshd reload without a prompt"
+    )
 
     welcome = subparsers.add_parser("welcome", help="manage the static SSH login banner")
     welcome_subparsers = welcome.add_subparsers(dest="action", required=True)
@@ -386,6 +410,42 @@ def build_parser() -> argparse.ArgumentParser:
         "--restart",
         action="store_true",
         help="restart the configured Xray unit after the configuration validates",
+    )
+    xray_uninstall_parser = xray_subparsers.add_parser(
+        "uninstall", help="stop and remove only the DEIZZEN-managed Xray unit"
+    )
+    xray_uninstall_parser.add_argument("--yes", action="store_true", help="do not ask")
+
+    provision = subparsers.add_parser(
+        "provision", help="inspect and provision the production integrations"
+    )
+    provision_subparsers = provision.add_subparsers(dest="action", required=True)
+    provision_subparsers.add_parser(
+        "plan", help="read-only component, listener, port and certificate plan"
+    )
+    provision_xray_parser = provision_subparsers.add_parser(
+        "xray", help="install a checksum-verified Xray binary and managed unit"
+    )
+    provision_xray_parser.add_argument(
+        "--archive", type=Path, required=True, help="reviewed Xray release zip"
+    )
+    provision_xray_parser.add_argument("--sha256", required=True, help="SHA-256 of the release zip")
+    provision_xray_parser.add_argument(
+        "--no-unit", action="store_true", help="install the binary only; do not create a unit"
+    )
+    provision_xray_parser.add_argument(
+        "--force", action="store_true", help="replace an existing binary with a different digest"
+    )
+    provision_tls_parser = provision_subparsers.add_parser(
+        "tls", help="find or apply an existing certificate pair"
+    )
+    provision_tls_parser.add_argument("--cert", type=Path, help="certificate/full chain PEM")
+    provision_tls_parser.add_argument("--key", type=Path, help="private key PEM")
+    provision_tls_parser.add_argument(
+        "--service", choices=["both", "nginx", "xray"], default="both"
+    )
+    provision_tls_parser.add_argument(
+        "--restart", action="store_true", help="restart the managed Xray unit after applying"
     )
 
     database = subparsers.add_parser("db", help="database maintenance")
@@ -808,6 +868,28 @@ def _dispatch_ssh_port(args: argparse.Namespace, context: AppContext) -> int:
     if args.action == "status":
         print(ssh_port_status_text(context))
         return EXIT_OK
+    if args.action == "ws-status":
+        print(ssh_ws_listener_status_text(context))
+        return EXIT_OK
+    if args.action == "ws-add":
+        if not context.dry_run and not args.yes:
+            print(
+                "deizzen: adding a second sshd listener reloads SSH; re-run with --yes "
+                "after confirming the port is free.",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+        print(ssh_ws_listener_add(context, str(args.port)))
+        return EXIT_OK
+    if args.action == "ws-remove":
+        if not context.dry_run and not args.yes:
+            print(
+                "deizzen: removing the relay listener reloads SSH; re-run with --yes.",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+        print(ssh_ws_listener_remove(context))
+        return EXIT_OK
     if args.action == "set":
         if not context.dry_run and not args.yes:
             print(
@@ -1067,6 +1149,39 @@ def _dispatch(
     if args.command == "usage":
         return _dispatch_usage(args, context)
 
+    if args.command == "provision":
+        if args.action == "plan":
+            print(integration_plan_text(context))
+            return EXIT_OK
+        if args.action == "xray":
+            print(
+                provision_xray_engine(
+                    context,
+                    args.archive,
+                    args.sha256,
+                    install_unit=not args.no_unit,
+                    force=args.force,
+                )
+            )
+            return EXIT_OK
+        if args.action == "tls":
+            if (args.cert is None) != (args.key is None):
+                raise ValidationError("--cert and --key must be supplied together")
+            if args.cert is None:
+                print(certificate_discovery_text(context))
+                return EXIT_OK
+            print(
+                configure_certificate(
+                    context,
+                    args.cert,
+                    args.key,
+                    services=args.service,
+                    restart=args.restart,
+                )
+            )
+            return EXIT_OK
+        raise ValidationError(f"unknown provision action {args.action!r}")
+
     if args.command == "xray":
         if args.action == "status":
             print(xray_status_text(context))
@@ -1075,6 +1190,15 @@ def _dispatch(
             report, failed = xray_verify(context)
             print(report)
             return EXIT_FAILED_CHECKS if failed else EXIT_OK
+        if args.action == "uninstall":
+            if not context.dry_run and not args.yes:
+                print(
+                    "deizzen: removing the Xray unit stops proxy clients; re-run with --yes.",
+                    file=sys.stderr,
+                )
+                return EXIT_ERROR
+            print(xray_uninstall(context))
+            return EXIT_OK
         print(
             xray_setup(
                 context,

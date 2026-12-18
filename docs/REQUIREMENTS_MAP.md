@@ -197,7 +197,9 @@ as ORB-008 and ORB-009.
 | --- | --- | --- |
 | Installer for Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` | `scripts/install.sh` + `deizzen.installer`; end-to-end on Ubuntu 22.04.5 and 24.04.5 base filesystems, preflight refuses 26.04/other releases, the tree verifies, and `--upgrade` keeps data |
 | Domain prompt during installation | `IMPLEMENTED AND VERIFIED` | `--domain` is validated by the installer and written once; an existing configuration is preserved. The installer warns when no domain was supplied |
-| Protocol installation, port-conflict checks | `PARTIALLY IMPLEMENTED` | DEIZZEN still never installs Xray/Nginx/relay; `ports check`, the protocol screen and `xray setup` detect a listening port and refuse a conflicting inbound. `relay set-port` and `ssh-port set` change their ports with backup, validation, verification and rollback (ORB-016) |
+| Protocol installation, port-conflict checks | `PARTIALLY IMPLEMENTED` | `deizzen provision xray` installs a reviewed, checksum-verified Xray binary and hardened unit; `provision plan` reports OpenLiteSpeed/CyberPanel/X-UI/Nginx/Xray/relay listeners and conflicts without changing them. Nginx and the relay still need their explicit commands. `relay set-port`, `ssh-port set` and `ssh-port ws-add/ws-remove` use backup, validation, verification and rollback (ORB-016) |
+| Managed Xray binary and unit | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `xray_install.py`: SHA-256 match, one archive member, binary backup, API-only first configuration, dedicated service account, hardened unit, start rollback. Simulated tests only; the owner's VPS was not touched |
+| Certificate discovery and hand-off | `PARTIALLY IMPLEMENTED` | `provision tls` finds Let's Encrypt/acme.sh/DEIZZEN pairs, validates expiry/key match and updates managed Xray inbounds. No ACME issuance or renewal (ORB-015) |
 
 ## §13 Automated daily management
 
@@ -247,7 +249,7 @@ as ORB-008 and ORB-009.
 | Requirement | Status | Evidence |
 | --- | --- | --- |
 | Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 → 431 → 563 → 616 → 660 → 724 → 734 (Phase 6) → 797 (Phase 7) → 840 (Phase 8) → 861 (release gate) → 864 after the proxy-accounting drift fix; every previous assertion kept except ones whose specified behaviour changed (six timers instead of four, schema 8) |
-| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | 864-test suite on 3.10.22 and 3.12.16 (development host; 861 at the release gate); the 797-test Phase 7 suite also passed on 3.10.12 (Ubuntu 22.04.5) and 3.12.3 (Ubuntu 24.04.3). The release-gate relay/Nginx/Xray/port checks ran on both booted guests, not the full suite inside them |
+| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | 921-test suite on 3.10.22 and 3.12.16 (development host; 861 at the release gate); the 797-test Phase 7 suite also passed on 3.10.12 (Ubuntu 22.04.5) and 3.12.3 (Ubuntu 24.04.3). The release-gate relay/Nginx/Xray/port checks ran on both booted guests, not the full suite inside them |
 | Lint, format, strict typing | `IMPLEMENTED AND VERIFIED` | `ruff check`, `ruff format --check`, `mypy --strict` |
 | SSH lifecycle on a real host | `IMPLEMENTED AND VERIFIED` | See the verification record |
 | Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` through the release gate: the suite, lint, format and strict typing passed in both official base images; booted QEMU guests with systemd 249/255 ran the collector/expiry/health timers, `Persistent` catch-up, failure recovery, relay, Nginx, Xray under systemd, a safe SSH port change and real reboots with no double count |

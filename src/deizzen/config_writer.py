@@ -34,6 +34,32 @@ def write_setting(config: Config, key: str, value: Any, path: Path | None = None
     _atomic_write(target, yaml.safe_dump(existing, sort_keys=True, default_flow_style=False))
 
 
+def write_settings(config: Config, values: dict[str, Any], path: Path | None = None) -> None:
+    """Write several settings as one rollback-safe operation.
+
+    A half-written certificate change would leave Nginx and Xray pointing at
+    different files, so the original bytes are restored if any key fails.
+    """
+    target = path or config.paths.config_file
+    previous = target.read_bytes() if target.is_file() else None
+    if previous is not None:
+        backup = target.with_name(target.name + ".deizzen-backup")
+        backup.unlink(missing_ok=True)
+        backup.write_bytes(previous)
+        os.chmod(backup, 0o600)
+    try:
+        for key, value in values.items():
+            write_setting(config, key, value, path=target)
+    except Exception:
+        if previous is None:
+            target.unlink(missing_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(previous)
+            os.chmod(target, 0o600)
+        raise
+
+
 def _atomic_write(target: Path, content: str) -> None:
     try:
         target.parent.mkdir(parents=True, exist_ok=True)

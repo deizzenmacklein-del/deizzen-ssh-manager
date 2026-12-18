@@ -87,10 +87,13 @@ Automatic timers are **not** installed by this command. Add them explicitly:
 sudo deizzen schedule install
 ```
 
-DEIZZEN does not create an Xray unit or obtain a TLS certificate. After the
-installer, these are explicit administrator actions:
+DEIZZEN does not install Nginx or obtain a TLS certificate. After the installer,
+these are explicit administrator actions:
 
 ```bash
+sudo deizzen provision plan      # read-only components, ports and certificates
+sudo deizzen provision xray --archive Xray.zip --sha256 <digest>
+sudo deizzen ssh-port ws-add 10022 --yes   # relay-facing sshd listener
 sudo deizzen relay install       # optional SSH-WebSocket unit
 sudo deizzen nginx apply         # optional Nginx front end, requires nginx
 sudo deizzen welcome set --text "..."   # optional SSH login banner
@@ -98,13 +101,16 @@ sudo deizzen ssh-port status     # inspect the SSH listener
 sudo deizzen ssh-port set 2200 --yes    # guarded port change; open 2200 first
 ```
 
-`deizzen relay install` writes and starts `deizzen-ssh-ws.service`; it does not
-create the dedicated sshd listener, which must be configured separately and
-bound to loopback. `deizzen nginx apply` validates the generated site with
-`nginx -t` and `nginx -T` before reloading and never edits another site.
-`deizzen welcome set` validates the banner with `sshd -t` and `sshd -T`. None of
-these commands installs a package or obtains a certificate; use the distribution
-package manager and an ACME client for that.
+`deizzen provision xray` installs only a reviewed, checksum-verified release and
+creates `deizzen-xray.service`; `deizzen xray setup <protocol>` adds the inbound.
+`deizzen ssh-port ws-add` creates the dedicated loopback listener, and
+`deizzen relay install` refuses to start when that target is not listening.
+`deizzen nginx apply` validates the generated site with `nginx -t` and `nginx -T`
+before reloading and never edits another site. `deizzen welcome set` validates
+the banner with `sshd -t` and `sshd -T`. None of these commands installs Nginx or
+obtains a certificate; use the distribution package manager and an ACME client
+for that. The coexistence workflow is in
+[`PRODUCTION_SETUP.md`](PRODUCTION_SETUP.md).
 
 `deizzen ssh-port set <port> --yes` keeps a timestamped backup of the active
 `sshd` file, validates the candidate with `sshd -t`, reloads the running unit

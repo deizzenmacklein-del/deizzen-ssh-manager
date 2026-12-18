@@ -111,6 +111,31 @@ def test_every_ssh_port_option_has_a_handler(context: commands.AppContext) -> No
     assert all(callable(handler) for handler in handlers.values())
 
 
+def test_every_relay_option_has_a_handler(context: commands.AppContext) -> None:
+    menu = InteractiveMenu(context)
+    handlers = menu.relay_actions()
+    expected = {option.action for option in navigation.RELAY_MENU if option.action != "back"}
+    assert set(handlers) == expected
+    assert all(callable(handler) for handler in handlers.values())
+
+
+def test_every_integration_option_has_a_handler(context: commands.AppContext) -> None:
+    menu = InteractiveMenu(context)
+    handlers = menu.integration_actions()
+    expected = {option.action for option in navigation.INTEGRATION_MENU if option.action != "back"}
+    assert set(handlers) == expected
+    assert all(callable(handler) for handler in handlers.values())
+
+
+def test_integration_plan_is_read_only_and_renders(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, output = drive(context, monkeypatch, ["L", "15", "1", "B", "B", "12"])
+    assert code == 0
+    assert "production integration plan" in output
+    assert "OpenSSH" in output
+
+
 def test_every_maintenance_option_has_a_handler(context: commands.AppContext) -> None:
     menu = InteractiveMenu(context)
     handlers = menu.maintenance_actions()

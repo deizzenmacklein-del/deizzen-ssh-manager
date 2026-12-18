@@ -330,7 +330,7 @@ def test_installer_writes_an_enabling_unit_and_refuses_a_foreign_listener(
         fake,
         unit_dir=tmp_path / "systemd",
         python="/opt/deizzen/venv/bin/python",
-        listening={8080: "test"},
+        listening={8080: "test", 10022: "test"},
     )
     change = manager.install()
     assert manager.unit_path.is_file()
@@ -345,9 +345,20 @@ def test_install_refuses_a_port_owned_by_another_service(config: Config, tmp_pat
         configured,
         fake,
         unit_dir=tmp_path / "systemd",
-        listening={8080: "nginx"},
+        listening={8080: "nginx", 10022: "test"},
     )
     with pytest.raises(ValidationError, match="already listening"):
+        manager.install()
+    assert not manager.unit_path.exists()
+
+
+def test_install_refuses_a_missing_sshd_target(config: Config, tmp_path: Path) -> None:
+    fake = FakeHost(systemd_available=True)
+    configured = make_config(config, tmp_path)
+    manager = relay.RelayManager(
+        configured, fake, unit_dir=tmp_path / "systemd", listening={8080: "test"}
+    )
+    with pytest.raises(ValidationError, match="not listening"):
         manager.install()
     assert not manager.unit_path.exists()
 
@@ -357,7 +368,7 @@ def test_remove_stops_only_the_relay_unit(config: Config, tmp_path: Path) -> Non
     fake.systemd_units[relay.UNIT] = "active"
     configured = make_config(config, tmp_path)
     manager = relay.RelayManager(
-        configured, fake, unit_dir=tmp_path / "systemd", listening={8080: "test"}
+        configured, fake, unit_dir=tmp_path / "systemd", listening={8080: "test", 10022: "test"}
     )
     manager.install()
     change = manager.remove()
@@ -371,7 +382,11 @@ def test_dry_run_never_writes_or_calls_systemd(config: Config, tmp_path: Path) -
     fake.systemd_units[relay.UNIT] = "active"
     configured = make_config(config, tmp_path)
     manager = relay.RelayManager(
-        configured, fake, unit_dir=tmp_path / "systemd", dry_run=True, listening={8080: "test"}
+        configured,
+        fake,
+        unit_dir=tmp_path / "systemd",
+        dry_run=True,
+        listening={8080: "test", 10022: "test"},
     )
     change = manager.install()
     assert change.dry_run is True

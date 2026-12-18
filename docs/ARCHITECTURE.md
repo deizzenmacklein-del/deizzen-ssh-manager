@@ -1,6 +1,6 @@
 # DEIZZEN architecture
 
-The current Phase 6 state implements the application foundation, the ORBIT
+The current 0.8.0 state implements the application foundation, the ORBIT
 console, real SSH account management, the full account receipt, PAM-enforced
 simultaneous login limits, measured per-account bandwidth and quota enforcement,
 SSH vs SSH-WebSocket transport accounting, genuine Trojan, VLESS and VMess
@@ -45,12 +45,15 @@ ssh_manager.py    xray.py (config, API, credential store)
       |                 |
 login_limits.py   relay.py / nginx.py / welcome.py (managed host units)
       |                 |
+integration.py (read-only)  xray_install.py / certificates.py (explicit setup)
+      |                 |
 accounts.py + audit.py + database.py
       |
 run.py (argv)     filesystem (atomic) + SQLite (WAL, foreign keys, migrations)
       |
 Linux host: useradd, usermod, chage, chpasswd, userdel
 sshd: dedicated listener, banner drop-in
+Existing panels: inspected, never modified (OpenLiteSpeed/CyberPanel/X-UI)
 Nginx: one managed site, validated before reload
 Xray engine: configuration, loopback HandlerService/StatsService
 ```
@@ -101,6 +104,9 @@ result instead of a guessed value:
 | `login_limits.py` | PAM `maxlogins` detection and the managed limits file block |
 | `relay.py` | Restricted SSH-WebSocket listener, framing, unit generation and its install/restart/port lifecycle |
 | `nginx.py` | One managed Nginx site, `nginx -t`/`-T` validation, TLS inspection and rollback |
+| `integration.py` | Read-only host inventory: components, listener owners, port conflicts and certificate discovery |
+| `xray_install.py` | Checksum-verified Xray binary install, service account and hardened unit with rollback |
+| `certificates.py` | Validate an existing certificate pair, save its paths and update managed Xray inbounds |
 | `welcome.py` | Managed SSH banner file/drop-in, `sshd -t`/`-T` validation and reload |
 | `expiry.py` | Timezone-aware expiry sweep |
 | `scheduler.py` | Systemd unit generation, timer installation, the sampling `flock` and `maintenance_runs` history |

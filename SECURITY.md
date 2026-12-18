@@ -51,6 +51,11 @@ Do not include passwords, keys or host details in a public report.
   engine credential travels in a mode-0600 temporary file, never in the command
   line. `systemctl restart` is only issued by an explicit
   `deizzen xray setup --restart`.
+* `deizzen provision xray` accepts only a local archive and a matching SHA-256.
+  It reads exactly one `xray` member, writes it atomically, verifies it with
+  `xray version`, and restores the previous binary if the configuration test or
+  unit start fails. The previous binary is kept as `<xray>.deizzen-backup`.
+  There is no unpinned download and no `curl | bash`.
 * `deizzen.run.SubprocessRunner` is the only place that starts a process.
 * Login limits are written to one marked block in
   `/etc/security/limits.d/deizzen.conf`. The file is replaced atomically with
@@ -64,6 +69,12 @@ Do not include passwords, keys or host details in a public report.
   refuses a port owned by another listener or one assigned to the relay/Xray
   configuration. A reload does not terminate existing SSH sessions; the
   operator is still told to open the new port in the firewall first.
+* `deizzen ssh-port ws-add` adds only a marked `ListenAddress 127.0.0.1:<port>`
+  block for the relay. If the existing config has no `ListenAddress`, it first
+  writes the addresses sshd is observed to use for the direct port, so adding
+  the loopback listener cannot remove the main public listener. It validates
+  with `sshd -t`, reloads, verifies that both listeners answer, and restores the
+  previous file on failure. `ws-remove` removes only that block.
 
 ## Privileges
 
@@ -100,6 +111,12 @@ Do not include passwords, keys or host details in a public report.
   database safety copy on upgrade, and refuses a second non-upgrade install when
   a database exists. `--install-packages` is opt-in and installs only core
   distribution tools.
+* `deizzen provision plan` is read-only. It inspects existing listeners and
+  files but does not stop, start, rebind or edit them. `deizzen provision xray`
+  creates a dedicated `deizzen-xray` account; its unit runs with
+  `CAP_NET_BIND_SERVICE` only, not root. The Xray configuration is group-readable
+  by that service and only root can change it. A TLS key must be made readable by
+  that group explicitly; DEIZZEN never changes a private key's permissions.
 * The relay is installed as `deizzen-ssh-ws.service` with `DynamicUser=yes`,
   `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`, `NoNewPrivileges=yes` and
   `ProtectSystem=strict`, so it has no root filesystem or credential access. It

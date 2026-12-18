@@ -343,7 +343,10 @@ def check_database(database: Database) -> list[Check]:
 
 
 def check_ssh_configuration(config: Config) -> list[Check]:
-    reading = resolve_ssh_port(config.paths.sshd_config)
+    reading = resolve_ssh_port(
+        config.paths.sshd_config,
+        exclude=(config.ssh_ws_listener_port,) if config.ssh_ws_listener_port else (),
+    )
     if reading.available:
         return [
             Check("SSH configuration", CheckStatus.OK, f"port {reading.port} from {reading.source}")

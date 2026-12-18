@@ -124,6 +124,26 @@ ACME issuance/renewal, an encrypted or off-host backup, a clean-host disaster
 recovery that recreates Linux users/Xray clients, or an external firewall/NAT.
 Those gaps are recorded below and in [`VERIFICATION.md`](VERIFICATION.md).
 
+## Production integration update (2026-12-18)
+
+This follow-up did not create a new phase or change the status vocabulary. It
+added an explicit setup path for a host that already runs OpenLiteSpeed,
+CyberPanel and X-UI:
+
+| ID | What changed | Evidence / remaining gap |
+| --- | --- | --- |
+| ORB-001 | `deizzen provision xray` installs a checksum-verified binary and hardened unit; `xray setup` can then create the managed inbounds | Unit tests for digest mismatch, ambiguous archive, failed binary, unit conflict, restore and API-only configuration. A third-party client and the owner's VPS remain untested |
+| ORB-006 | The same installer removes the "binary/config/unit missing" blocker before the lifecycle starts | Lifecycle code is unchanged; a real provisioned engine has not been driven by a third-party client |
+| ORB-007 | `deizzen ssh-port ws-add/ws-remove` creates only the dedicated loopback listener; `relay install` now refuses a target that is not listening | Simulated sshd validation/rollback; real relay still needs the owner's host and an HTTP Custom client |
+| ORB-010 | The installer still does not install Xray/Nginx; the separate `provision` workflow is the explicit setup path and shows conflicts before changes | `provision plan` tests; build/install on Ubuntu is unchanged |
+| ORB-015 | `deizzen provision tls` discovers Let's Encrypt/acme.sh/DEIZZEN pairs, validates them and updates managed Xray inbounds; ACME issuance/renewal is still absent | Certificate tests with a supplied reading; no ACME run |
+| ORB-016 | The dedicated SSH-WS listener is added with `sshd -t`, reload, both-listener verification and rollback, without changing the direct SSH port | New simulated tests; a live second-listener change remains to be repeated on the owner's host |
+| ORB-014 / ORB-003 | No change to the managed Nginx site or sample-time quota enforcement | Existing limitations remain |
+
+The production setup guide is [`PRODUCTION_SETUP.md`](PRODUCTION_SETUP.md). It
+does not claim that the owner's Contabo VPS, DNS, firewall or CyberPanel reverse
+proxy was modified.
+
 ## ORB-001 - Trojan, VLESS and VMess bandwidth accounting
 
 **Status:** `IMPLEMENTED BUT NOT FULLY VERIFIED`.

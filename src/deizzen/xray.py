@@ -459,6 +459,27 @@ class XrayEngine:
                 return client
         return None
 
+    def inbound_tls(self, protocol: Protocol) -> tuple[Path, Path] | None:
+        """The certificate/key pair a managed inbound actually uses, if any."""
+        raw = self._require_inbound(self.load(), protocol)
+        stream = raw.get("streamSettings")
+        if not isinstance(stream, dict) or str(stream.get("security", "")) != "tls":
+            return None
+        tls = stream.get("tlsSettings")
+        if not isinstance(tls, dict):
+            return None
+        certificates = tls.get("certificates")
+        if not isinstance(certificates, list) or not certificates:
+            return None
+        first = certificates[0]
+        if not isinstance(first, dict):
+            return None
+        cert = first.get("certificateFile")
+        key = first.get("keyFile")
+        if not isinstance(cert, str) or not isinstance(key, str) or not cert or not key:
+            return None
+        return Path(cert), Path(key)
+
     # -- validation and staging -------------------------------------------- #
 
     def validate_text(self, text: str) -> CommandResult:
@@ -526,13 +547,57 @@ class XrayEngine:
             )
         return self._stage(document)
 
+    def stage_api(self) -> ConfigTransaction:
+        """Create the loopback API and statistics plumbing without an inbound.
+
+        Installers use this to write a valid first configuration before the
+        administrator chooses Trojan, VLESS or VMess. It is validated like any
+        other candidate and does not add a proxy listener.
+        """
+        if self.config_file.exists():
+            document = self.load()
+        else:
+            document = {"inbounds": [], "outbounds": [{"protocol": "freedom", "tag": "direct"}]}
+        self._ensure_api(document)
+        return self._stage(document)
+
+    def stage_set_tls(self, protocol: Protocol, cert: Path, key: Path) -> ConfigTransaction:
+        """Point one managed inbound at a certificate without changing its port."""
+        return self.stage_set_tls_many((protocol,), cert, key)
+
+    def stage_set_tls_many(
+        self, protocols: tuple[Protocol, ...], cert: Path, key: Path
+    ) -> ConfigTransaction:
+        """Point several managed inbounds at one certificate in a single transaction.
+
+        Staging each protocol separately would snapshot the same pre-change
+        document every time, so committing them in sequence would leave only the
+        last change. This method loads once, applies every change, and validates
+        the combined candidate before it can replace the live file.
+        """
+        document = self.load()
+        for protocol in protocols:
+            raw = self._require_inbound(document, protocol)
+            stream = raw.get("streamSettings")
+            if not isinstance(stream, dict):
+                stream = {}
+            tls = stream.get("tlsSettings")
+            if not isinstance(tls, dict):
+                tls = {}
+            tls["certificates"] = [{"certificateFile": str(cert), "keyFile": str(key)}]
+            stream["security"] = "tls"
+            stream["tlsSettings"] = tls
+            raw["streamSettings"] = stream
+        return self._stage(document)
+
     def commit(self, transaction: ConfigTransaction) -> None:
         if not transaction.changed:
             return
         try:
             if transaction.previous_text:
                 _atomic_write(transaction.backup_path, transaction.previous_text, mode=0o600)
-            _atomic_write(transaction.path, transaction.new_text, mode=0o600)
+            mode, uid, gid = _metadata_for(transaction.path)
+            _atomic_write(transaction.path, transaction.new_text, mode=mode, uid=uid, gid=gid)
         except OSError as exc:
             raise BackendError(f"cannot write the Xray configuration: {exc}") from exc
 
@@ -540,7 +605,10 @@ class XrayEngine:
         """Put the previous file back after a failed activation."""
         try:
             if transaction.previous_text:
-                _atomic_write(transaction.path, transaction.previous_text, mode=0o600)
+                mode, uid, gid = _metadata_for(transaction.path)
+                _atomic_write(
+                    transaction.path, transaction.previous_text, mode=mode, uid=uid, gid=gid
+                )
             else:
                 transaction.path.unlink(missing_ok=True)
         except OSError as exc:
@@ -900,7 +968,23 @@ def _address_host(address: str) -> str:
     return host
 
 
-def _atomic_write(path: Path, text: str, mode: int) -> None:
+def _metadata_for(path: Path) -> tuple[int, int | None, int | None]:
+    """The mode and owner/group a replaced configuration must keep.
+
+    The managed unit runs as ``deizzen-xray`` and reads a root-owned,
+    group-readable configuration. A plain ``os.replace`` would create a new
+    root-owned 0600 inode and break the next engine start.
+    """
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        return 0o600, None, None
+    return status.st_mode & 0o777, status.st_uid, status.st_gid
+
+
+def _atomic_write(
+    path: Path, text: str, mode: int, uid: int | None = None, gid: int | None = None
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(dir=str(path.parent), prefix=".deizzen-", suffix=".tmp")
     try:
@@ -909,6 +993,8 @@ def _atomic_write(path: Path, text: str, mode: int) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(name, mode)
+        if uid is not None and gid is not None:
+            os.chown(name, uid, gid)
         os.replace(name, path)
     except Exception:
         Path(name).unlink(missing_ok=True)
