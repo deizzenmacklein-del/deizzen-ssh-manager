@@ -1,0 +1,823 @@
+# Verification record and how to repeat it
+
+This page records what was actually executed, on which machine, and how to run
+the same checks again. The rule from `AGENTS.md` applies throughout: a feature is
+only "verified" when the check ran and its result was seen.
+
+## What is proven
+
+| Claim | Proof | Where it ran |
+| --- | --- | --- |
+| DEIZZEN creates, renews, suspends, activates, re-passwords, expires and deletes real Linux accounts | `getent passwd`, `chage --list`, `getent shadow` before and after each step; home directory and limits entry gone after delete | Amazon Linux 2023, and a real Ubuntu 22.04.5 root filesystem |
+| A stored limit is enforced by PAM at login | second `ssh` session refused with `There were too many logins for '<user>'` (exit status 254); limit 2 refused the third session; removing the limit let the next session through | Amazon Linux 2023, Ubuntu 22.04.5, Ubuntu 24.04.5 |
+| The password on the receipt is the real one | the printed password authenticated a real `ssh` login | all three hosts |
+| Detection follows the distribution's PAM chain | Ubuntu ships `session required pam_limits.so` in `/etc/pam.d/sshd`; the Red Hat family reaches it through `session include password-auth`; both are detected, a non-session include is not | unit tests plus the three hosts |
+| Ubuntu 22.04 and 24.04 compatibility | 864-test suite on Python 3.10.22/3.12.16 (861 at the release gate); the 797-test Phase 7 suite also passed on the distro Pythons. `deizzen diagnose`, account lifecycle, PAM enforcement, systemd 249/255 validation, and booted systemd runs with relay, Nginx, Xray, timers, port change and reboots | Ubuntu base images and booted QEMU guests, 22.04.5/24.04.3; the booted guests ran scripted operational checks, not the full suite |
+| No password reaches a log, the database or a command line | `grep` over `application.log` and `audit.log` after a full lifecycle | development host |
+| Per-account bandwidth is measured, not estimated | a real 4 MiB transfer attributed to the right account to the byte (`bytes_acked:5681942` stored as `5681942`), a second sample adding `0 B`, unrelated connections excluded | Ubuntu 22.04.5 with a real `sshd` and client |
+| An exhausted SSH quota really stops the account | quota 1 MiB -> `1 suspended`; `/usr/sbin/nologin`, locked password, both open sessions terminated, next login `Permission denied` (exit 5); raise quota + `activate` restored login | Ubuntu 22.04.5 |
+| Xray proxy accounts are real engine clients | setup, config validation, add/remove via the HandlerService, `inbounduser` verification, and create/suspend/activate/renew/delete for Trojan, VLESS and VMess | Xray 26.11.9 on the development host |
+| Proxy traffic is measured per identity | three real Xray clients fetched a known HTTPS page; StatsService reported each identity separately and the ledger stored the exact deltas; a replay added zero | Xray 26.11.9 on the development host |
+| An Xray restart does not corrupt accounting | after restart the counter was `32256` down / `5226` up; the sample stored that full amount because the `statssys` uptime identity changed, instead of subtracting the old baseline | Xray 26.11.9 on the development host |
+| Revoking a proxy client works | after removing the VLESS user the next VLESS connection failed while a VMess client still returned HTTP 200 | Xray 26.11.9 on the development host |
+| A proxy identity's established sessions can be closed | `deizzen disconnect alice --protocol vless` closed the VLESS socket (`1 established socket(s) closed`, engine count 0) while the VMess socket from another address stayed established; a fresh VLESS request returned 200 | Xray 26.11.9, two clients in separate network namespaces |
+| A quota suspension closes the exhausted proxy socket | `usage set bob 1M` + `usage sample` suspended bob (`16.1 MiB over quota`), closed one socket and refused the next VMess request (`000`); a fresh VLESS request still returned `200` | Xray 26.11.9 |
+| A shared source address is refused | alice and carol both online from `10.200.0.2`; `disconnect alice` reported `1 shared address(es) left alone`, closed no socket and both stayed online | Xray 26.11.9 |
+| SSH-WS and direct SSH are separate ledger rows | a real sshd on ports 2222 and 10022, one session each: rows `ssh 1,421,349 down / 3,045 up` and `ssh-ws 2,835,321 down / 3,981 up` for one account; a second sample added `0 B`; both count against one quota | Development host, real sshd and SSH clients |
+| Quota overshoot is measured, not assumed | 8 MiB quota at 1 MiB/s: 0.50 MiB over at 1 s, 1.08 MiB at 2 s, 4.84 MiB at 5 s; 12 MiB at 4 MiB/s: 1.29 MiB over at 1 s and 0.49 MiB at 2 s; the SSH-WS listener at 1 MiB/s/1 s measured the same 0.50 MiB. The earlier 2 MiB/1 s run measured about 1.008 MiB on three attempts. Enforcement is at sample time. | Development host, real sshd and SSH clients; SSH-WS on a separate sshd listener |
+| The safe SSH port change is validated and reversible | `ssh-port set` on booted Ubuntu changed 22 -> 2200, `sshd -t` accepted the file, the service reloaded, the new SSH banner was read on 2200, the old port closed and a backup was written; an existing SSH session answered a command across the change | Booted Ubuntu 22.04.5 and 24.04.3; existing-session check on Amazon Linux 2023 with a real sshd |
+| Relay, Nginx, Xray, health timer and timers survive a real reboot | booted guests: relay unit, Nginx, Xray unit, collector, expiry and health timers active after reboot; a real SSH login through Nginx -> relay -> sshd still worked; VLESS account state and 8,389,192 bytes of usage were byte-identical; a post-boot sample added 0; health timer recorded a second run | Booted Ubuntu 22.04.5 (systemd 249.11) and 24.04.3 (255.4) QEMU guests, real reboot |
+| Xray runs under systemd on a booted Ubuntu host | `deizzen xray verify` passed; a real VLESS client transferred 4 MiB (4,194,596 bytes); after `systemctl restart deizzen-xray` a second 4 MiB transfer took the account to 8,389,192 bytes with no replay; a 100 B quota suspended the live client | Booted Ubuntu 22.04.5 and 24.04.3 guests with Xray 26.11.9 under systemd |
+| The relay unit starts with the venv interpreter | the first booted run found the unit had `/usr/bin/python3.12` and failed with `ModuleNotFoundError: deizzen`; `relay_python()` now keeps `sys.executable` instead of following the venv symlink, and the regression test passes | Found on booted Ubuntu; fixed and re-run on both guests |
+| Generated systemd units are valid | `systemd-analyze verify` exited 0 for all six generated units: collector, expiry and health service/timer pairs | Ubuntu 22.04.5 (systemd 249.11) and Ubuntu 24.04.5 (systemd 255.4) root filesystems |
+| The sampler timer actually fires | `deizzen schedule install` made both timers active; `systemctl list-timers` showed the next collector run, and `maintenance_runs` gained `source=timer` rows without a manual command | Booted Ubuntu 22.04.5 and 24.04.5 guests with systemd PID 1 |
+| A missed run is caught up | stopping the collector timer for 20-25 seconds left the run count unchanged; starting it again produced the missed run once (`Persistent=true`) | Booted Ubuntu 22.04.5 and 24.04.5 guests |
+| A failed run is recorded and recovery works | renaming `/usr/bin/ss` produced a `failed` run with `Usage sampling unavailable: 'ss' is not installed on this host`; restoring it produced the next successful run | Booted Ubuntu 22.04.5 and 24.04.5 guests |
+| Disable, re-enable, interval change and removal | disabled timer was inactive; enable made it active; `interval 30s` rewrote `OnCalendar=*-*-* *:*:0/30`; remove deleted only the four units (the Phase 6 set) and left the database and account rows intact | Booted Ubuntu 22.04.5 and 24.04.5 guests |
+| A real reboot preserves the ledger and timers | after reboot on 22.04.5 the schema, SSH usage row, quota-suspended account, run history and timers were intact; new timer runs resumed and the day total grew only by new traffic (5,613,218 / 8,431 bytes). On 24.04.5 a suspended account and its usage row survived, and the timer resumed; an expired account stayed expired after a third boot | Booted Ubuntu 22.04.5 and 24.04.5 guests, real reboot of each machine |
+| The host timezone is checked, not assumed | diagnostics reported `configured UTC; host Etc/UTC (/etc/localtime symlink)` as OK; temporarily setting `timezone: Europe/Berlin` produced a WARN naming both zones and the automation screen showed the same mismatch; restoring UTC returned OK | Booted Ubuntu 22.04.5 and 24.04.5 guests (`deizzen diagnose`) |
+| Timezone detection degrades safely | unit tests cover UTC aliases, a non-UTF-8 `/etc/timezone`, missing and dangling `/etc/localtime`, a copied localtime that matches `/etc/timezone`, and one that does not (reported as unknown, never a false match) | `tests/test_diagnostics.py` |
+| Every sampling interval is a valid calendar | `systemd-analyze calendar` accepted 15s, 30s, 1m, 2m, 5m, 10m, 15m, 30m, 1h and the daily 00:15 expression | Ubuntu 22.04.5 (systemd 249.11) and Ubuntu 24.04.5 (systemd 255.4) |
+| Run records and sampling lock | Unit tests run the installer against a simulated systemd, verify install/rollback/removal, assert a second flock holder is refused, and check success/failure/skipped/interrupted run rows | `tests/test_scheduler.py`, `tests/test_commands.py` |
+| The installer really installs | `scripts/install.sh` passed preflight, built a venv, installed the package, wrote the launcher/config, migrated schema 8, verified the tree and ran `deizzen diagnose`; a second run with `--upgrade` kept configuration and data | Ubuntu 22.04.5 (Python 3.10.12) and 24.04.5 (3.12.3) base filesystems with systemd binaries but no PID 1 |
+| Administrator roles are enforced in the backend | owner bootstrap, `login` created a 0600 session, `backup create` was refused without a session (`no authenticated administrator`), a viewer was refused `backup:create` while `list ssh` still worked, logout removed access | the same two Ubuntu filesystems |
+| Backup and restore are real | `backup create` produced a 0600 archive, `list` showed schema/app/secrets, `verify` rechecked every member, `restore latest --yes` kept a safety archive, migrated schema 8 and reported the replaced files | the same two Ubuntu filesystems and `tests/test_backup.py` |
+| Xray operational state is checked, not assumed | `deizzen xray verify` reported OK for binary/version, `xray run -test`, managed inbounds, real listener and StatsService; the unit row was `unknown` because the host has no systemd | Xray 26.11.9 on the development host |
+| Xray restart continuity (Phase 7 re-run) | sample 1 stored 6.2 KiB, the engine was restarted, sample 2 stored 6.1 KiB; the account total became 12.3 KiB with no negative or replayed bytes. A 1 KiB quota then removed the live VLESS client from the engine and configuration | Xray 26.11.9 on the development host |
+| DNS and port checks are passive | `domain check`/`domain set` distinguish match, mismatch and unresolved; `ports check` lists listeners; `xray setup` refuses a port already listening | `tests/test_netcheck.py`, and a real listener check against the running engine |
+
+## Phase 8 release-gate evidence (2026-12-18)
+
+### Environments
+
+| Guest | OS | Kernel | systemd | Python | Role |
+| --- | --- | --- | --- | --- | --- |
+| 24.04 | Ubuntu 24.04.3 LTS | 6.8.0-155-generic | 255.4-1ubuntu8.19 | 3.12.3 | relay, Nginx, Xray, health timer, port change, reboot |
+| 22.04 | Ubuntu 22.04.5 LTS | 5.15.0-208-generic | 249.11-0ubuntu3.23 | 3.10.12 | same matrix |
+
+Both were disposable QEMU 11.0.0 guests (TCG, no KVM) with 2 vCPU, 2 GiB RAM
+and no network card. The project was installed from the current tree; real
+`sshd`, real Nginx, the generated relay unit and Xray 26.11.9 ran under systemd
+as PID 1. The guests were rebooted, checked, and discarded. The development
+host used for the SSH overshoot and existing-session checks is Amazon Linux
+2023; it is not an Ubuntu compatibility result.
+
+### What the booted guests actually showed
+
+* **Relay.** `deizzen relay install` wrote and started
+  `deizzen-ssh-ws.service`; the unit ran with the venv interpreter. A real
+  OpenSSH login through Nginx -> relay -> the dedicated sshd listener on 10022
+  succeeded before and after reboot. A plain GET to `/orbit` was refused, and
+  `/` returned 404.
+* **Nginx.** The managed site was accepted by `nginx -t`/`-T`, Nginx reloaded
+  through the real `systemctl reload nginx`, and port 443 served the managed
+  site. The self-signed certificate was accepted for the test; no ACME
+  issuance was involved.
+* **SSH port change.** With one active `Port 22`, `deizzen ssh-port set 2200
+  --yes` backed up the file, replaced the directive, passed `sshd -t`, reloaded
+  `ssh.service`, read the SSH banner on 2200 and observed that 22 had closed.
+  A second `Port 10022` was then added for the relay. On 22.04 both listeners
+  were present after the reboot. On Amazon Linux, an already open SSH session
+  answered a command written to it after the 2222 -> 2223 change, so the reload
+  did not terminate the administrator's existing session.
+* **Xray.** `deizzen xray setup vless` and a real Xray 26.11.9 unit started;
+  `deizzen xray verify` passed. A real VLESS client transferred a 4 MiB file
+  (4,194,596 bytes stored). `systemctl restart deizzen-xray` then a second
+  4 MiB transfer took the account to 8,389,192 bytes with no replay. A 100 B
+  quota suspended the live client and the next request failed. The account,
+  usage row and quota state were byte-identical after reboot, and the first
+  post-boot sample added 0.
+* **Health timer.** The `deizzen-health.timer` was moved to a one-minute test
+  schedule; it fired without a manual command (one `health` / `timer` /
+  `success` row) and fired again after reboot (1 -> 2).
+* **Reboot.** Both guests were rebooted. Relay, Nginx, Xray, collector, expiry
+  and health units were active; an SSH login through the relay still worked;
+  schema 8, accounts and `usage_daily` were unchanged; the post-boot sample did
+  not double count; `deizzen expire` reported `0 suspended`.
+
+The run timestamps in the guest logs are 2026-12-18 03:23:49 UTC (24.04 phase
+1), 03:26:33 UTC (24.04 phase 2), 03:27:41 UTC (22.04 phase 1) and 03:30:25 UTC
+(22.04 phase 2). Every assertion printed `PASS`, and both guests ended with
+`QA_RESULT=PASS`.
+
+### Quota overshoot measured
+
+The sampler is not a byte-exact cutoff. A real SSH client transferred at a
+controlled rate while `deizzen usage sample` ran on the stated interval; the
+figure is the account's stored bytes at lock time minus the quota.
+
+| Transport | Rate | Interval | Quota | Overshoot |
+| --- | --- | --- | --- | --- |
+| SSH | 1 MiB/s | 1 s | 8 MiB | 508,606 B |
+| SSH | 1 MiB/s | 2 s | 8 MiB | 1,136,590 B |
+| SSH | 1 MiB/s | 5 s | 8 MiB | 5,076,850 B |
+| SSH | 4 MiB/s | 1 s | 12 MiB | 1,357,610 B |
+| SSH | 4 MiB/s | 2 s | 12 MiB | 515,950 B |
+| SSH-WS listener | 1 MiB/s | 1 s | 8 MiB | 508,606 B |
+
+The 4 MiB/s / 2 s result is smaller than the 1 s result because the first
+sample happened later in that run; the overshoot depends on where the session
+is relative to the sample, not only on `rate x interval`. The safe statement is
+that a session can send up to the bytes that arrive in one sampling interval
+(plus the sample's own duration), and the observed maximum at 5 s was 4.84 MiB.
+At the 60-second default this is not a tight bound.
+
+A booted 24.04 Xray run with a server-side 1 MiB/s source measured 4,456,750 B
+(1 s) and 5,046,423 B (5 s) over an 8 MiB quota. The guest's sampler process is
+slow under TCG, so that run is evidence of the sample-time limitation, not a
+rate guarantee. No byte-exact claim is made for any protocol.
+
+### Defects found and fixed
+
+The first booted relay run failed with `ModuleNotFoundError: No module named
+'deizzen'`. The generated unit had `/usr/bin/python3.12`, not the venv path:
+`relay_python()` called `Path(sys.executable).resolve()`, and a venv `bin/python`
+is normally a symlink to the distribution interpreter. The function now keeps
+`sys.executable`; `tests/test_relay.py` pins the behaviour. The full relay,
+Nginx, Xray, timer and reboot matrix was re-run after the fix and passed.
+
+The SSH port path was then tightened: `ssh-port status` now reports the
+socket-activation explanation together with the sshd-config detail instead of
+discarding it; a file with no active `Port` but a trailing `Match` block gets the
+managed block inserted before `Match` (a `Port` after `Match` would never take
+effect); and an unreadable sshd file (including one with non-UTF-8 bytes) or an
+unwritable backup directory is reported as a normal command error instead of a
+traceback. `tests/test_ssh_port.py` covers these paths.
+
+A release-gate follow-up found a proxy-accounting hazard: `xray api statssys`
+reports `Uptime` in whole seconds, and deriving the engine start epoch from
+`time.time() - Uptime` flipped the value by one second between polls of a real
+Xray 26.11.9 process (`1797574431` / `1797574432`) even though the engine had not
+restarted. The collector treated each flip as a new engine and would count the
+whole cumulative counter again, inflating usage without traffic. It now treats
+up to two seconds of start-epoch drift as the same engine; a restart that moves
+the epoch further, or whose counters go backwards, still counts from zero.
+`tests/test_proxy_usage.py` covers the drift, the real restart and an empty
+identity that appears on a later sample.
+
+### Still not verified
+
+* A third-party HTTP Custom/HTTP Injector/Android client. OpenSSH-over-WebSocket
+  is real, but no app was driven (ORB-007).
+* ACME issuance/renewal. Only certificate inspection, expiry refusal and
+  deployment of an operator-supplied certificate are tested (ORB-015).
+* An encrypted or off-host backup and a clean-host disaster restore that
+  recreates Linux users or Xray clients (ORB-011).
+* A production-like network, external firewall/NAT behaviour and a public DNS
+  change (ORB-009/ORB-016).
+* OpenSSH socket activation (`ssh.socket`). `ssh-port set` refuses it with an
+  explanation because the socket unit owns the port; the verified path is
+  `ssh.service`.
+
+## Phase 7 evidence (2026-12-17)
+
+### Environments
+
+* **Ubuntu 24.04.5** official base root filesystem, Python 3.12.3, `systemd`
+  installed for its binaries but the image was not booted; apt installed
+  `python3-venv`, `iproute2`, `openssh-server`, `ca-certificates`, `tzdata` and
+  `systemd` for the run.
+* **Ubuntu 22.04.5** official base root filesystem, Python 3.10.12, same package
+  set and the same non-booted limitation.
+* **Amazon Linux 2023 development host**, Xray 26.11.9, for the real engine
+  restart and quota test. It has no `ss`, so the SSH sampler correctly reported
+  `SSH usage unavailable` during the Xray run; that does not affect the proxy
+  counter evidence.
+
+The Ubuntu trees were entered with `chroot`; they share the build host's kernel
+and are **not** booted systems. The installer does not need PID 1, but its
+`deizzen schedule install` step was not run there. The booted timer evidence is
+the Phase 6 QEMU run above.
+
+### Installer
+
+```bash
+# inside each Ubuntu base filesystem
+cd /opt/src
+bash scripts/install.sh --domain panel.example.com --yes
+python3 -m deizzen.installer verify
+```
+
+Observed: 11 PASS rows (OS, arch, Python, venv, timezone data, privileges,
+commands, disk, memory, source, ports), schema 8 created,
+`/etc/deizzen/deizzen.yaml` 0600,
+`/opt/deizzen/venv` symlink, `/usr/local/bin/deizzen`, and `verify` 4/4 PASS.
+The first 22.04 attempt found that the minimal image had no `tzdata`; the
+installer now checks it and the package list includes it. A second run with
+`--upgrade` kept the configuration and database.
+
+### Administrator roles
+
+```bash
+printf 'ownerpw123
+' | deizzen admin add owner --role owner --password-stdin
+printf 'ownerpw123
+' | deizzen login --username owner
+deizzen whoami
+deizzen logout
+deizzen backup create --label denied        # refused without a session
+printf 'ownerpw123
+' | deizzen login --username owner
+printf 'viewerpw
+' | deizzen admin add viewer1 --role viewer --password-stdin
+printf 'viewerpw
+' | deizzen login --username viewer1
+deizzen backup create --label viewer        # refused: viewer may not backup:create
+deizzen list ssh                            # allowed
+```
+
+The session file was `0600`; neither audit rows nor the session contained the
+password. A failed login was recorded as `auth.login failed`. The last-owner
+protection and the no-administrator bootstrap are covered by
+`tests/test_auth.py`.
+
+### Backup and restore
+
+```bash
+deizzen backup create --label first
+deizzen backup list
+deizzen backup verify
+deizzen backup restore latest --yes
+```
+
+`create` reported the archive path, checksum, schema 8 and `secrets: included`;
+`verify` checked 2 files and reported `valid`; `restore` wrote a safety archive,
+replaced the database and configuration, migrated and reported 0 accounts (the
+test database was empty) and the audit rows. The archive and sidecar were 0600.
+The round-trip with accounts, settings and audit history is covered by
+`tests/test_backup.py`.
+
+### Xray
+
+```bash
+deizzen xray setup vless
+deizzen xray verify
+deizzen create vless -u testvless -e 30d -q 1G
+curl -x socks5h://127.0.0.1:10808 https://example.com -o /dev/null
+deizzen usage sample
+kill <xray-server-pid>; xray run -config /tmp/xraytest/config.json &
+deizzen usage sample
+deizzen usage set testvless 1K --protocol vless
+deizzen usage sample
+```
+
+`xray verify` reported 7 OK (binary, version, config, `xray run -test`, managed
+inbounds, listener, StatsService) and 1 UNKNOWN (service unit: no systemd). The
+two samples stored 6.2 KiB and 6.1 KiB; the account grew to 12.3 KiB with no
+negative delta. The 1 KiB quota suspended the account, removed the client from
+the engine and configuration, and recorded `11.3 KiB` over quota. The live
+engine was stopped after the test. No booted Ubuntu Xray unit and no third-party
+client were involved, so ORB-001/ORB-006 stay open.
+
+### Full suite
+
+```bash
+pytest                 # 797 passed
+ruff check .           # All checks passed
+ruff format --check .  # formatted
+mypy                   # Success: no issues found
+```
+
+The suite runs without root. The installer tests use a fake venv runner; the
+Ubuntu runs above are the real filesystem evidence.
+
+## Phase 6 re-run: timer and reboot evidence (2026-12-17)
+
+The booted-guest checks were run again from scratch so that the observations, not
+only the conclusion, are recorded. Each guest was a disposable QEMU machine built
+from the Ubuntu base 22.04.5 and 24.04.5 root filesystems plus `systemd`,
+`linux-image-virtual`, `openssh-server`, `python3-venv`, `iproute2` and `procps`,
+then booted with systemd as PID 1. QEMU 11.0.0 ran in TCG mode (the development
+host has no `/dev/kvm`) with 2 vCPU and 1.5 GiB RAM, on an Amazon Linux 2023
+development host. Neither guest had a network card or an Xray engine, so the SSH
+sessions below are real logins to the guest's own `sshd` over loopback; proxy
+sampling is out of scope for this run and stays ORB-001. The guests are
+disposable and were discarded after the run, so the readings below were taken
+from `maintenance_runs`, `usage_daily`, `accounts`, `systemctl` and `journalctl`
+on the running machines.
+
+### ORB-004: what the timer actually did
+
+| Observation | Ubuntu 22.04.5 (systemd 249.11, Python 3.10.12) | Ubuntu 24.04.5 (systemd 255.4, Python 3.12.3) |
+| --- | --- | --- |
+| Install | `schedule install` at 22:49 UTC; both timers `enabled` + `active`; `list-timers` showed NEXT 22:49:17 with LAST `n/a` | install at 23:07 UTC; both timers `enabled` + `active`; NEXT 23:07:30 with LAST `n/a` |
+| Fires without help | runs 1-4 at 22:49:17, 22:49:33, 22:49:47, 22:50:03, all `source=timer, outcome=success` | runs 1-3 at 23:07:33, 23:07:48, 23:08:03, all `source=timer, outcome=success` |
+| Missed run caught up | timer stopped 22:50:50, still 8 runs at 22:51:36; started 22:51:36, exactly one run (id 9) at 22:51:39 | timer stopped 23:09:44, still 10 runs at 23:10:36; started 23:10:36, exactly one run (id 11) at 23:10:39 |
+| Failure recorded | `/usr/bin/ss` renamed at 22:51:53: runs 11 (22:52:03) and 12 (22:52:18) `failed` with `Usage sampling unavailable: 'ss' is not installed on this host`; `diagnose` showed `Automatic sampling WARN the last run failed at 2026-12-17 22:52 UTC` | same rename: run 13 `failed` with the same detail |
+| Recovery | `/usr/bin/ss` restored: run 13 `success` at 22:52:33; `diagnose` returned `OK ... last success 2026-12-17 22:52 UTC` | restored: run 15 `success` |
+| Disable / enable | `schedule disable --yes` left the timer `inactive`; `schedule enable` made it `active` | same result on both operations |
+| Interval change | `schedule interval 30s` rewrote `OnCalendar=*-*-* *:*:0/30`, restarted the timer (LAST 22:53:01, NEXT 22:53:30) | same rewrite; timer `active` afterwards |
+| Removal | the four Phase 6 units deleted, `list-timers --all` empty, 26 run rows plus every account and usage row still in the database, schema 7/7 | units deleted, run rows, accounts and usage rows retained |
+
+### ORB-005: what a real reboot changed
+
+**Ubuntu 22.04.5.** Before reboot (22:55:32 UTC): boot id
+`5b95e279-0412-44ad-866b-7446efd11268`, schema 7/7, `qa-bw` active with
+5,611,280 bytes used against a 1 GiB quota, `qa-exp` `expired` with a `nologin`
+shell, `qa-quota` `suspended` at 2,808,464 bytes against a 1,048,576-byte quota,
+usage rows `qa-bw 5,607,314/3,966` and `qa-quota 2,805,398/3,066`, 23 run rows.
+`systemctl reboot` was issued; `journalctl --list-boots` then showed the previous
+boot ending at 22:55:38 and a new boot id `5acba427-782e-4d9c-8c68-59d279f75fd0`
+at 22:55:47. After boot both timers were `enabled` and `active`; run 24 was
+recorded at 22:56:04 (`source=timer`, the `Persistent` catch-up) and run 25 at
+22:56:32. Schema, all three account states, the quota figures and both usage
+rows were byte-for-byte unchanged: no pre-reboot bytes were counted again. The
+post-boot collector logged `qa-quota was already suspended`, and `deizzen expire`
+reported `2 account(s) checked, 0 suspended`, so nothing was reactivated.
+
+**Ubuntu 24.04.5.** Before reboot (23:11:56 UTC): boot id
+`6fb6366b-c264-447b-885a-f0aee4c84b42`, schema 7/7, `qa24` active with 2,810,626
+bytes used, `qa24e` `expired`, `qa24q` `suspended` at 2,810,490 bytes against a
+1,048,576-byte quota, usage rows `2,806,303/4,323` and `2,806,303/4,187`, 16 run
+rows. After the reboot the boot id was `32caed5b-965e-4d41-b5fa-aab91599ca85`
+(23:12:26), both timers were `enabled` and `active`, and `journalctl -b -u
+deizzen-collector` showed the first post-boot run at 23:12:34 (id 18) followed by
+id 19 at 23:13:03. Ledger, account states and schema were unchanged. To exercise
+the interrupted-run path a `running` row was inserted with a start time an hour
+old; the next run marked it `failed ... interrupted before it reported a result`
+and recorded its own success as run 23 at 23:14:03.
+
+What this run does **not** show: Xray sampling under a booted unit (no engine in
+the guests), a reboot while Xray holds counter baselines, or behaviour under
+real load. Those remain with ORB-001.
+
+## What is not proven
+
+The full open-work list is [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md).
+In verification terms:
+
+* **A third-party client.** Real Xray clients connected through all three proxy
+  protocols; a real OpenSSH client connected through the relay and Nginx. No
+  Android/desktop HTTP Custom, HTTP Injector or VPN app was driven, so the
+  app-specific formats remain documented-only (ORB-007).
+* **ACME issuance and renewal.** Certificate inspection, key/chain checks,
+  expiry refusal and deployment of an operator-supplied certificate are tested;
+  DEIZZEN does not run an ACME client, and no public certificate was issued or
+  renewed (ORB-015).
+* **Encrypted/off-host backups and a clean-host disaster restore.** Archives are
+  checksummed, `0600`, safely restored and rollback-protected, but they are not
+  encrypted by DEIZZEN and no off-host copy is made. A restore does not
+  recreate missing Linux users (their passwords are not stored) or Xray clients
+  automatically (ORB-011).
+* **An exact quota cutoff.** Enforcement happens when a sample runs, not when a
+  byte limit is crossed. The measured overshoot is 0.50-4.84 MiB on SSH at
+  1-5 s intervals and 1-4 MiB/s, and the default 60 s interval was not
+  saturated; Xray uses the same sample-time rule. No byte-exact claim is made
+  (ORB-003).
+* **Production-like networking.** No external firewall/NAT was tested, no
+  public DNS record was changed, and the booted guests had no network card.
+  The port change is verified locally, not through a provider firewall (ORB-009,
+  ORB-016).
+* **A real production VPS.** Every booted test was a disposable QEMU guest on
+  the development host.
+
+## Open verification gaps
+
+| ID | Claim that must be proven | Planned check | Host needed | State |
+| --- | --- | --- | --- | --- |
+| ORB-001 | Proxy traffic is attributed to the right account | Two clients on two protocols, known transfers, per-user StatsService counters compared with an independent measurement; restart, replay and cross-account checks | Booted Ubuntu with Xray | Implemented and exercised on booted Ubuntu 22.04.5/24.04.3 with Xray under systemd; third-party client pending |
+| ORB-002 | SSH-WS traffic is separate or provably inseparable | Direct and WebSocket logins with known transfers; compare listener, relay map and sshd counters; record the result either way | Booted Ubuntu with the relay | Verified through the real relay on booted Ubuntu, and with a dedicated listener for the 1 MiB/2 MiB split |
+| ORB-003 | The quota overshoot bound is measured | Saturate at a known rate, sample at a fixed interval, measure bytes over quota over several runs; confirm no collateral lock | Booted Ubuntu with the sampler | 1/2/5 s at 1 MiB/s and 1/2 s at 4 MiB/s measured; the default 60 s interval and a byte-exact cutoff are not achieved |
+| ORB-004 | The sampler runs automatically and recovers | Timer fires, missed run catches up, duplicate run adds nothing, failure is logged, restart preserves the schedule | Booted Ubuntu 22.04 and 24.04 | Verified on booted 22.04.5 and 24.04.5: firing, catch-up, failure/recovery, disable/re-enable, interval, removal |
+| ORB-005 | A reboot loses no accounting and restores state | Snapshot, reboot, verify ledger/baselines/timer/quota/expiry, sample again, confirm no duplicate and no lost history | Booted Ubuntu 22.04 and 24.04 | Verified on both: real reboot, ledger/account/quota/expiry persisted, timer resumed, no duplicate, stale run recovered |
+
+## Recipes for the open items
+
+These recipes are for the remaining evidence. ORB-001/002/004/005/016 have now
+been exercised with real software on booted Ubuntu guests; the still-open items
+need a third-party client, an ACME account, or an off-host backup target. Run
+all of them on disposable hosts only.
+
+### ORB-001: proxy accounting and enforcement (implemented, Ubuntu pending)
+
+1. Create two proxy accounts on different protocols (for example VLESS and
+   Trojan) with known quotas, and connect two real clients.
+2. Transfer a known file through each client; record the independent byte count.
+3. Query the engine's per-user counters through the version-matched StatsService
+   API over loopback, then run `deizzen usage sample`.
+4. Compare each account's stored delta with its own transfer. Neither account may
+   receive the other's bytes.
+5. Run the same sample again: it must add zero. Restart the engine, transfer a
+   little more, and confirm the collector treats the reset counters as a new
+   baseline rather than a negative delta.
+6. Set a small quota, transfer past it, sample, and confirm the real engine
+   credential is revoked or disabled and the next connection fails. Confirm a
+   second account is untouched.
+
+### ORB-002: SSH-WS separation
+
+The accounting layer can be proven without the relay by using a second sshd
+listener:
+
+1. Configure `ssh_ws_listener_port` to a second `Port` in `sshd_config` (for
+   example 10022) and keep the direct SSH port (for example 2222).
+2. Create one SSH account and hold one login on each port at the same time.
+3. Transfer a known volume on each session, then run `deizzen usage sample`
+   while both are open.
+4. `usage_daily` must hold one `ssh` row and one `ssh-ws` row for the account;
+   the account total must be their sum, not double, and a second sample must add
+   zero.
+5. The relay path was repeated with a real OpenSSH client through Nginx on
+   booted Ubuntu and after reboot. A real HTTP Custom app was not driven, so the
+   app row remains ORB-007.
+
+### ORB-003: overshoot measurement
+
+1. Set a small quota on a test account and start a transfer at a known rate
+   (for example 1 MiB/s).
+2. Sample on a fixed interval (for example once per second). The account must
+   be locked on the first sample at or above the quota.
+3. Read `accounts.used_bytes` at lock time and subtract the quota. Repeat several
+   times on an idle host.
+4. Report the observed overshoot and the interval. The release gate measured
+   0.50 MiB at 1 s, 1.08 MiB at 2 s and 4.84 MiB at 5 s for 8 MiB at 1 MiB/s;
+   12 MiB at 4 MiB/s measured 1.29 MiB at 1 s. The SSH-WS listener measured the
+   same 0.50 MiB at 1 s. Confirm only the target account was locked. Do not call
+   this exact.
+
+### ORB-013: proxy sessions and targeted disconnect
+
+1. Put two clients in different network namespaces or on different public
+   addresses, and connect one VLESS and one VMess client. Confirm
+   `xray api statsonlineiplist --server 127.0.0.1:10085 -all` reports both.
+2. `sudo deizzen disconnect <vless-account> --protocol vless --yes`. The VLESS
+   server socket must disappear, the engine count must become 0, and the VMess
+   socket must stay established. A fresh VLESS connection must still work unless
+   the account was suspended.
+3. Set a tiny quota on the VMess account and run `deizzen usage sample`. It must
+   be suspended, its socket must close, its next connection must fail, and a
+   fresh VLESS request must still return 200.
+4. Connect a second VLESS account from the same source address as the first.
+   `disconnect` must report `shared address(es) left alone` and close nothing.
+5. Still open: a per-account simultaneous-connection limit. The selected Xray
+   API has no enforcement for it, so DEIZZEN refuses to store one.
+
+### ORB-016: safe SSH port change
+
+1. Open the intended new port in the firewall/NAT and keep a second root
+   session open. Run `deizzen ssh-port status` to record the old port, unit and
+   live socket.
+2. Run `sudo deizzen ssh-port set <new-port> --yes`. It must write a timestamped
+   backup, pass `sshd -t`, reload the unit, read an SSH banner on the new port
+   and show the old port closed.
+3. From the still-open second session, write a command and confirm it answers;
+   a reload must not terminate the existing session.
+4. Force a failure (for example a candidate that `sshd -t` rejects) and confirm
+   the previous file is restored and the old port still works.
+5. Repeat on both Ubuntu targets and record the listeners before and after a
+   reboot. A second `Port` directive for the relay listener is a separate,
+   deliberate step; `ssh-port set` refuses more than one active `Port` so it
+   cannot silently remove the dedicated SSH-WS listener. A host using
+   `ssh.socket` is refused because the socket unit, not `sshd_config`, owns the
+   listening port; the recipe above assumes `ssh.service`.
+
+### ORB-004: automatic sampler (run on booted Ubuntu; result recorded above)
+
+Already checked on the target systemd versions: `systemd-analyze verify` accepts
+all six generated units, and `systemd-analyze calendar` accepts every supported
+interval and the daily expression (Ubuntu 22.04.5 systemd 249.11 and 24.04.3
+systemd 255.4). The following steps were then run on both booted guests.
+
+1. Install the sampler unit and timer on a booted Ubuntu host:
+   `sudo deizzen schedule install`, then `deizzen schedule status`.
+2. `systemctl list-timers deizzen-collector.timer` must show the next run; let it
+   fire and check `maintenance_runs` and the application/journal log for one
+   completed run with `source=timer`.
+3. Stop the timer, wait past a scheduled run, start it again, and confirm
+   `Persistent=true` runs the missed sample once. A duplicate run must add `0 B`.
+4. Force a failure (for example make the ledger read-only for one run) and
+   confirm it is recorded as `failed` and reported by `deizzen diagnose`, not
+   silently swallowed.
+5. Restart the application and confirm the timer and ledger are unaffected.
+6. Run a manual `deizzen usage sample` while the timer's service is active and
+   confirm one run is `skipped` by the lock and the ledger does not gain the
+   same bytes twice.
+
+### ORB-005: reboot recovery (run on booted Ubuntu; result recorded above)
+
+1. On a booted Ubuntu 22.04 or 24.04 host with `deizzen schedule install`
+   completed, record `usage_daily` totals, the schema version, open baselines,
+   quota states, account states and the enabled timers. Keep one account locked
+   for quota and one expired account.
+2. Reboot the host, wait for the timers, and confirm they start.
+3. Re-read the same rows: every total, run record and audit event must be
+   present, the schema version unchanged, the locked account still locked, the
+   expired account still expired, and no account reactivated.
+4. Run a sample and confirm it does not count the pre-reboot connections again.
+   The boot id in the baseline key must separate the boots.
+5. Confirm `Persistent=true` caught up a run missed during the reboot and that
+   the timer's next run is shown by `deizzen schedule status`.
+6. Repeat on the other Ubuntu LTS release and record both results here. Both
+   were run: 22.04.5 rebooted at 21:21:52 UTC and 24.04.5 at 21:39:01 UTC; the
+   observed rows are listed in "What is proven".
+
+## Recipe: prove Xray proxy accounting and revocation
+
+Run as root on a disposable host where Xray is already installed. The example
+uses a temporary configuration and TLS certificate; do not point it at a
+production server.
+
+```bash
+# 1. Tell DEIZZEN where the engine is, then add managed inbounds explicitly
+sudo deizzen xray setup vless --restart
+sudo deizzen xray setup vmess --restart
+sudo deizzen xray setup trojan --restart      # xray_tls_cert/key must be set
+
+sudo deizzen xray status
+#   Binary: /usr/local/bin/xray (present)
+#   Version: Xray ...
+#   API: 127.0.0.1:10085 (reachable)
+#   Managed inbounds: VLESS tag=deizzen-vless port=... clients=0 ...
+
+# 2. Create one account per protocol, then connect a real Xray client to each
+sudo deizzen create vless -u qa-vless -e 2d
+sudo deizzen create vmess -u qa-vmess -e 2d
+sudo deizzen create trojan -u qa-trojan -e 2d   # password prompt
+
+# 3. After each client fetches a known page, read the engine's own counters
+xray api statsquery --server 127.0.0.1:10085 -pattern 'user>>>'
+
+# 4. Record and compare. The first run counts the cumulative counter; a second
+#    run with no traffic must add zero.
+sudo deizzen usage sample
+sudo deizzen usage sample
+
+# 5. Restart Xray, send a little traffic, sample again. The new counter must be
+#    counted in full, not subtracted from the old baseline.
+sudo systemctl restart deizzen-xray
+sudo deizzen usage sample
+
+# 6. Quota revocation: set a tiny quota, sample, then try the client again.
+sudo deizzen usage set qa-vless 1M --protocol vless
+sudo deizzen usage sample
+xray api inbounduser --server 127.0.0.1:10085 -tag deizzen-vless
+#    the qa-vless email is absent; a new VLESS connection is refused
+#    the VMess client still connects
+
+# 7. Explicit restoration, then clean up
+sudo deizzen usage set qa-vless 1G --protocol vless
+sudo deizzen activate qa-vless --protocol vless
+sudo deizzen delete qa-vless --protocol vless --yes
+```
+
+Recorded on the development host with Xray 26.11.9: the three clients produced
+`5398/871`, `5399/871` and `5375/871` bytes (down/up); the ledger stored those
+deltas exactly. A restart produced a VLESS counter of `32256/5226`, which was
+stored in full. Removing the VLESS client made the next VLESS connection fail
+while VMess still returned `200`. An already established VLESS download kept
+growing after the removal, which is the documented limitation.
+
+What this recipe does **not** prove: a booted Ubuntu unit, a phone client, or
+termination of an established proxy connection. Those remain open.
+
+## Recipe: prove PAM `maxlogins` on any host
+
+Run as root on a disposable machine; it creates a real account and needs a
+running `sshd`.
+
+```bash
+# 1. Create an account with a limit through DEIZZEN
+printf 'QaPassword!2026\n' | sudo deizzen create ssh -u qa-limit -e 1d -c 1 --password-stdin
+
+# 2. Confirm the host is ready to enforce it
+sudo deizzen limits            # "PAM enforcement : confirmed"
+grep -n pam_limits /etc/pam.d/sshd || true
+
+# 3. Hold one interactive session open, then try a second one
+ssh -tt -p <port> qa-limit@<host> 'sleep 30' &
+sleep 3
+ssh -tt -p <port> qa-limit@<host> 'echo second session'
+# expected: "There were too many logins for 'qa-limit'." and a non-zero exit
+
+# 4. Boundary: with -c 2, two sessions held at once work and a third is refused
+sudo deizzen limits qa-limit --max 2
+
+# 5. Removal: with the limit gone, a third concurrent session connects
+sudo deizzen limits qa-limit --unlimited
+
+# 6. Clean up
+sudo deizzen delete qa-limit --yes
+```
+
+Two behaviours to watch for, both measured:
+
+* **`-tt` matters.** `pam_limits` counts `utmp` records and OpenSSH writes one
+  only for a session that gets a terminal. `ssh host command` and `ssh -N` (a
+  forward without a shell) are therefore **not** counted. The limits screen says
+  so, and so does `README.md`.
+* **No `/run/utmp`, no enforcement.** With that file missing, `pam_limits` has
+  nothing to count and a limit of 1 lets any number of sessions in. DEIZZEN
+  treats a missing file as "cannot enforce" and refuses to store a limit.
+
+If a host has no `pam_limits.so` in the sshd PAM stack, DEIZZEN refuses the limit
+and prints the line to add. Do not remove or comment that line on a host that has
+stored limits: they would silently stop being applied.
+
+## Recipe: check Ubuntu 22.04 and 24.04 without a VPS
+
+The official base images are a few tens of megabytes and run in a chroot on any
+x86-64 Linux host with root, which is enough for userspace checks (the toolchain,
+the PAM stack, `useradd`/`chage`, and `sshd` with real logins).
+
+```bash
+mkdir -p /tmp/ubuntu && cd /tmp/ubuntu
+curl -sSLO https://cdimage.ubuntu.com/ubuntu-base/releases/22.04/release/ubuntu-base-22.04.5-base-amd64.tar.gz
+curl -sSLO https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-amd64.tar.gz
+mkdir -p r22 r24 && sudo tar -xzf ubuntu-base-22.04.5-base-amd64.tar.gz -C r22
+sudo tar -xzf ubuntu-base-24.04.5-base-amd64.tar.gz -C r24
+
+# chroot needs network, /proc, /dev and a resolver
+for r in r22 r24; do
+  sudo cp /etc/resolv.conf $r/etc/resolv.conf
+  sudo mount --bind /proc $r/proc && sudo mount --bind /dev $r/dev
+done
+
+# dependencies the project needs on a minimal image
+sudo chroot r22 /bin/bash -c 'export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+  python3 python3-venv ca-certificates tzdata openssh-server passwd'
+
+# the project, its tests and the dashboard's checks
+# (run from the checkout; drop .git and caches from the copy)
+sudo mkdir -p r22/opt/deizzen-src
+sudo tar -c --exclude=.git --exclude=__pycache__ . | sudo tar -x -C r22/opt/deizzen-src
+sudo chroot r22 /bin/bash -c 'python3 -m venv /opt/venv &&
+  /opt/venv/bin/pip install -q -e "/opt/deizzen-src[dev]" &&
+  cd /opt/deizzen-src && /opt/venv/bin/pytest && /opt/venv/bin/deizzen diagnose'
+```
+
+Notes from the runs:
+
+* `tzdata` is required: without it `zoneinfo` cannot resolve the configured
+  timezone and the application fails at startup.
+* `pam_loginuid` in Ubuntu's stack worked inside the chroot, so real logins could
+  be attempted there. `/run/utmp` had to be created by hand because no systemd
+  runs in a chroot to do it; on a booted host the `F! /run/utmp` tmpfs rule does.
+* `systemctl` is absent in the base image, which is why `deizzen diagnose` reports
+  the SSH service as `UNKNOWN` there instead of guessing.
+
+## Recipe: prove per-account bandwidth and quota enforcement
+
+Run as root on a disposable machine with a running `sshd`. `iproute2` and
+`procps` are the only extras and both ship with Ubuntu.
+
+```bash
+# 1. An account with a quota, created through DEIZZEN
+printf 'QaPassword!2026\n' | sudo deizzen create ssh -u qa-bw -e 2d -q 1G --password-stdin
+
+# 2. Log in and push a known amount of traffic (base64 keeps the terminal safe)
+sshpass -p 'QaPassword!2026' ssh -tt -o StrictHostKeyChecking=no \
+  qa-bw@<host> 'dd if=/dev/zero bs=1M count=4 2>/dev/null | base64 -w 1000; sleep 60' > /tmp/out.bin &
+
+# 3. Measure while the session is open
+sleep 8
+sudo deizzen usage sample
+#   Usage sample at ...: 1 account connection(s) measured, 5.4 MiB attributed
+#     qa-bw: down 5.4 MiB, up 5.8 KiB
+sudo deizzen usage show qa-bw        # quota, day, month, lifetime, history
+
+# 4. A second sample must add nothing while the session is idle
+sudo deizzen usage sample            # "0 B attributed"
+
+# 5. Enforcement: a 1 MiB quota on an account that already used 5.4 MiB
+sudo deizzen usage set qa-bw 1M
+sudo deizzen usage sample            # "1 suspended", "locked qa-bw: quota exhausted"
+
+# 6. Check the host, not the report
+getent passwd qa-bw                  # shell is /usr/sbin/nologin
+getent shadow qa-bw | cut -d: -f1,2  # password starts with '!'
+ps -p <client pids>                  # the open sessions are gone
+ssh -p <port> qa-bw@<host> true      # "Permission denied", exit 5
+
+# 7. Restore
+sudo deizzen usage set qa-bw 5G
+sudo deizzen activate qa-bw
+ssh -p <port> qa-bw@<host> 'echo works'
+
+# 8. Clean up
+sudo deizzen delete qa-bw --yes
+```
+
+What to look for:
+
+* the measured download is *slightly* larger than the bytes the client received
+  (`wc -c /tmp/out.bin`), because the counters include SSH framing;
+* the sample report lists how many connections were ignored as "outside managed
+  accounts" - on a busy host that number is large and correct;
+* a `UNKNOWN` quota state means the protocol has no counter source; it must never
+  become `EXHAUSTED` on its own.
+
+On a host without root, `ss` cannot show other users' processes, so attribution
+is impossible: DEIZZEN then reports `usage unavailable ... requires root` instead
+of showing zero.
+
+## Phase 8 evidence (2026-12-18)
+
+### Environment
+
+* **Development host:** Amazon Linux 2023, kernel 6.18, Python 3.12.16 and
+  Python 3.10.22 (uv-managed).
+* **Real software used:** OpenSSH 9.9p1 (`sshd` and client), Nginx 1.30.7,
+  OpenSSL 3.5.8, `ss` from iproute2 6.10. Xray was **not** installed for this
+  run.
+* **Not available in this run:** a booted Ubuntu 22.04/24.04 guest, a
+  third-party HTTP Custom/Android client, and a production VPS. Phase 6's
+  booted-guest timer and reboot evidence remains the Ubuntu systemd evidence.
+
+### Relay, real SSH login and split accounting
+
+A real sshd listened on 2222 (direct) and 10022 (the relay target, loopback).
+The relay listened on 8080 with path `/`; a small loopback WebSocket-to-TCP
+bridge was used as the SSH `ProxyCommand`. No third-party application was
+involved.
+
+```bash
+deizzen relay status                 # configured, unit/socket state
+deizzen relay install                # writes deizzen-ssh-ws.service and starts it
+ssh -o ProxyCommand='<websocket bridge>' orbitwstest@127.0.0.1 'echo RELAY_SSH_OK'
+```
+
+Observed: `RELAY_SSH_OK` and `orbitwstest`; a normal `GET /` without the
+WebSocket upgrade was rejected with HTTP 400 and sshd was never contacted.
+The relay unit text uses `DynamicUser=yes`, `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`
+and `ProtectSystem=strict`; `User=root` is absent. `systemd-analyze verify`
+accepted the generated unit. It allows `AF_UNIX` as well as `AF_INET`/`AF_INET6`
+because Python's asyncio event loop creates an `AF_UNIX` self-pipe at startup.
+
+An account made a 1 MiB direct transfer and a 2 MiB transfer through the relay.
+A sample taken while both sessions were open stored:
+
+```
+ssh     3201 down / 1052065 up
+ssh-ws  3237 down / 2101793 up
+```
+
+A second sample added no duplicate bytes. This is the end-to-end proof for
+ORB-002; the remaining ORB-007 gap is the third-party client.
+
+A second run set the account quota to 1 MiB, transferred 3 MiB through the
+relay, and sampled. The account was locked, the relay session ended, the shell
+became `/usr/sbin/nologin`, and the next SSH-through-relay attempt was refused.
+The audit recorded the measured overshoot; enforcement was still at sample time,
+not byte-exact (ORB-003).
+
+### Nginx and TLS
+
+A real Nginx 1.30.7 was started with a temporary configuration that included
+the managed site. `deizzen nginx apply` wrote the site and a symlink; `nginx -t`
+accepted it and `nginx -T` showed the site was included.
+
+```
+GET /       -> HTTP/1.1 404 Not Found
+GET /orbit  -> HTTP/1.1 101 Switching Protocols
+```
+
+An SSH login through Nginx -> relay -> sshd returned
+`NGINX_RELAY_SSH_OK` and `orbitrelay`. A second run used a self-signed
+certificate on 9443: the managed site rendered `listen 9443 ssl`, `nginx -t` and
+`nginx -T` accepted and included it, a TLS client received `HTTP/1.1 101
+Switching Protocols` on `/orbit`, and an SSH login through TLS -> Nginx ->
+relay -> sshd returned `TLS_NGINX_RELAY_SSH_OK` / `orbitrelay`. The
+release-gate run then repeated the managed site on booted Ubuntu 22.04.5/24.04.3
+and used the real `systemctl reload nginx`; the site, the SSH login through
+Nginx -> relay -> sshd and the service survived reboot (ORB-014).
+
+`deizzen tls status` used `openssl x509`, `openssl pkey` and `openssl verify` to
+report dates, subject/issuer, key match and chain. A certificate/key mismatch
+and an expired certificate are refused before the site is written. The
+self-signed run reported `29` days remaining and `key_matches True`. No ACME
+issuance or renewal is implemented (ORB-015).
+
+### Welcome banner
+
+A temporary `sshd_config` included a temporary `sshd_config.d/*.conf`. The
+manager wrote `Banner <managed file>`, `sshd -t` accepted the configuration and
+`sshd -T` reported the managed path. A real SSH login displayed the rendered
+message before the shell output; `welcome disable` removed the drop-in and
+`sshd -T` returned `banner none`. The message is static and pre-authentication;
+proxy clients do not display it (ORB-008).
+
+### Automated checks
+
+```bash
+ruff check .
+ruff format --check .
+mypy
+pytest
+```
+
+Result on 2026-12-18: lint, format and strict typing clean; `pytest` 861 passed
+on Python 3.12.16 and on Python 3.10.22. The post-gate proxy-accounting drift fix
+adds three regression tests; the current suite is 864 and passes on both
+development Pythons. The 797-test Phase 7 suite had passed on
+Python 3.10.12 and 3.12.3 in the Ubuntu 22.04.5/24.04.3 userspaces. The
+release-gate section above then ran the scripted operational matrix inside the
+booted guests.
+
+### What the release gate still did not verify
+
+* A third-party HTTP Custom/HTTP Injector/Android client, so the quick field and
+  both payloads remain reference text in `docs/CLIENT_COMPATIBILITY.md`.
+* ACME issuance/renewal, encrypted archives, off-host backup copy, automatic
+  Linux-user/Xray-client reconstruction after a disaster, and an external
+  firewall/NAT or public DNS change.

@@ -1,0 +1,434 @@
+"""The SSH-WebSocket relay: handshake, framing and refusal rules.
+
+The end-to-end test uses a real loopback TCP server and the relay's real
+asyncio listener. It exercises the bytes an SSH client would put inside
+WebSocket frames; it does not claim that a third-party Android client was used.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from deizzen import relay
+from deizzen.config import Config
+from deizzen.errors import ConfigError, ValidationError
+from tests.conftest import FakeHost
+
+KEY = base64.b64encode(b"0123456789abcdef").decode("ascii")
+
+
+def make_config(config: Config, tmp_path: Path, *, listener: int = 10022) -> Config:
+    return replace(
+        config,
+        ssh_ws_port=8080,
+        ssh_ws_listener_port=listener,
+        ssh_ws_bind="127.0.0.1",
+        ssh_ws_path="/orbit",
+        paths=replace(config.paths, systemd_dir=tmp_path / "systemd"),
+    )
+
+
+def free_port() -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def test_settings_require_a_dedicated_sshd_listener(config: Config, tmp_path: Path) -> None:
+    configured = replace(
+        make_config(config, tmp_path), ssh_ws_listener_port=None, ssh_ws_relay_port=None
+    )
+    with pytest.raises(ValidationError, match="ssh_ws_listener_port"):
+        relay.RelaySettings.from_config(configured)
+
+
+def test_settings_use_the_relay_port_when_the_public_port_differs(
+    config: Config, tmp_path: Path
+) -> None:
+    configured = replace(make_config(config, tmp_path), ssh_ws_port=443, ssh_ws_relay_port=10080)
+    settings = relay.RelaySettings.from_config(configured)
+    assert settings.port == 10080
+    assert settings.target_port == 10022
+    assert settings.path == "/orbit"
+
+
+def test_relay_cannot_target_itself(config: Config, tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="itself"):
+        replace(make_config(config, tmp_path), ssh_ws_relay_port=10022)
+
+
+def test_unit_is_unprivileged_and_contains_the_configured_target(
+    config: Config, tmp_path: Path
+) -> None:
+    settings = relay.RelaySettings.from_config(make_config(config, tmp_path))
+    text = relay._service_text(settings, "/opt/deizzen/venv/bin/python")
+    assert "DynamicUser=yes" in text
+    assert "User=root" not in text
+    assert "AmbientCapabilities=CAP_NET_BIND_SERVICE" in text
+    assert "CapabilityBoundingSet=CAP_NET_BIND_SERVICE" in text
+    assert "ProtectSystem=strict" in text
+    # asyncio creates an AF_UNIX self-pipe socketpair at startup.
+    assert "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX" in text
+    assert '"--port" "8080"' in text
+    assert '"--target-port" "10022"' in text
+    assert '"--path" "/orbit"' in text
+
+
+def test_service_text_escapes_systemd_specifiers() -> None:
+    settings = relay.RelaySettings(
+        bind="127.0.0.1", port=8080, path="/%$orbit", target_host="127.0.0.1", target_port=10022
+    )
+    assert "%%$$orbit" in relay._service_text(settings, "/usr/bin/python3")
+
+
+def test_parse_request_accepts_a_websocket_upgrade() -> None:
+    raw = (
+        f"GET /orbit HTTP/1.1\r\n"
+        f"Host: panel.example.com\r\n"
+        f"Upgrade: websocket\r\n"
+        f"Connection: keep-alive, Upgrade\r\n"
+        f"Sec-WebSocket-Key: {KEY}\r\n"
+        f"Sec-WebSocket-Version: 13\r\n\r\n"
+    ).encode("ascii")
+    request = relay._parse_request(raw, "/orbit")
+    assert request.method == "GET"
+    assert request.headers["host"] == "panel.example.com"
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        (lambda text: text.replace("GET ", "POST "), "GET"),
+        (lambda text: text.replace("/orbit", "/other"), "only serves"),
+        (lambda text: text.replace("Upgrade: websocket", "Upgrade: h2c"), "websocket"),
+        (lambda text: text.replace("Sec-WebSocket-Version: 13", "Sec-WebSocket-Version: 12"), "13"),
+        (lambda text: text.replace("Host: panel.example.com\r\n", ""), "Host"),
+    ],
+)
+def test_parse_request_refuses_anything_that_is_not_the_configured_upgrade(
+    mutation: Callable[[str], str], message: str
+) -> None:
+    raw = (
+        f"GET /orbit HTTP/1.1\r\n"
+        f"Host: panel.example.com\r\n"
+        f"Upgrade: websocket\r\n"
+        f"Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {KEY}\r\n"
+        f"Sec-WebSocket-Version: 13\r\n\r\n"
+    )
+    changed = mutation(raw)
+    with pytest.raises(relay.ProtocolError, match=message):
+        relay._parse_request(changed.encode("ascii"), "/orbit")
+
+
+def test_accept_key_matches_rfc_6455() -> None:
+    assert relay._accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+
+def masked_frame(payload: bytes, opcode: int = 0x2) -> bytes:
+    mask = b"\x01\x02\x03\x04"
+    length = len(payload)
+    if length < 126:
+        header = bytes((0x80 | opcode, 0x80 | length))
+    elif length <= 0xFFFF:
+        header = bytes((0x80 | opcode, 0x80 | 126)) + length.to_bytes(2, "big")
+    else:
+        header = bytes((0x80 | opcode, 0x80 | 127)) + length.to_bytes(8, "big")
+    return header + mask + bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+
+
+async def read_server_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
+    first, second = await reader.readexactly(2)
+    opcode = first & 0x0F
+    length = second & 0x7F
+    assert not (second & 0x80), "server frames must not be masked"
+    if length == 126:
+        length = int.from_bytes(await reader.readexactly(2), "big")
+    elif length == 127:
+        length = int.from_bytes(await reader.readexactly(8), "big")
+    return opcode, await reader.readexactly(length)
+
+
+async def handshake(
+    port: int, path: str = "/orbit"
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(
+        (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: panel.example.com\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {KEY}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+    )
+    await writer.drain()
+    response = await reader.readuntil(b"\r\n\r\n")
+    assert response.startswith(b"HTTP/1.1 101")
+    assert f"Sec-WebSocket-Accept: {relay._accept_key(KEY)}".encode("ascii") in response
+    return reader, writer
+
+
+@contextlib.asynccontextmanager
+async def relay_server(settings: relay.RelaySettings) -> AsyncIterator[None]:
+    stop = asyncio.Event()
+    task = asyncio.create_task(relay.serve(settings, stop=stop))
+    for _ in range(100):
+        if task.done():
+            raise AssertionError(f"relay failed to start: {task.exception()}")
+        try:
+            _reader, writer = await asyncio.open_connection("127.0.0.1", settings.port)
+        except OSError:
+            await asyncio.sleep(0.01)
+            continue
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+        break
+    try:
+        yield
+    finally:
+        stop.set()
+        task.cancel()
+        with contextlib.suppress(BaseException):
+            await task
+
+
+def test_end_to_end_binary_frames_reach_the_target_and_return() -> None:
+    asyncio.run(_end_to_end_binary_frames_reach_the_target_and_return())
+
+
+async def _end_to_end_binary_frames_reach_the_target_and_return() -> None:
+    target_port = free_port()
+    relay_port = free_port()
+    received: list[bytes] = []
+
+    async def echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        data = await reader.read(1024)
+        received.append(data)
+        writer.write(b"reply:" + data)
+        await writer.drain()
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+
+    target = await asyncio.start_server(echo, "127.0.0.1", target_port)
+    settings = relay.RelaySettings(
+        bind="127.0.0.1",
+        port=relay_port,
+        path="/orbit",
+        target_host="127.0.0.1",
+        target_port=target_port,
+        idle_timeout=5,
+    )
+    async with relay_server(settings):
+        reader, writer = await handshake(relay_port)
+        writer.write(masked_frame(b"SSH-2.0-orbit\r\n"))
+        await writer.drain()
+        opcode, payload = await asyncio.wait_for(read_server_frame(reader), timeout=5)
+        assert opcode == 0x2
+        assert payload == b"reply:SSH-2.0-orbit\r\n"
+        assert received == [b"SSH-2.0-orbit\r\n"]
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+    target.close()
+    await target.wait_closed()
+
+
+def test_ping_is_answered_without_reaching_the_target() -> None:
+    asyncio.run(_ping_is_answered_without_reaching_the_target())
+
+
+async def _ping_is_answered_without_reaching_the_target() -> None:
+    target_port = free_port()
+    relay_port = free_port()
+    received: list[bytes] = []
+
+    async def quiet(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        data = await reader.read(1024)
+        received.append(data)
+        writer.close()
+
+    target = await asyncio.start_server(quiet, "127.0.0.1", target_port)
+    settings = relay.RelaySettings(
+        bind="127.0.0.1",
+        port=relay_port,
+        path="/orbit",
+        target_host="127.0.0.1",
+        target_port=target_port,
+        idle_timeout=5,
+    )
+    async with relay_server(settings):
+        reader, writer = await handshake(relay_port)
+        writer.write(masked_frame(b"hello", opcode=0x9))
+        await writer.drain()
+        opcode, payload = await asyncio.wait_for(read_server_frame(reader), timeout=5)
+        assert (opcode, payload) == (0xA, b"hello")
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+    target.close()
+    await target.wait_closed()
+
+
+def test_a_normal_http_request_is_refused_before_the_target_is_contacted() -> None:
+    asyncio.run(_a_normal_http_request_is_refused_before_the_target_is_contacted())
+
+
+async def _a_normal_http_request_is_refused_before_the_target_is_contacted() -> None:
+    target_port = free_port()
+    relay_port = free_port()
+    contacted = False
+
+    async def target_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal contacted
+        contacted = True
+        writer.close()
+
+    target = await asyncio.start_server(target_handler, "127.0.0.1", target_port)
+    settings = relay.RelaySettings(
+        bind="127.0.0.1",
+        port=relay_port,
+        path="/orbit",
+        target_host="127.0.0.1",
+        target_port=target_port,
+        idle_timeout=5,
+    )
+    async with relay_server(settings):
+        reader, writer = await asyncio.open_connection("127.0.0.1", relay_port)
+        writer.write(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        await writer.drain()
+        response = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5)
+        assert response.startswith(b"HTTP/1.1 400")
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+    target.close()
+    await target.wait_closed()
+    assert contacted is False
+
+
+def test_installer_writes_an_enabling_unit_and_refuses_a_foreign_listener(
+    config: Config, tmp_path: Path
+) -> None:
+    fake = FakeHost(systemd_available=True)
+    fake.systemd_units[relay.UNIT] = "active"
+    configured = make_config(config, tmp_path, listener=10022)
+    manager = relay.RelayManager(
+        configured,
+        fake,
+        unit_dir=tmp_path / "systemd",
+        python="/opt/deizzen/venv/bin/python",
+        listening={8080: "test"},
+    )
+    change = manager.install()
+    assert manager.unit_path.is_file()
+    assert "systemctl enable deizzen-ssh-ws.service" in change.commands
+    assert fake.systemd_units[relay.UNIT] == "active"
+
+
+def test_install_refuses_a_port_owned_by_another_service(config: Config, tmp_path: Path) -> None:
+    fake = FakeHost(systemd_available=True)
+    configured = make_config(config, tmp_path)
+    manager = relay.RelayManager(
+        configured,
+        fake,
+        unit_dir=tmp_path / "systemd",
+        listening={8080: "nginx"},
+    )
+    with pytest.raises(ValidationError, match="already listening"):
+        manager.install()
+    assert not manager.unit_path.exists()
+
+
+def test_remove_stops_only_the_relay_unit(config: Config, tmp_path: Path) -> None:
+    fake = FakeHost(systemd_available=True)
+    fake.systemd_units[relay.UNIT] = "active"
+    configured = make_config(config, tmp_path)
+    manager = relay.RelayManager(
+        configured, fake, unit_dir=tmp_path / "systemd", listening={8080: "test"}
+    )
+    manager.install()
+    change = manager.remove()
+    assert manager.unit_path.exists() is False
+    assert fake.systemd_units[relay.UNIT] == "inactive"
+    assert any("disable --now" in command for command in change.commands)
+
+
+def test_dry_run_never_writes_or_calls_systemd(config: Config, tmp_path: Path) -> None:
+    fake = FakeHost(systemd_available=True)
+    fake.systemd_units[relay.UNIT] = "active"
+    configured = make_config(config, tmp_path)
+    manager = relay.RelayManager(
+        configured, fake, unit_dir=tmp_path / "systemd", dry_run=True, listening={8080: "test"}
+    )
+    change = manager.install()
+    assert change.dry_run is True
+    assert not manager.unit_path.exists()
+    assert not [
+        command
+        for command in fake.commands
+        if command.argv[1] in {"daemon-reload", "enable", "restart", "disable"}
+    ]
+
+
+def test_relay_status_reports_not_configured_without_a_listener(
+    config: Config, tmp_path: Path
+) -> None:
+    fake = FakeHost(systemd_available=True)
+    configured = replace(config, ssh_ws_port=8080, ssh_ws_listener_port=None)
+    manager = relay.RelayManager(configured, fake, unit_dir=tmp_path / "systemd")
+    status = manager.status()
+    assert status.configured is False
+    assert status.state_label == "NOT CONFIGURED"
+
+
+def test_set_port_dry_run_reports_without_touching_the_config(
+    config: Config, tmp_path: Path
+) -> None:
+    from datetime import datetime, timezone
+
+    from deizzen import commands
+    from deizzen.database import Database
+
+    configured = make_config(config, tmp_path)
+    configured.paths.config_file.write_text(
+        "ssh_ws_port: 8080\nssh_ws_listener_port: 10022\nssh_ws_bind: 127.0.0.1\n",
+        encoding="utf-8",
+    )
+    context = commands.AppContext(
+        config=configured,
+        database=Database(tmp_path / "state" / "deizzen.db"),
+        runner=FakeHost(systemd_available=True),
+        actor="tester",
+        now=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        dry_run_override=True,
+    )
+    text = commands.relay_set_port(context, str(free_port()))
+    assert "DRY RUN" in text
+    assert configured.paths.config_file.read_text(encoding="utf-8").startswith("ssh_ws_port: 8080")
+
+
+def test_relay_python_does_not_follow_the_venv_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "python3.12"
+    base.write_text("", encoding="utf-8")
+    venv = tmp_path / "venv" / "bin" / "python"
+    venv.parent.mkdir(parents=True)
+    venv.symlink_to(base)
+    import sys
+
+    monkeypatch.setattr(sys, "executable", str(venv))
+    assert relay.relay_python() == str(venv)

@@ -1,0 +1,622 @@
+"""Read-only health checks.
+
+``deizzen diagnose`` runs the checks an administrator needs before trusting the
+system: is this a supported Ubuntu release, can DEIZZEN reach its database, does
+the host have the tools it needs, and is SSH actually configured.
+
+Every check reports ``ok``, ``warn``, ``fail`` or ``unknown``. ``unknown`` is a
+first class result: it means the check could not be performed, which is
+different from passing.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from enum import Enum
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from . import migrations, scheduler
+from .config import Config
+from .database import Database
+from .errors import LimitError
+from .login_limits import LoginLimitStore
+from .services import ServiceProbe, ServiceSpec, ServiceState
+from .ssh_manager import resolve_ssh_port
+from .system_monitor import SystemSnapshot
+from .timeutil import format_local, utcnow
+
+
+class CheckStatus(str, Enum):
+    OK = "ok"
+    WARN = "warn"
+    FAIL = "fail"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class Check:
+    name: str
+    status: CheckStatus
+    detail: str
+
+
+#: Ubuntu releases DEIZZEN is developed and tested against.
+SUPPORTED_UBUNTU_RELEASES = ("22.04", "24.04")
+
+#: Host commands a provisioning operation needs.
+REQUIRED_COMMANDS = ("useradd", "usermod", "userdel", "chage", "chpasswd")
+
+#: Command that reports the per-connection byte counters used for account usage.
+USAGE_COMMAND = "ss"
+
+MIN_FREE_DISK_RATIO = 0.10
+
+#: Oldest interpreter DEIZZEN supports (Ubuntu 22.04 ships 3.10).
+MINIMUM_PYTHON = (3, 10)
+
+#: Files that identify the timezone the host clock and the daily timer use.
+#: ``/etc/localtime`` is what libc actually reads; ``/etc/timezone`` is the
+#: Debian/Ubuntu name file and is the fallback when localtime is a copied file.
+TIMEZONE_FILE = Path("/etc/timezone")
+LOCALTIME_FILE = Path("/etc/localtime")
+ZONEINFO_ROOT = Path("/usr/share/zoneinfo")
+
+#: Names that all mean UTC. A host reporting ``Etc/UTC`` is not a mismatch when
+#: DEIZZEN is configured for ``UTC``; the aliases describe the same zone.
+UTC_ALIASES = frozenset(
+    {"UTC", "Etc/UTC", "GMT", "Etc/GMT", "Universal", "Etc/Universal", "Zulu", "Etc/Zulu"}
+)
+
+
+@dataclass(frozen=True)
+class HostTimezone:
+    """The host timezone as far as it can be read, with its source.
+
+    ``name`` is an IANA name only when one was actually found. A host whose
+    ``/etc/localtime`` is a copied file cannot be named without guessing, so the
+    reading falls back to the current offset and says that the name is unknown.
+    """
+
+    name: str | None
+    source: str
+    offset: timedelta | None = None
+
+    @property
+    def label(self) -> str:
+        if self.name:
+            return self.name
+        if self.offset is not None:
+            return offset_label(self.offset)
+        return "unknown"
+
+
+def offset_label(value: timedelta) -> str:
+    """Format a UTC offset as ``UTC+02:00`` or ``UTC-05:30``."""
+    total = int(value.total_seconds())
+    sign = "+" if total >= 0 else "-"
+    hours, remainder = divmod(abs(total), 3600)
+    minutes = remainder // 60
+    return f"UTC{sign}{hours:02d}:{minutes:02d}"
+
+
+def _zone_offset(name: str) -> timedelta | None:
+    try:
+        return datetime.now(tz=ZoneInfo(name)).utcoffset()
+    except (OSError, ZoneInfoNotFoundError, ValueError):
+        return None
+
+
+def _local_offset() -> timedelta | None:
+    try:
+        return datetime.now().astimezone().utcoffset()
+    except (OSError, ValueError):
+        return None
+
+
+def _name_from_timezone_file(path: Path) -> str | None:
+    """Read Debian/Ubuntu's ``/etc/timezone``, accepting only a valid zone name."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    for raw in text.splitlines():
+        candidate = raw.strip()
+        if not candidate or candidate.startswith("#") or any(char.isspace() for char in candidate):
+            continue
+        try:
+            ZoneInfo(candidate)
+        except (OSError, ZoneInfoNotFoundError, ValueError):
+            return None
+        return candidate
+    return None
+
+
+def _name_from_localtime_symlink(path: Path, zoneinfo_root: Path) -> str | None:
+    """Read the IANA name from the ``/etc/localtime`` symlink, when it has one."""
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return None
+    try:
+        relative = resolved.relative_to(zoneinfo_root)
+    except ValueError:
+        return None
+    name = relative.as_posix()
+    # Some distributions symlink through the posix/ or right/ trees; the zone
+    # name itself is the part after that directory.
+    if name.startswith(("posix/", "right/")):
+        name = name.split("/", 1)[1]
+    try:
+        ZoneInfo(name)
+    except (OSError, ZoneInfoNotFoundError, ValueError):
+        return None
+    return name
+
+
+def _localtime_confirms(localtime_file: Path, zoneinfo_root: Path, name: str) -> bool:
+    """Whether the copied ``/etc/localtime`` agrees with a zone name.
+
+    A missing localtime (including a dangling symlink) does not confirm any name:
+    libc uses UTC in that state, so a name file left behind must not be reported
+    as the clock's zone. A copied file is compared byte for byte.
+    """
+    try:
+        return localtime_file.read_bytes() == (zoneinfo_root / name).read_bytes()
+    except OSError:
+        return False
+
+
+def read_host_timezone(
+    timezone_file: Path = TIMEZONE_FILE,
+    localtime_file: Path = LOCALTIME_FILE,
+    zoneinfo_root: Path = ZONEINFO_ROOT,
+) -> HostTimezone:
+    """Identify the host timezone without changing it.
+
+    The ``/etc/localtime`` symlink names the zone libc actually reads, so it is
+    checked first. When localtime is a copied file, the name from ``/etc/timezone``
+    is accepted only if the two files match. A missing localtime is never named
+    from ``/etc/timezone``, because libc then uses UTC; the zone is reported as
+    unknown so a stale name file cannot produce a false all-clear. The current
+    fixed offset is the last resort.
+    """
+    name = _name_from_localtime_symlink(localtime_file, zoneinfo_root)
+    if name is not None:
+        return HostTimezone(name, f"{localtime_file} symlink", _zone_offset(name))
+    name = _name_from_timezone_file(timezone_file)
+    if name is not None:
+        if _localtime_confirms(localtime_file, zoneinfo_root, name):
+            return HostTimezone(name, f"{localtime_file} copy", _zone_offset(name))
+        offset = _local_offset()
+        return HostTimezone(
+            None,
+            f"{localtime_file} does not confirm {timezone_file}",
+            offset,
+        )
+    offset = _local_offset()
+    return HostTimezone(None, "current local offset", offset)
+
+
+def _same_timezone(configured: str, host: str | None) -> bool:
+    if host is None:
+        return False
+    if configured in UTC_ALIASES and host in UTC_ALIASES:
+        return True
+    return configured == host
+
+
+def check_timezone(config: Config, host: HostTimezone | None = None) -> Check:
+    """Compare DEIZZEN's configured timezone with the host clock.
+
+    The daily expiry timer fires at ``maintenance_time`` on the host clock, while
+    the sweep decides whether an account expired in ``config.timezone``. If the
+    two differ, the run happens at a different local time than the operator set,
+    so this is reported as a warning with both values rather than hidden.
+    """
+    reading = host if host is not None else read_host_timezone()
+    configured = config.timezone
+    if _same_timezone(configured, reading.name):
+        return Check(
+            "Timezone",
+            CheckStatus.OK,
+            f"configured {configured}; host {reading.label} ({reading.source})",
+        )
+    if reading.name is None:
+        return Check(
+            "Timezone",
+            CheckStatus.WARN,
+            f"configured {configured}; host {reading.label} ({reading.source}); the host "
+            "zone name could not be read, so its daylight-saving rules cannot be compared",
+        )
+    return Check(
+        "Timezone",
+        CheckStatus.WARN,
+        f"configured {configured} but host is {reading.label} ({reading.source}); the daily "
+        "expiry timer fires at host-local time - set the host timezone to match or change "
+        "'timezone'",
+    )
+
+
+def check_operating_system(snapshot: SystemSnapshot) -> Check:
+    host = snapshot.host
+    if host.os_id == "ubuntu" and host.os_version in SUPPORTED_UBUNTU_RELEASES:
+        return Check(
+            "Operating system",
+            CheckStatus.OK,
+            f"{host.os_release_name} ({host.architecture})",
+        )
+    return Check(
+        "Operating system",
+        CheckStatus.WARN,
+        f"{host.os_release_name} (release {host.os_version}) is not a supported release "
+        f"(Ubuntu {' / '.join(SUPPORTED_UBUNTU_RELEASES)}); behaviour on this host is unverified",
+    )
+
+
+def check_python_version() -> Check:
+    """Report the interpreter in use, and refuse anything below the supported floor."""
+    version = ".".join(str(part) for part in sys.version_info[:3])
+    if tuple(sys.version_info[:2]) < MINIMUM_PYTHON:
+        return Check(
+            "Python runtime",
+            CheckStatus.FAIL,
+            f"{version} is older than the required {'.'.join(map(str, MINIMUM_PYTHON))}",
+        )
+    return Check("Python runtime", CheckStatus.OK, version)
+
+
+def check_privileges() -> Check:
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return Check("Privileges", CheckStatus.OK, "running as root")
+    return Check(
+        "Privileges",
+        CheckStatus.WARN,
+        "not running as root; account changes are refused unless dry-run is enabled",
+    )
+
+
+def check_config(config: Config) -> list[Check]:
+    checks: list[Check] = []
+    if config.paths.config_file.is_file():
+        checks.append(Check("Configuration file", CheckStatus.OK, str(config.paths.config_file)))
+    else:
+        checks.append(
+            Check(
+                "Configuration file",
+                CheckStatus.WARN,
+                f"{config.paths.config_file} is missing; defaults are in use",
+            )
+        )
+    if config.primary_domain:
+        checks.append(Check("Primary domain", CheckStatus.OK, config.primary_domain))
+    else:
+        checks.append(
+            Check(
+                "Primary domain",
+                CheckStatus.WARN,
+                "no primary domain configured; receipts will not include a host name",
+            )
+        )
+    if config.dry_run:
+        checks.append(
+            Check("Dry-run mode", CheckStatus.OK, "enabled: no host changes will be made")
+        )
+    return checks
+
+
+def check_database(database: Database) -> list[Check]:
+    checks: list[Check] = []
+    if not database.path.exists():
+        checks.append(
+            Check(
+                "Database",
+                CheckStatus.WARN,
+                f"{database.path} does not exist yet; run 'deizzen db migrate'",
+            )
+        )
+        return checks
+    result = database.quick_check()
+    status = CheckStatus.OK if result == "ok" else CheckStatus.FAIL
+    checks.append(Check("Database integrity", status, result))
+    try:
+        version = database.version()
+    except Exception as exc:  # pragma: no cover - corrupt file
+        checks.append(Check("Schema version", CheckStatus.FAIL, str(exc)))
+        return checks
+    latest = migrations.latest_version()
+    if version == latest:
+        checks.append(Check("Schema version", CheckStatus.OK, f"version {version}"))
+    else:
+        checks.append(
+            Check(
+                "Schema version",
+                CheckStatus.WARN,
+                f"version {version}, expected {latest}; run 'deizzen db migrate'",
+            )
+        )
+    return checks
+
+
+def check_ssh_configuration(config: Config) -> list[Check]:
+    reading = resolve_ssh_port(config.paths.sshd_config)
+    if reading.available:
+        return [
+            Check("SSH configuration", CheckStatus.OK, f"port {reading.port} from {reading.source}")
+        ]
+    return [
+        Check(
+            "SSH configuration",
+            CheckStatus.WARN,
+            f"port could not be determined ({reading.detail}); receipts will omit it",
+        )
+    ]
+
+
+def check_ssh_service(probe: ServiceProbe) -> Check:
+    status = probe.status(ServiceSpec("ssh", "SSH server"))
+    mapping = {
+        ServiceState.RUNNING: CheckStatus.OK,
+        ServiceState.STOPPED: CheckStatus.FAIL,
+        ServiceState.FAILED: CheckStatus.FAIL,
+        ServiceState.NOT_INSTALLED: CheckStatus.FAIL,
+        ServiceState.NOT_CONFIGURED: CheckStatus.WARN,
+        ServiceState.UNKNOWN: CheckStatus.UNKNOWN,
+    }
+    return Check(
+        "SSH service",
+        mapping[status.state],
+        f"{status.state.value} ({status.detail or 'no detail'})",
+    )
+
+
+def check_login_limits(config: Config) -> list[Check]:
+    """Is a stored simultaneous-login limit actually enforceable here?"""
+    try:
+        store = LoginLimitStore(
+            config.paths.limits_file, config.paths.pam_dir, utmp_file=config.paths.utmp_file
+        )
+        support = store.support()
+        managed = store.managed()
+    except LimitError as exc:
+        return [
+            Check("PAM login limits", CheckStatus.WARN, "login-limit configuration unreadable"),
+            Check("Login limits file", CheckStatus.FAIL, str(exc)),
+        ]
+    hint = f"; {support.remedy}" if support.remedy else ""
+    checks = [
+        Check(
+            "PAM login limits",
+            CheckStatus.OK if support.enforced else CheckStatus.WARN,
+            f"{support.detail}{hint}",
+        )
+    ]
+    if managed and not support.enforced:
+        checks.append(
+            Check(
+                "Login limits file",
+                CheckStatus.FAIL,
+                f"{len(managed)} limit(s) are stored in {config.paths.limits_file} but PAM "
+                "cannot enforce them on this host",
+            )
+        )
+    elif managed:
+        checks.append(
+            Check(
+                "Login limits file",
+                CheckStatus.OK,
+                f"{len(managed)} managed limit(s) in {config.paths.limits_file}",
+            )
+        )
+    else:
+        checks.append(
+            Check(
+                "Login limits file",
+                CheckStatus.OK,
+                f"no managed limits yet in {config.paths.limits_file}",
+            )
+        )
+    return checks
+
+
+def check_required_commands() -> Check:
+    missing = [name for name in REQUIRED_COMMANDS if shutil.which(name) is None]
+    if not missing:
+        return Check(
+            "Host commands", CheckStatus.OK, "useradd, usermod, userdel, chage, chpasswd found"
+        )
+    return Check("Host commands", CheckStatus.FAIL, f"missing: {', '.join(missing)}")
+
+
+def check_bandwidth_measurement() -> Check:
+    """Whether per-account traffic can be read here, and with which limitation.
+
+    ``ss -p`` only lists the processes of other users when it runs as root, so a
+    non-root run can measure nothing at all. Both cases are reported as a
+    limitation rather than left for the operator to discover in an empty report.
+    """
+    if shutil.which(USAGE_COMMAND) is None:
+        return Check(
+            "Bandwidth measurement",
+            CheckStatus.WARN,
+            f"{USAGE_COMMAND} (iproute2) is not installed; per-account usage cannot be "
+            "measured and quotas stay UNKNOWN",
+        )
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return Check(
+            "Bandwidth measurement",
+            CheckStatus.WARN,
+            "not running as root: other users' sockets are hidden, so per-account usage "
+            "is unavailable",
+        )
+    return Check(
+        "Bandwidth measurement",
+        CheckStatus.OK,
+        f"{USAGE_COMMAND} found; per-connection counters readable as root",
+    )
+
+
+def check_sampling_schedule(config: Config, database: Database, probe: ServiceProbe) -> Check:
+    """Is the automatic sampler installed, active and actually recording runs?"""
+    if not config.sampling_enabled:
+        return Check(
+            "Automatic sampling",
+            CheckStatus.WARN,
+            "disabled in the configuration; quotas only change when 'deizzen usage sample' runs",
+        )
+    timer_file = config.paths.systemd_dir / scheduler.COLLECTOR_TIMER
+    if not timer_file.is_file():
+        return Check(
+            "Automatic sampling",
+            CheckStatus.WARN,
+            f"{timer_file} is not installed; run 'deizzen schedule install'",
+        )
+    status = probe.status(ServiceSpec(scheduler.COLLECTOR_TIMER, "automatic usage sampler timer"))
+    if status.state is ServiceState.FAILED:
+        return Check("Automatic sampling", CheckStatus.FAIL, status.detail or "timer failed")
+    if status.state is ServiceState.UNKNOWN:
+        return Check(
+            "Automatic sampling",
+            CheckStatus.UNKNOWN,
+            f"systemd could not be asked about {scheduler.COLLECTOR_TIMER}: {status.detail}",
+        )
+    if status.state is not ServiceState.RUNNING:
+        return Check(
+            "Automatic sampling",
+            CheckStatus.WARN,
+            f"{scheduler.COLLECTOR_TIMER} is {status.state.value}; "
+            "automatic sampling is not running",
+        )
+    if not database.path.exists():
+        return Check(
+            "Automatic sampling",
+            CheckStatus.WARN,
+            "the timer is active but the database does not exist yet",
+        )
+    try:
+        if database.version() < migrations.latest_version():
+            return Check(
+                "Automatic sampling",
+                CheckStatus.WARN,
+                "the timer is active but the database schema is not migrated",
+            )
+        with database.session() as connection:
+            success = scheduler.last_run(
+                connection, scheduler.JOB_USAGE, scheduler.RUN_SUCCESS, source="timer"
+            )
+            failure = scheduler.last_run(
+                connection, scheduler.JOB_USAGE, scheduler.RUN_FAILED, source="timer"
+            )
+    except Exception as exc:  # pragma: no cover - corrupt database path
+        return Check("Automatic sampling", CheckStatus.UNKNOWN, f"run history unreadable: {exc}")
+    if failure is not None and (success is None or failure.started_at > success.started_at):
+        return Check(
+            "Automatic sampling",
+            CheckStatus.WARN,
+            f"the last run failed at {format_local(failure.started_at, config.tz)}: "
+            f"{failure.detail or 'no detail'}",
+        )
+    if success is None:
+        return Check(
+            "Automatic sampling",
+            CheckStatus.WARN,
+            f"{scheduler.COLLECTOR_TIMER} is active but no successful run is recorded yet",
+        )
+    age = (utcnow() - success.started_at).total_seconds()
+    stale_after = config.sampling_interval_seconds * 3 + 300
+    if age > stale_after:
+        return Check(
+            "Automatic sampling",
+            CheckStatus.WARN,
+            f"last successful run was {format_local(success.started_at, config.tz)} "
+            f"(more than {stale_after // 60} minutes ago)",
+        )
+    return Check(
+        "Automatic sampling",
+        CheckStatus.OK,
+        f"{scheduler.COLLECTOR_TIMER} active; last success "
+        f"{format_local(success.started_at, config.tz)}",
+    )
+
+
+def check_disk_space(snapshot: SystemSnapshot) -> Check:
+    disk = snapshot.disk
+    if disk is None:
+        return Check("Disk space", CheckStatus.UNKNOWN, "filesystem usage could not be read")
+    free_ratio = disk.free_bytes / disk.total_bytes if disk.total_bytes else 0.0
+    from .validation import format_bytes
+
+    detail = f"{format_bytes(disk.free_bytes)} free on {disk.mount} ({free_ratio:.0%})"
+    if free_ratio < MIN_FREE_DISK_RATIO:
+        return Check("Disk space", CheckStatus.WARN, detail + " - below 10% free")
+    return Check("Disk space", CheckStatus.OK, detail)
+
+
+def check_state_directory(config: Config) -> Check:
+    directory = Path(config.db_file).parent
+    if not directory.exists():
+        return Check("State directory", CheckStatus.WARN, f"{directory} does not exist yet")
+    if not os.access(directory, os.W_OK):
+        return Check("State directory", CheckStatus.FAIL, f"{directory} is not writable")
+    return Check("State directory", CheckStatus.OK, str(directory))
+
+
+def run_diagnostics(
+    config: Config,
+    database: Database,
+    snapshot: SystemSnapshot,
+    probe: ServiceProbe,
+) -> list[Check]:
+    """Run every read-only check and return them in display order."""
+    checks: list[Check] = [
+        check_operating_system(snapshot),
+        check_python_version(),
+        check_privileges(),
+    ]
+    checks.extend(check_config(config))
+    checks.append(check_timezone(config))
+    checks.extend(check_database(database))
+    checks.append(check_state_directory(config))
+    checks.extend(check_ssh_configuration(config))
+    checks.append(check_ssh_service(probe))
+    checks.extend(check_login_limits(config))
+    checks.append(check_required_commands())
+    checks.append(check_bandwidth_measurement())
+    checks.append(check_sampling_schedule(config, database, probe))
+    checks.append(check_disk_space(snapshot))
+    return checks
+
+
+_STATUS_LABEL = {
+    CheckStatus.OK: "OK",
+    CheckStatus.WARN: "WARN",
+    CheckStatus.FAIL: "FAIL",
+    CheckStatus.UNKNOWN: "UNKNOWN",
+}
+
+
+def summarise(checks: list[Check]) -> str:
+    counts = dict.fromkeys(CheckStatus, 0)
+    for check in checks:
+        counts[check.status] += 1
+    return ", ".join(
+        f"{counts[status]} {_STATUS_LABEL[status].lower()}"
+        for status in CheckStatus
+        if counts[status]
+    )
+
+
+def has_failures(checks: list[Check]) -> bool:
+    return any(check.status is CheckStatus.FAIL for check in checks)
+
+
+def format_checks(checks: list[Check]) -> str:
+    width = max((len(check.name) for check in checks), default=0)
+    lines = [f"{'CHECK':<{width}}  {'STATUS':<7}  DETAIL"]
+    for check in checks:
+        lines.append(f"{check.name:<{width}}  {_STATUS_LABEL[check.status]:<7}  {check.detail}")
+    return "\n".join(lines)

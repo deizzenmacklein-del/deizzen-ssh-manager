@@ -1,0 +1,132 @@
+# DEIZZEN configuration file.
+#
+# Copy to /etc/deizzen/deizzen.yaml and chmod 600.
+# Every key below is optional; the value shown in comments is the default.
+# Unknown keys are rejected so a typo cannot silently change behaviour.
+
+# Domain printed on account receipts and used for HTTP Custom payloads.
+# Set once with: deizzen domain set panel.example.com
+# primary_domain: panel.example.com
+
+# Overrides the Host header used in generated payloads (defaults to primary_domain).
+# payload_host: cdn.example.com
+
+# SSH port for receipts. When omitted the port is read from sshd_config.
+# ssh_port: 22
+
+# Public port of the SSH-WebSocket relay. The relay itself listens here unless
+# ssh_ws_relay_port is set for an Nginx TLS front end.
+# ssh_ws_port: 80
+
+# Relay listener. Leave unset to listen on ssh_ws_port; set it when Nginx
+# terminates TLS and forwards to the relay on loopback.
+# ssh_ws_relay_port: 10080
+# ssh_ws_bind: 127.0.0.1
+
+# WebSocket path accepted by the relay (default "/", as used by HTTP Custom).
+# ssh_ws_path: /
+
+# Optional Nginx TLS front end. When enabled, the relay must bind loopback and
+# use a different local port; Nginx owns the public port and serves only the
+# configured WebSocket path. DEIZZEN does not obtain or renew certificates.
+# nginx_enabled: false
+# nginx_binary: /usr/sbin/nginx
+# nginx_config: /etc/nginx/nginx.conf
+# nginx_site_dir: /etc/nginx/sites-available
+# nginx_enabled_dir: /etc/nginx/sites-enabled
+# nginx_site_name: deizzen-orbit.conf
+# nginx_tls_cert: /etc/deizzen/tls/fullchain.pem
+# nginx_tls_key: /etc/deizzen/tls/privkey.pem
+
+# Static SSH login banner. It is stored here but is not written to sshd until
+# `deizzen welcome set` (or the menu) is run.
+# welcome_message: |
+#   DEIZZEN ORBIT
+#   Server: {server}
+#   Domain: {domain}
+
+# Local sshd port that the relay forwards to. When set, DEIZZEN separates
+# SSH-WebSocket bytes from direct SSH by the port sshd accepted the login on.
+# The relay must use this listener; setting it alone does not create the relay.
+# Bind it to loopback only, otherwise it is a second public SSH entrance.
+# ssh_ws_listener_port: 10022
+
+# Timezone used for displayed dates and expiry boundaries (UTC by default).
+# The daily expiry timer uses the host clock. `deizzen diagnose` prints both
+# values and warns when the host timezone differs from this setting.
+# timezone: Europe/Berlin
+
+# lab | staging | production - recorded in every audit event.
+# environment: lab
+
+# When true, every host change is planned and audited but never executed.
+# dry_run: false
+
+# Database location. Defaults to <state_dir>/database/deizzen.db.
+# database_path: /var/lib/deizzen/database/deizzen.db
+
+# sshd configuration read to detect the listening port.
+# sshd_config_path: /etc/ssh/sshd_config
+
+# File holding the DEIZZEN-managed PAM maxlogins block. Only the marked block is
+# rewritten; every other line is preserved.
+# limits_file: /etc/security/limits.d/deizzen.conf
+
+# PAM service directory inspected to confirm that pam_limits applies to sshd.
+# pam_dir: /etc/pam.d
+
+# Session records pam_limits counts logins in. systemd creates it at boot; when it
+# is missing, a login limit would not be enforced and DEIZZEN refuses to store one.
+# utmp_file: /run/utmp
+
+# Bandwidth quota warning thresholds, as a percentage of the quota. The first
+# marks an account as near its quota, the second is the alert; both are shown in
+# the console and in the bandwidth report.
+# quota_warn_percent: 80
+# quota_alert_percent: 90
+
+# When true, an account whose measured usage reaches its quota is locked on the
+# host and its open sessions are ended. Set to false to measure without locking.
+# quota_enforcement: true
+
+# Automatic bandwidth sampling. `deizzen schedule install` writes the systemd
+# timer; these settings decide whether the collector timer is enabled and how
+# often it fires. Allowed intervals: 15, 30, 60, 120, 300, 600, 900, 1800, 3600
+# seconds (15s, 30s, 1m, 2m, 5m, 10m, 15m, 30m, 1h).
+# sampling_enabled: true
+# sampling_interval_seconds: 60
+
+# Host-local time for the daily expiry sweep timer. Keep the host timezone
+# aligned with the `timezone` setting above; the sweep uses that setting for
+# the expiry boundary.
+# maintenance_time: "00:15"
+
+# Xray integration. DEIZZEN does not install Xray; it manages accounts in an
+# engine that is already installed. The API address must stay on loopback.
+# xray_binary: /usr/local/bin/xray
+# xray_config: /usr/local/etc/xray/config.json
+# xray_unit: deizzen-xray
+# xray_api: 127.0.0.1:10085
+
+# Ports used when `deizzen xray setup <protocol>` creates a managed inbound.
+# Existing inbounds keep their own port; the dashboard reads the real one.
+# xray_trojan_port: 443
+# xray_vless_port: 443
+# xray_vmess_port: 443
+
+# Tags of the inbounds DEIZZEN owns. Unrelated inbounds are left untouched.
+# xray_trojan_tag: deizzen-trojan
+# xray_vless_tag: deizzen-vless
+# xray_vmess_tag: deizzen-vmess
+
+# TLS certificate and key for a newly created inbound. Trojan setup requires
+# both; VLESS/VMess setup uses them when present, otherwise plain TCP.
+# xray_tls_cert: /etc/deizzen/tls/fullchain.pem
+# xray_tls_key: /etc/deizzen/tls/privkey.pem
+
+# Path used by a managed WebSocket inbound (reserved for a later phase).
+# xray_ws_path: /orbit
+
+# Root-only directory for proxy credentials. The database stores only the
+# mapping to the engine identity, never the UUID or password.
+# secrets_dir: /etc/deizzen/secrets
