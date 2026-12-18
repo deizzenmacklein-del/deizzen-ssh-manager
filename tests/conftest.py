@@ -278,6 +278,10 @@ def paths(state_dir: Path, utmp_file: Path) -> Paths:
         state_dir=state_dir,
         log_dir=state_dir / "log",
         utmp_file=utmp_file,
+        # Keep the credential store and units inside the test directory: a test
+        # must never read or write the real /etc/deizzen/secrets.
+        secrets_dir=state_dir / "secrets",
+        systemd_dir=state_dir / "systemd",
     )
 
 

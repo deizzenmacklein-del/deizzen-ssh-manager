@@ -12,7 +12,7 @@ only "verified" when the check ran and its result was seen.
 | A stored limit is enforced by PAM at login | second `ssh` session refused with `There were too many logins for '<user>'` (exit status 254); limit 2 refused the third session; removing the limit let the next session through | Amazon Linux 2023, Ubuntu 22.04.5, Ubuntu 24.04.5 |
 | The password on the receipt is the real one | the printed password authenticated a real `ssh` login | all three hosts |
 | Detection follows the distribution's PAM chain | Ubuntu ships `session required pam_limits.so` in `/etc/pam.d/sshd`; the Red Hat family reaches it through `session include password-auth`; both are detected, a non-session include is not | unit tests plus the three hosts |
-| Ubuntu 22.04 and 24.04 compatibility | 734-test suite on Python 3.10.12 and 3.12.3, `deizzen diagnose`, account lifecycle, PAM enforcement, systemd 249/255 validation, and booted systemd runs with timers and reboots | Ubuntu base images and booted QEMU guests, 22.04.5 and 24.04.5 |
+| Ubuntu 22.04 and 24.04 compatibility | 797-test suite on Python 3.10.12 and 3.12.3, `deizzen diagnose`, account lifecycle, PAM enforcement, systemd 249/255 validation, and booted systemd runs with timers and reboots | Ubuntu base images and booted QEMU guests, 22.04.5 and 24.04.5 |
 | No password reaches a log, the database or a command line | `grep` over `application.log` and `audit.log` after a full lifecycle | development host |
 | Per-account bandwidth is measured, not estimated | a real 4 MiB transfer attributed to the right account to the byte (`bytes_acked:5681942` stored as `5681942`), a second sample adding `0 B`, unrelated connections excluded | Ubuntu 22.04.5 with a real `sshd` and client |
 | An exhausted SSH quota really stops the account | quota 1 MiB -> `1 suspended`; `/usr/sbin/nologin`, locked password, both open sessions terminated, next login `Permission denied` (exit 5); raise quota + `activate` restored login | Ubuntu 22.04.5 |
@@ -25,16 +25,134 @@ only "verified" when the check ran and its result was seen.
 | A shared source address is refused | alice and carol both online from `10.200.0.2`; `disconnect alice` reported `1 shared address(es) left alone`, closed no socket and both stayed online | Xray 26.11.9 |
 | SSH-WS and direct SSH are separate ledger rows | a real sshd on ports 2222 and 10022, one session each: rows `ssh 1,421,349 down / 3,045 up` and `ssh-ws 2,835,321 down / 3,981 up` for one account; a second sample added `0 B`; both count against one quota | Development host, real sshd and SSH clients |
 | Quota overshoot is measured, not assumed | 2 MiB quota, ~1 MiB/s transfer, 1-second sampling: three runs stored 3,154,266 / 3,154,230 / 3,154,230 bytes, i.e. about 1.008 MiB over quota; the account was locked each time | Development host, real sshd and SSH client |
-| Generated systemd units are valid | `systemd-analyze verify` exited 0 for the collector/expiry services and timers | Ubuntu 22.04.5 (systemd 249.11) and Ubuntu 24.04.5 (systemd 255.4) root filesystems |
+| Generated systemd units are valid | `systemd-analyze verify` exited 0 for all six generated units: collector, expiry and health service/timer pairs | Ubuntu 22.04.5 (systemd 249.11) and Ubuntu 24.04.5 (systemd 255.4) root filesystems |
 | The sampler timer actually fires | `deizzen schedule install` made both timers active; `systemctl list-timers` showed the next collector run, and `maintenance_runs` gained `source=timer` rows without a manual command | Booted Ubuntu 22.04.5 and 24.04.5 guests with systemd PID 1 |
 | A missed run is caught up | stopping the collector timer for 20-25 seconds left the run count unchanged; starting it again produced the missed run once (`Persistent=true`) | Booted Ubuntu 22.04.5 and 24.04.5 guests |
 | A failed run is recorded and recovery works | renaming `/usr/bin/ss` produced a `failed` run with `Usage sampling unavailable: 'ss' is not installed on this host`; restoring it produced the next successful run | Booted Ubuntu 22.04.5 and 24.04.5 guests |
-| Disable, re-enable, interval change and removal | disabled timer was inactive; enable made it active; `interval 30s` rewrote `OnCalendar=*-*-* *:*:0/30`; remove deleted only the four units and left the database and account rows intact | Booted Ubuntu 22.04.5 and 24.04.5 guests |
+| Disable, re-enable, interval change and removal | disabled timer was inactive; enable made it active; `interval 30s` rewrote `OnCalendar=*-*-* *:*:0/30`; remove deleted only the four units (the Phase 6 set) and left the database and account rows intact | Booted Ubuntu 22.04.5 and 24.04.5 guests |
 | A real reboot preserves the ledger and timers | after reboot on 22.04.5 the schema, SSH usage row, quota-suspended account, run history and timers were intact; new timer runs resumed and the day total grew only by new traffic (5,613,218 / 8,431 bytes). On 24.04.5 a suspended account and its usage row survived, and the timer resumed; an expired account stayed expired after a third boot | Booted Ubuntu 22.04.5 and 24.04.5 guests, real reboot of each machine |
 | The host timezone is checked, not assumed | diagnostics reported `configured UTC; host Etc/UTC (/etc/localtime symlink)` as OK; temporarily setting `timezone: Europe/Berlin` produced a WARN naming both zones and the automation screen showed the same mismatch; restoring UTC returned OK | Booted Ubuntu 22.04.5 and 24.04.5 guests (`deizzen diagnose`) |
 | Timezone detection degrades safely | unit tests cover UTC aliases, a non-UTF-8 `/etc/timezone`, missing and dangling `/etc/localtime`, a copied localtime that matches `/etc/timezone`, and one that does not (reported as unknown, never a false match) | `tests/test_diagnostics.py` |
 | Every sampling interval is a valid calendar | `systemd-analyze calendar` accepted 15s, 30s, 1m, 2m, 5m, 10m, 15m, 30m, 1h and the daily 00:15 expression | Ubuntu 22.04.5 (systemd 249.11) and Ubuntu 24.04.5 (systemd 255.4) |
 | Run records and sampling lock | Unit tests run the installer against a simulated systemd, verify install/rollback/removal, assert a second flock holder is refused, and check success/failure/skipped/interrupted run rows | `tests/test_scheduler.py`, `tests/test_commands.py` |
+| The installer really installs | `scripts/install.sh` passed preflight, built a venv, installed the package, wrote the launcher/config, migrated schema 8, verified the tree and ran `deizzen diagnose`; a second run with `--upgrade` kept configuration and data | Ubuntu 22.04.5 (Python 3.10.12) and 24.04.5 (3.12.3) base filesystems with systemd binaries but no PID 1 |
+| Administrator roles are enforced in the backend | owner bootstrap, `login` created a 0600 session, `backup create` was refused without a session (`no authenticated administrator`), a viewer was refused `backup:create` while `list ssh` still worked, logout removed access | the same two Ubuntu filesystems |
+| Backup and restore are real | `backup create` produced a 0600 archive, `list` showed schema/app/secrets, `verify` rechecked every member, `restore latest --yes` kept a safety archive, migrated schema 8 and reported the replaced files | the same two Ubuntu filesystems and `tests/test_backup.py` |
+| Xray operational state is checked, not assumed | `deizzen xray verify` reported OK for binary/version, `xray run -test`, managed inbounds, real listener and StatsService; the unit row was `unknown` because the host has no systemd | Xray 26.11.9 on the development host |
+| Xray restart continuity (Phase 7 re-run) | sample 1 stored 6.2 KiB, the engine was restarted, sample 2 stored 6.1 KiB; the account total became 12.3 KiB with no negative or replayed bytes. A 1 KiB quota then removed the live VLESS client from the engine and configuration | Xray 26.11.9 on the development host |
+| DNS and port checks are passive | `domain check`/`domain set` distinguish match, mismatch and unresolved; `ports check` lists listeners; `xray setup` refuses a port already listening | `tests/test_netcheck.py`, and a real listener check against the running engine |
+
+## Phase 7 evidence (2026-12-17)
+
+### Environments
+
+* **Ubuntu 24.04.5** official base root filesystem, Python 3.12.3, `systemd`
+  installed for its binaries but the image was not booted; apt installed
+  `python3-venv`, `iproute2`, `openssh-server`, `ca-certificates`, `tzdata` and
+  `systemd` for the run.
+* **Ubuntu 22.04.5** official base root filesystem, Python 3.10.12, same package
+  set and the same non-booted limitation.
+* **Amazon Linux 2023 development host**, Xray 26.11.9, for the real engine
+  restart and quota test. It has no `ss`, so the SSH sampler correctly reported
+  `SSH usage unavailable` during the Xray run; that does not affect the proxy
+  counter evidence.
+
+The Ubuntu trees were entered with `chroot`; they share the build host's kernel
+and are **not** booted systems. The installer does not need PID 1, but its
+`deizzen schedule install` step was not run there. The booted timer evidence is
+the Phase 6 QEMU run above.
+
+### Installer
+
+```bash
+# inside each Ubuntu base filesystem
+cd /opt/src
+bash scripts/install.sh --domain panel.example.com --yes
+python3 -m deizzen.installer verify
+```
+
+Observed: 11 PASS rows (OS, arch, Python, venv, timezone data, privileges,
+commands, disk, memory, source, ports), schema 8 created,
+`/etc/deizzen/deizzen.yaml` 0600,
+`/opt/deizzen/venv` symlink, `/usr/local/bin/deizzen`, and `verify` 4/4 PASS.
+The first 22.04 attempt found that the minimal image had no `tzdata`; the
+installer now checks it and the package list includes it. A second run with
+`--upgrade` kept the configuration and database.
+
+### Administrator roles
+
+```bash
+printf 'ownerpw123
+' | deizzen admin add owner --role owner --password-stdin
+printf 'ownerpw123
+' | deizzen login --username owner
+deizzen whoami
+deizzen logout
+deizzen backup create --label denied        # refused without a session
+printf 'ownerpw123
+' | deizzen login --username owner
+printf 'viewerpw
+' | deizzen admin add viewer1 --role viewer --password-stdin
+printf 'viewerpw
+' | deizzen login --username viewer1
+deizzen backup create --label viewer        # refused: viewer may not backup:create
+deizzen list ssh                            # allowed
+```
+
+The session file was `0600`; neither audit rows nor the session contained the
+password. A failed login was recorded as `auth.login failed`. The last-owner
+protection and the no-administrator bootstrap are covered by
+`tests/test_auth.py`.
+
+### Backup and restore
+
+```bash
+deizzen backup create --label first
+deizzen backup list
+deizzen backup verify
+deizzen backup restore latest --yes
+```
+
+`create` reported the archive path, checksum, schema 8 and `secrets: included`;
+`verify` checked 2 files and reported `valid`; `restore` wrote a safety archive,
+replaced the database and configuration, migrated and reported 0 accounts (the
+test database was empty) and the audit rows. The archive and sidecar were 0600.
+The round-trip with accounts, settings and audit history is covered by
+`tests/test_backup.py`.
+
+### Xray
+
+```bash
+deizzen xray setup vless
+deizzen xray verify
+deizzen create vless -u testvless -e 30d -q 1G
+curl -x socks5h://127.0.0.1:10808 https://example.com -o /dev/null
+deizzen usage sample
+kill <xray-server-pid>; xray run -config /tmp/xraytest/config.json &
+deizzen usage sample
+deizzen usage set testvless 1K --protocol vless
+deizzen usage sample
+```
+
+`xray verify` reported 7 OK (binary, version, config, `xray run -test`, managed
+inbounds, listener, StatsService) and 1 UNKNOWN (service unit: no systemd). The
+two samples stored 6.2 KiB and 6.1 KiB; the account grew to 12.3 KiB with no
+negative delta. The 1 KiB quota suspended the account, removed the client from
+the engine and configuration, and recorded `11.3 KiB` over quota. The live
+engine was stopped after the test. No booted Ubuntu Xray unit and no third-party
+client were involved, so ORB-001/ORB-006 stay open.
+
+### Full suite
+
+```bash
+pytest                 # 797 passed
+ruff check .           # All checks passed
+ruff format --check .  # formatted
+mypy                   # Success: no issues found
+```
+
+The suite runs without root. The installer tests use a fake venv runner; the
+Ubuntu runs above are the real filesystem evidence.
 
 ## Phase 6 re-run: timer and reboot evidence (2026-12-17)
 
@@ -62,7 +180,7 @@ on the running machines.
 | Recovery | `/usr/bin/ss` restored: run 13 `success` at 22:52:33; `diagnose` returned `OK ... last success 2026-12-17 22:52 UTC` | restored: run 15 `success` |
 | Disable / enable | `schedule disable --yes` left the timer `inactive`; `schedule enable` made it `active` | same result on both operations |
 | Interval change | `schedule interval 30s` rewrote `OnCalendar=*-*-* *:*:0/30`, restarted the timer (LAST 22:53:01, NEXT 22:53:30) | same rewrite; timer `active` afterwards |
-| Removal | four units deleted, `list-timers --all` empty, 26 run rows plus every account and usage row still in the database, schema 7/7 | units deleted, run rows, accounts and usage rows retained |
+| Removal | the four Phase 6 units deleted, `list-timers --all` empty, 26 run rows plus every account and usage row still in the database, schema 7/7 | units deleted, run rows, accounts and usage rows retained |
 
 ### ORB-005: what a real reboot changed
 

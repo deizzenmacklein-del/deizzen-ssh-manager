@@ -37,22 +37,45 @@ holds the row-by-row status of the master specification, and
 | ORB-006 | Trojan, VLESS and VMess account lifecycle | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 | Real Xray engine: create, suspend, activate, renew, delete, API verification and config rollback | Booted Ubuntu unit and a third-party client connection are still to be checked |
 | ORB-007 | SSH-WS relay and real client connection formats | `NOT IMPLEMENTED` | 4 | Real HTTP Custom client through the relay; payloads marked tested or not | Relay, relay host, Android client |
 | ORB-008 | Welcome message management | `NOT IMPLEMENTED` | 5 | Applied message visible on a real SSH login; client support documented | None beyond the SSH host |
-| ORB-009 | DNS verification after a domain change | `PARTIALLY IMPLEMENTED` | 6 | Change a domain, resolve it independently, confirm a mismatch is reported | Resolver diagnostics; no production DNS change |
-| ORB-010 | Installer, OS preflight, dependency checks and the domain prompt | `NOT IMPLEMENTED` | 6 | Install on clean Ubuntu 22.04 and 24.04; preflight reports the OS, dependencies and domain | Disposable Ubuntu hosts |
-| ORB-011 | Backup and restore with integrity checks | `NOT IMPLEMENTED` | 6 | Restore a backup on a clean host and verify accounts and settings | Installer and service definitions |
-| ORB-012 | Administrator authentication, roles and permissions | `NOT IMPLEMENTED` | 6 | Backend authorization tests plus a real login journey | A decision on the admin identity source |
+| ORB-009 | DNS verification after a domain change | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7 | `domain set` and `domain check` resolve the name and distinguish match, mismatch and unresolved | A real public DNS change/propagation was not performed |
+| ORB-010 | Installer, OS preflight, dependency checks and the domain prompt | `IMPLEMENTED AND VERIFIED` | 7 | End-to-end on Ubuntu 22.04.5 and 24.04.5 filesystems; preflight, install, schema, launcher and upgrade verified | None for filesystem install; booted systemd timers remain ORB-004 |
+| ORB-011 | Backup and restore with integrity checks | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7 | Create/list/verify/restore on Ubuntu 22.04.5/24.04.5 and in tests; manifest, checksums, safety copy, rollback and migration | No built-in encryption or off-host copy; a clean-host disaster restore was not performed |
+| ORB-012 | Administrator authentication, roles and permissions | `IMPLEMENTED AND VERIFIED` | 7 | Backend role checks, scrypt hashes, eight-hour root-only sessions, audited login; viewer refusal and bootstrap exercised on Ubuntu 22.04.5/24.04.5 trees | Sessions identify the OS actor; no MFA or sudoers split |
 | ORB-013 | Proxy session monitoring, forced disconnect and proxy connection limits | `PARTIALLY IMPLEMENTED` | 5 | Real proxy sessions observed and one identity disconnected with unrelated clients untouched (done); per-account connection limit still unsupported | Xray exposes online counts/IPs but no per-account simultaneous-connection limit; a shared source address cannot be disconnected safely |
 | ORB-014 | Nginx integration: managed sites, reverse proxy and safe reload | `NOT IMPLEMENTED` | 4 | A managed route is validated and reloaded; unrelated sites untouched | No Nginx management exists yet |
 | ORB-015 | TLS certificate lifecycle: issue, renew, validate, deploy, verify, roll back | `NOT IMPLEMENTED` | 4 | Public endpoint validates with a real certificate; failed deployment rolls back | No ACME or versioned certificate store exists |
-| ORB-016 | Port conflict detection and safe port changes | `NOT IMPLEMENTED` | 6 | Change a port on a disposable host, keep a recovery session, verify the new listener | The current SSH port is read, but there is no conflict check or safe change workflow |
+| ORB-016 | Port conflict detection and safe port changes | `PARTIALLY IMPLEMENTED` | 7 | `ports check`, the protocol screen and `xray setup` report/refuse a listening port; a safe SSH/relay port change is still absent | A port change needs a recovery-session design and a disposable host |
 | ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | `BLOCKED` | 6 | Definition agreed before any code; then a real protocol test | Scope and protocol definitions are unconfirmed |
 | ORB-018 | Update management | `NOT IMPLEMENTED` | 6 | Stage, apply and roll back an update on a disposable host | No update workflow exists |
-| ORB-019 | Scheduled expiry and health runs | `PARTIALLY IMPLEMENTED` | 6 | Expiry timer is installed, survived reboot and its oneshot service recorded a `source=timer` sweep on booted Ubuntu 24.04.5; the health run is still manual | A scheduled health command is not implemented |
+| ORB-019 | Scheduled expiry and health runs | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7 | Expiry timer is installed, survived reboot and recorded a `source=timer` sweep on booted Ubuntu 24.04.5; `deizzen health` records pass/warn/fail runs and the health timer is generated | The health timer has not fired on a booted host |
 
 The detailed sections below cover the five items that were explicitly carried
 into this register. The remaining rows are the other unfinished requirements from
 the master specification; their row-level status stays in
 [`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md).
+
+## Phase 7 update (2026-12-17)
+
+Phase 7 implemented the installer, backup/restore, local administrators, a
+scheduled health command, DNS and port checks, and `deizzen xray verify`. It did
+**not** implement the SSH-WebSocket relay, Nginx management, TLS/ACME or welcome
+messages; those IDs keep their previous status.
+
+| ID | What changed | Evidence |
+| --- | --- | --- |
+| ORB-009 | `domain set` resolves the name and reports match/mismatch/unresolved; `domain check` repeats it | Unit tests with a resolver seam; Ubuntu tree run (the example domain was unresolved, as expected) |
+| ORB-010 | Installer and preflight added; `--upgrade` keeps data | `scripts/install.sh` installed on Ubuntu 22.04.5 and 24.04.5 base filesystems; `tests/test_installer.py` |
+| ORB-011 | Checksummed archive, verify, safety copy and rollback restore | `tests/test_backup.py`; create/list/verify/restore on both Ubuntu trees |
+| ORB-012 | Migration 8 admins, scrypt, four roles, backend permission checks, sessions and audit | `tests/test_auth.py`; CLI owner bootstrap, login, viewer-refused backup on both Ubuntu trees |
+| ORB-016 | Passive port report and conflict refusal in `xray setup` | `tests/test_netcheck.py`; real listener checks against Xray 26.11.9 |
+| ORB-018 | Versioned venv upgrade path with safety copy | Ubuntu upgrade run preserved configuration and schema |
+| ORB-019 | `health` job, run record and `deizzen-health` service/timer | `tests/test_commands.py`, `tests/test_scheduler.py`; timer not yet fired on a booted host |
+
+The Xray operational check was repeated on 2026-12-17 with Xray 26.11.9: a real
+engine restart between samples stored 6.2 KiB then 6.1 KiB and the account grew
+from 6.2 KiB to 12.3 KiB with no negative or replayed bytes; a tiny quota
+removed the live client from the engine and configuration. This strengthens
+ORB-001 but does not close its booted-Ubuntu and third-party-client gaps.
 
 ## ORB-001 - Trojan, VLESS and VMess bandwidth accounting
 
@@ -237,8 +260,8 @@ run, and the collector fired without manual help (`source=timer` rows in
 * `schedule disable` left the timer inactive, `schedule enable` made it active
   again, and `schedule interval 30s` rewrote `OnCalendar=*-*-* *:*:0/30` and
   restarted the timer;
-* `schedule remove` deleted only the four units; the database, the account and
-  its usage rows were still present.
+* `schedule remove` deleted only the four units installed at that time; the
+  database, the account and its usage rows were still present.
 
 **Re-run, 2026-12-17.** The same checks were repeated on freshly built guests so
 that the observations are recorded rather than only the conclusion. On 22.04.5
@@ -258,7 +281,7 @@ ORB-001, not a gap in the timer itself.
 
 **Phase and dependencies.** Phase 6. No blocker remains for the timer. The unit
 installer does not replace the app installer (ORB-010); it only writes DEIZZEN's
-four units.
+own units.
 
 ## ORB-005 - Reboot recovery
 
@@ -327,23 +350,24 @@ items above do not become the only visible backlog.
 | ORB-006 | Trojan, VLESS and VMess account lifecycle (create, renew, suspend, activate, delete, client configuration) | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 | Real Xray engine lifecycle passed, including config validation, rollback and API verification; booted Ubuntu and a third-party client remain |
 | ORB-007 | SSH-WebSocket relay and the Nginx/HTTP Custom payload verification | `NOT IMPLEMENTED` | 4 | Build the restricted relay; test a real HTTP Custom client; keep both payloads reference-only until that test passes |
 | ORB-008 | Welcome message management with preview, apply and per-client support notes | `NOT IMPLEMENTED` | 5 | Store the message, preview and apply it, verify it on a real login, and document which clients cannot show it |
-| ORB-009 | DNS check after a domain change (does the domain resolve to this host?) | `PARTIALLY IMPLEMENTED` | 6 | Resolve the name after a change, compare it with the host address, and report a mismatch without changing DNS |
-| ORB-010 | Installer with OS preflight, dependency checks and the domain prompt | `NOT IMPLEMENTED` | 6 | Write the installer: OS/dependency/storage checks, directory creation, migration, domain prompt, no destructive overwrite |
-| ORB-011 | Backup and restore with manifest, checksum, safe restore and rollback | `NOT IMPLEMENTED` | 6 | Add a manifest, checksum, protected sensitive content, a restore rehearsal and a rollback copy |
-| ORB-012 | Administrator authentication, roles and backend permissions | `NOT IMPLEMENTED` | 6 | Add an admin identity, roles, backend authorization checks and an audit row for every privileged action |
+| ORB-009 | DNS check after a domain change (does the domain resolve to this host?) | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7 | Resolving, matching and mismatch reporting are implemented; a real public DNS change is still the verification step |
+| ORB-010 | Installer with OS preflight, dependency checks and the domain prompt | `IMPLEMENTED AND VERIFIED` | 7 | Installed end to end on Ubuntu 22.04.5 and 24.04.5 filesystems; no remaining filesystem step |
+| ORB-011 | Backup and restore with manifest, checksum, safe restore and rollback | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7 | Archive, verify, safety copy and rollback restore are done; add archive encryption/off-host copy and a clean-host disaster rehearsal |
+| ORB-012 | Administrator authentication, roles and backend permissions | `IMPLEMENTED AND VERIFIED` | 7 | Backend roles, sessions and audit are proven; optional MFA or a sudoers split would be a new requirement, not a gap in this one |
 | ORB-013 | Proxy session monitoring, forced disconnect and per-account proxy connection limits | `PARTIALLY IMPLEMENTED` | 5 | Real sessions are read and a unique-address identity is disconnected; a shared address is refused. A per-account connection limit is still unsupported by the selected Xray API |
 | ORB-014 | Nginx integration and safe reload | `NOT IMPLEMENTED` | 4 | Manage a site, validate it before reload, reload only on success, and leave unrelated sites untouched |
 | ORB-015 | TLS certificate lifecycle | `NOT IMPLEMENTED` | 4 | Issue and renew through ACME, version the certificate, verify chain/key, deploy, verify the endpoint and roll back on failure |
-| ORB-016 | Port conflict detection and safe port changes | `NOT IMPLEMENTED` | 6 | Detect the occupied listener, refuse an unsafe change, keep a recovery session, and verify the new listener |
+| ORB-016 | Port conflict detection and safe port changes | `PARTIALLY IMPLEMENTED` | 7 | Detection and refusal are done; a safe SSH/relay port change with a recovery session is still missing |
 | ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | `BLOCKED` | 6 | Agree the protocol, authentication and scope first; do not add a menu entry without a real service behind it |
-| ORB-018 | Update management | `NOT IMPLEMENTED` | 6 | Stage, apply and roll back an update with version and health checks |
-| ORB-019 | Scheduled expiry and health runs | `PARTIALLY IMPLEMENTED` | 6 | The expiry timer and its run records are installed, survive reboot and recorded a timer-source sweep; a scheduled health run is still missing |
+| ORB-018 | Update management | `PARTIALLY IMPLEMENTED` | 7 | The versioned-venv upgrade and database safety copy exist; a real version-to-version update, health gate and rollback are still missing |
+| ORB-019 | Scheduled expiry and health runs | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7 | The health command and timer are implemented; the timer has not fired on a booted host |
 
 ## What this register does not do
 
 It does not install a protocol engine, create a systemd unit, or mark a phase
 complete. It records the work and the evidence that will be required. The current
-implementation is the Phase 6 state described in
-[`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md). ORB-004 and ORB-005 are closed on
-booted Ubuntu evidence; ORB-001 and ORB-006 remain open until the Xray engine is
-run on a booted Ubuntu host and a third-party client is tested.
+implementation is the Phase 7 state described in
+[`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md). ORB-004, ORB-005, ORB-010 and
+ORB-012 are closed on the evidence named above; ORB-001 and ORB-006 remain open
+until the Xray engine is run on a booted Ubuntu host and a third-party client is
+tested. The relay, Nginx and TLS IDs remain unimplemented.

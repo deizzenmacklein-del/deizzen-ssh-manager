@@ -8,6 +8,8 @@ inside a directory only the service user can traverse.
 
 from __future__ import annotations
 
+import contextlib
+import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -42,6 +44,16 @@ class Database:
         connection.execute("PRAGMA journal_mode = WAL")
         connection.execute("PRAGMA synchronous = FULL")
         connection.execute("PRAGMA busy_timeout = 15000")
+        # The database contains account, usage and audit records. The installer
+        # documents owner-only access, so enforce it even when an older file was
+        # created under a permissive umask.
+        with contextlib.suppress(OSError):
+            os.chmod(self.path, 0o600)
+        for suffix in ("-wal", "-shm"):
+            sidecar = self.path.with_name(self.path.name + suffix)
+            if sidecar.exists():
+                with contextlib.suppress(OSError):
+                    os.chmod(sidecar, 0o600)
         return connection
 
     @contextmanager
@@ -82,6 +94,12 @@ class Database:
     def _ensure_parent(self) -> None:
         parent = self.path.parent
         try:
-            parent.mkdir(parents=True, exist_ok=True, mode=0o750)
+            if not parent.exists():
+                parent.mkdir(parents=True, exist_ok=True, mode=0o750)
+                # Only tighten a directory this process created. A configured
+                # database path may live under a shared directory such as /tmp,
+                # and chmod on its parent would be an unrelated side effect.
+                with contextlib.suppress(OSError):
+                    os.chmod(parent, 0o750)
         except OSError as exc:
             raise DatabaseError(f"cannot create {parent}: {exc}") from exc

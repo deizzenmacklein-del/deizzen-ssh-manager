@@ -10,6 +10,9 @@ run the existing commands, and two calendar timers start them:
   ``maintenance_time`` on the host clock. The sweep itself applies the configured
   ``timezone`` when deciding whether an account has expired; keep the host
   timezone aligned with it.
+* ``deizzen-health.timer`` runs the read-only diagnostics at the same daily time
+  and records the result, so a failed health run is visible in the run history
+  instead of only being found when an operator happens to look.
 
 Both timers use ``Persistent=true``, so a run missed while the host was off is
 caught up when the timer starts again. That is safe because the byte baselines in
@@ -51,11 +54,21 @@ log = get_logger("scheduler")
 
 COLLECTOR_UNIT = "deizzen-collector"
 EXPIRY_UNIT = "deizzen-expiry"
+HEALTH_UNIT = "deizzen-health"
 COLLECTOR_SERVICE = f"{COLLECTOR_UNIT}.service"
 COLLECTOR_TIMER = f"{COLLECTOR_UNIT}.timer"
 EXPIRY_SERVICE = f"{EXPIRY_UNIT}.service"
 EXPIRY_TIMER = f"{EXPIRY_UNIT}.timer"
-UNIT_NAMES = (COLLECTOR_SERVICE, COLLECTOR_TIMER, EXPIRY_SERVICE, EXPIRY_TIMER)
+HEALTH_SERVICE = f"{HEALTH_UNIT}.service"
+HEALTH_TIMER = f"{HEALTH_UNIT}.timer"
+UNIT_NAMES = (
+    COLLECTOR_SERVICE,
+    COLLECTOR_TIMER,
+    EXPIRY_SERVICE,
+    EXPIRY_TIMER,
+    HEALTH_SERVICE,
+    HEALTH_TIMER,
+)
 
 #: Intervals that map to an exact systemd calendar expression. A timer that
 #: fires at a stable period is what makes the documented quota overshoot bound
@@ -68,6 +81,7 @@ MAINTENANCE_TIME_PATTERN = re.compile(r"^(?P<hour>[01]?\d|2[0-3]):(?P<minute>[0-
 
 JOB_USAGE = "usage"
 JOB_EXPIRY = "expiry"
+JOB_HEALTH = "health"
 RUN_RUNNING = "running"
 RUN_SUCCESS = "success"
 RUN_FAILED = "failed"
@@ -213,6 +227,25 @@ def unit_files(config: Config, executable: str | None = None) -> tuple[UnitFile,
                 service=EXPIRY_SERVICE,
             ),
         ),
+        UnitFile(
+            HEALTH_SERVICE,
+            _service_text(
+                config,
+                binary,
+                description="DEIZZEN ORBIT daily health check",
+                arguments="health --scheduled",
+                timeout=300,
+            ),
+        ),
+        UnitFile(
+            HEALTH_TIMER,
+            _timer_text(
+                description="DEIZZEN ORBIT daily health schedule",
+                calendar=maintenance_calendar(config.maintenance_time),
+                accuracy="1min",
+                service=HEALTH_SERVICE,
+            ),
+        ),
     )
 
 
@@ -226,6 +259,7 @@ def _service_text(
 ) -> str:
     environment = [
         "Environment=PYTHONUNBUFFERED=1",
+        "Environment=DEIZZEN_SERVICE=1",
         f"Environment={_quote_systemd(f'DEIZZEN_CONFIG={config.paths.config_file}')}",
         f"Environment={_quote_systemd(f'DEIZZEN_STATE_DIR={config.paths.state_dir}')}",
         f"Environment={_quote_systemd(f'DEIZZEN_LOG_DIR={config.paths.log_dir}')}",
@@ -336,20 +370,24 @@ class ScheduleStatus:
     executable: str
     collector_files: bool
     expiry_files: bool
+    health_files: bool
     collector_service: ServiceStatus
     collector_timer: ServiceStatus
     expiry_service: ServiceStatus
     expiry_timer: ServiceStatus
+    health_service: ServiceStatus
+    health_timer: ServiceStatus
     collector_clock: TimerProperties
     expiry_clock: TimerProperties
+    health_clock: TimerProperties
 
     @property
     def installed(self) -> bool:
-        return self.collector_files and self.expiry_files
+        return self.collector_files and self.expiry_files and self.health_files
 
 
 class ScheduleInstaller:
-    """Writes the four owned units and asks systemd to load them."""
+    """Writes the six owned units and asks systemd to load them."""
 
     def __init__(
         self,
@@ -396,6 +434,14 @@ class ScheduleInstaller:
                 commands=tuple(commands),
                 dry_run=True,
             )
+        health_was_active = False
+        if self.path_for(HEALTH_TIMER).is_file():
+            try:
+                health_was_active = (
+                    self._systemctl(("is-active", HEALTH_TIMER)).stdout.strip() == "active"
+                )
+            except Exception:  # pragma: no cover - systemctl unavailable
+                health_was_active = False
         try:
             for unit in units:
                 _write_atomic(self.path_for(unit.name), unit.content, mode=0o644)
@@ -405,13 +451,19 @@ class ScheduleInstaller:
             else:
                 self._run_checked(("disable", "--now", COLLECTOR_TIMER), commands)
             self._run_checked(("enable", "--now", EXPIRY_TIMER), commands)
+            self._run_checked(("enable", "--now", HEALTH_TIMER), commands)
             if restart:
                 if self.config.sampling_enabled:
                     self._run_checked(("restart", COLLECTOR_TIMER), commands)
                 self._run_checked(("restart", EXPIRY_TIMER), commands)
+                self._run_checked(("restart", HEALTH_TIMER), commands)
         except Exception:
             try:
-                self._rollback(previous, stop_timers=fresh_install)
+                self._rollback(
+                    previous,
+                    stop_timers=fresh_install,
+                    stop_health=not health_was_active,
+                )
             except Exception as rollback_exc:  # pragma: no cover - disk/systemd failure
                 log.error("cannot roll back the unit files: %s", rollback_exc)
             raise
@@ -441,11 +493,11 @@ class ScheduleInstaller:
         commands: list[str] = []
         notes: list[str] = []
         if self.dry_run:
-            for timer in (COLLECTOR_TIMER, EXPIRY_TIMER):
+            for timer in (COLLECTOR_TIMER, EXPIRY_TIMER, HEALTH_TIMER):
                 commands.append(f"systemctl disable --now {timer}")
             commands.append("systemctl daemon-reload")
             return InstallResult(removed=paths, commands=tuple(commands), dry_run=True)
-        for timer in (COLLECTOR_TIMER, EXPIRY_TIMER):
+        for timer in (COLLECTOR_TIMER, EXPIRY_TIMER, HEALTH_TIMER):
             if not self.path_for(timer).is_file():
                 continue
             try:
@@ -478,6 +530,7 @@ class ScheduleInstaller:
     def status(self) -> ScheduleStatus:
         collector_files = self.path_for(COLLECTOR_TIMER).is_file()
         expiry_files = self.path_for(EXPIRY_TIMER).is_file()
+        health_files = self.path_for(HEALTH_TIMER).is_file()
         collector_service = self._service_status(
             COLLECTOR_SERVICE, "usage sampler", installed=collector_files
         )
@@ -488,21 +541,30 @@ class ScheduleInstaller:
             EXPIRY_SERVICE, "expiry sweep", installed=expiry_files
         )
         expiry_timer = self._service_status(EXPIRY_TIMER, "expiry timer", installed=expiry_files)
+        health_service = self._service_status(
+            HEALTH_SERVICE, "health check", installed=health_files
+        )
+        health_timer = self._service_status(HEALTH_TIMER, "health timer", installed=health_files)
         collector_clock = (
             self._timer_properties(COLLECTOR_TIMER) if collector_files else TimerProperties()
         )
         expiry_clock = self._timer_properties(EXPIRY_TIMER) if expiry_files else TimerProperties()
+        health_clock = self._timer_properties(HEALTH_TIMER) if health_files else TimerProperties()
         return ScheduleStatus(
             unit_dir=self.unit_dir,
             executable=self.executable,
             collector_files=collector_files,
             expiry_files=expiry_files,
+            health_files=health_files,
             collector_service=collector_service,
             collector_timer=collector_timer,
             expiry_service=expiry_service,
             expiry_timer=expiry_timer,
+            health_service=health_service,
+            health_timer=health_timer,
             collector_clock=collector_clock,
             expiry_clock=expiry_clock,
+            health_clock=health_clock,
         )
 
     # -- internals --------------------------------------------------------- #
@@ -514,10 +576,12 @@ class ScheduleInstaller:
         else:
             commands.append(("disable", "--now", COLLECTOR_TIMER))
         commands.append(("enable", "--now", EXPIRY_TIMER))
+        commands.append(("enable", "--now", HEALTH_TIMER))
         if restart:
             if self.config.sampling_enabled:
                 commands.append(("restart", COLLECTOR_TIMER))
             commands.append(("restart", EXPIRY_TIMER))
+            commands.append(("restart", HEALTH_TIMER))
         return tuple(commands)
 
     def _service_status(self, unit: str, label: str, *, installed: bool) -> ServiceStatus:
@@ -568,13 +632,24 @@ class ScheduleInstaller:
             )
         )
 
-    def _rollback(self, previous: dict[Path, str | None], *, stop_timers: bool) -> None:
+    def _rollback(
+        self,
+        previous: dict[Path, str | None],
+        *,
+        stop_timers: bool,
+        stop_health: bool = False,
+    ) -> None:
+        # A fresh install enables all three timers. On an existing install the
+        # health timer is disabled again only when it was not active before the
+        # attempt; otherwise a failed upgrade would switch working automation off.
+        timers = [HEALTH_TIMER] if stop_health and not stop_timers else []
         if stop_timers:
-            for timer in (COLLECTOR_TIMER, EXPIRY_TIMER):
-                try:
-                    self._systemctl(("disable", "--now", timer))
-                except Exception as exc:  # pragma: no cover - missing systemctl
-                    log.error("cannot stop %s during rollback: %s", timer, exc)
+            timers = [COLLECTOR_TIMER, EXPIRY_TIMER, HEALTH_TIMER]
+        for timer in timers:
+            try:
+                self._systemctl(("disable", "--now", timer))
+            except Exception as exc:  # pragma: no cover - missing systemctl
+                log.error("cannot stop %s during rollback: %s", timer, exc)
         for path, text in previous.items():
             try:
                 if text is None:
@@ -686,7 +761,7 @@ def start_run(
     source: str = "manual",
 ) -> int:
     """Open a run record and recover any run that was interrupted earlier."""
-    if job not in (JOB_USAGE, JOB_EXPIRY):
+    if job not in (JOB_USAGE, JOB_EXPIRY, JOB_HEALTH):
         raise ValueError(f"unknown scheduled job: {job}")
     _recover_interrupted(connection, when)
     _prune_runs(connection, when)

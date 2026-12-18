@@ -13,21 +13,27 @@ on going back.
 
 from __future__ import annotations
 
+import getpass
 import sys
 from collections.abc import Callable
 from functools import partial
 from typing import TextIO
 
-from . import console, navigation, screens
+from . import auth, console, navigation, screens
 from .commands import (
     AppContext,
     account_detail,
     activate_proxy_account,
     activate_ssh_account,
+    add_admin,
+    backup_entry,
+    change_admin_password,
     change_ssh_password,
     collect_usage,
+    create_backup,
     create_proxy_account,
     create_ssh_account,
+    current_admin,
     dashboard_text,
     delete_proxy_account,
     delete_ssh_account,
@@ -35,20 +41,30 @@ from .commands import (
     disconnect_proxy_account,
     domain_set,
     domain_show,
+    list_admins,
+    list_backups,
+    login,
+    login_status,
     prompt_password,
     proxy_connection_info,
+    remove_admin,
     renew_proxy_account,
     renew_ssh_account,
     reset_account_usage,
+    restore_backup,
     run_expiry_sweep,
+    run_health_check,
     schedule_install,
     schedule_remove,
     schedule_set_enabled,
     schedule_set_interval,
     set_account_quota,
+    set_admin_disabled,
+    set_admin_role,
     set_connection_limit,
     suspend_proxy_account,
     suspend_ssh_account,
+    verify_backup,
 )
 from .errors import DeizzenError
 from .models import Account, AccountStatus, Protocol
@@ -124,7 +140,7 @@ class InteractiveMenu:
             "bandwidth": self.show_bandwidth,
             "online": self.show_sessions,
             "diagnostics": self.show_diagnostics,
-            "backup": self.show_backup,
+            "backup": self.backup_menu,
             "settings": self.settings_menu,
             "exit": self.exit,
         }
@@ -138,10 +154,26 @@ class InteractiveMenu:
             "more.maintenance": self.maintenance_menu,
             "more.logs": self.show_logs,
             "more.database": self.database_menu,
-            "backup": self.show_backup,
+            "backup": self.backup_menu,
             "diagnostics": self.show_diagnostics,
             "version": self.show_version,
+            "more.admin": self.admin_menu,
         }
+
+    def admin_actions(self) -> dict[str, Callable[[], object]]:
+        return {
+            "admin.list": self.show_admins,
+            "admin.add": self.add_admin_now,
+            "admin.password": self.change_admin_password_now,
+            "admin.role": self.change_admin_role_now,
+            "admin.disable": partial(self.set_admin_state, True),
+            "admin.enable": partial(self.set_admin_state, False),
+            "admin.remove": self.remove_admin_now,
+            "admin.status": self.show_login_status,
+        }
+
+    def admin_menu(self) -> None:
+        self._submenu("ADMINISTRATORS & PERMISSIONS", navigation.ADMIN_MENU, self.admin_actions())
 
     def ssh_actions(self) -> dict[str, Callable[[], object]]:
         return {
@@ -165,8 +197,35 @@ class InteractiveMenu:
 
     # -- loops ------------------------------------------------------------- #
 
+    def authenticate(self) -> bool:
+        """Require a login when administrators exist; bootstrap mode otherwise."""
+        if not auth.configured(self.context):
+            return True
+        admin = current_admin(self.context)
+        if admin is not None:
+            self.context.admin = admin
+            self.say(self.theme.dim(f"Signed in as {admin.label()}."))
+            return True
+        for attempt in range(3):
+            try:
+                username = input("Administrator: ").strip()
+                password = getpass.getpass("Password: ")
+            except EOFError:
+                return False
+            try:
+                admin = login(self.context, username, password)
+            except DeizzenError as exc:
+                self.error(exc)
+                continue
+            self.say(self.theme.dim(f"Signed in as {admin.label()} (attempt {attempt + 1})."))
+            return True
+        self.say(self.theme.red("Too many failed login attempts."))
+        return False
+
     def run(self) -> int:
         """Main loop. Returns the process exit code."""
+        if not self.authenticate():
+            return 1
         self.show_dashboard()
         keep_going = True
         while keep_going:
@@ -272,6 +331,7 @@ class InteractiveMenu:
             "automation.install": self.install_timers,
             "automation.remove": self.remove_timers,
             "automation.expire": self.run_expiry_now,
+            "automation.health": self.run_health_now,
         }
 
     def maintenance_menu(self) -> None:
@@ -280,6 +340,13 @@ class InteractiveMenu:
             navigation.MAINTENANCE_MENU,
             self.maintenance_actions(),
         )
+
+    def run_health_now(self) -> None:
+        self.context.refresh_time()
+        report, failed = run_health_check(self.context)
+        self.say(report)
+        if failed:
+            self.say(self.theme.red("The health run recorded a failure; see the FAIL rows."))
 
     def show_automation(self) -> None:
         self.context.refresh_time()
@@ -367,8 +434,92 @@ class InteractiveMenu:
     def show_sessions(self) -> None:
         self.say(screens.sessions_screen(self.context, self.theme, self.width))
 
+    def backup_actions(self) -> dict[str, Callable[[], object]]:
+        return {
+            "backup.create": self.create_backup_now,
+            "backup.list": self.show_backups,
+            "backup.verify": self.verify_backup_now,
+            "backup.restore": self.restore_backup_now,
+            "backup.status": self.show_backup,
+        }
+
+    def backup_menu(self) -> None:
+        self._submenu("BACKUP & RESTORE", navigation.BACKUP_MENU, self.backup_actions())
+
+    def show_admins(self) -> None:
+        self.say(list_admins(self.context))
+
+    def show_login_status(self) -> None:
+        self.say(login_status(self.context))
+
+    def add_admin_now(self) -> None:
+        username = _ask("Administrator name: ")
+        validate_username(username)
+        role = _ask("Role (owner/admin/operator/viewer) [operator]: ") or "operator"
+        password = prompt_password(username)
+        admin = add_admin(self.context, username, role, password)
+        self.say(f"{admin.username}: {admin.role.value}")
+
+    def change_admin_password_now(self) -> None:
+        username = _ask("Administrator name: ")
+        password = prompt_password(username)
+        change_admin_password(self.context, username, password)
+        self.say(f"{username}: password updated")
+
+    def change_admin_role_now(self) -> None:
+        username = _ask("Administrator name: ")
+        role = _ask("New role (owner/admin/operator/viewer): ")
+        admin = set_admin_role(self.context, username, role)
+        self.say(f"{admin.username}: {admin.role.value}")
+
+    def set_admin_state(self, disabled: bool) -> None:
+        username = _ask("Administrator name: ")
+        admin = set_admin_disabled(self.context, username, disabled)
+        self.say(f"{admin.username}: {'disabled' if admin.disabled else 'enabled'}")
+
+    def remove_admin_now(self) -> None:
+        username = _ask("Administrator name: ")
+        if _ask(f"Remove administrator {username}? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        remove_admin(self.context, username)
+        self.say(f"{username}: removed")
+
     def show_backup(self) -> None:
         self.say(screens.backup_screen(self.context, self.theme, self.width))
+
+    def show_backups(self) -> None:
+        self.say(list_backups(self.context))
+
+    def create_backup_now(self) -> None:
+        label = _ask("Label for this backup (optional): ")
+        secrets = _ask("Include protocol credentials? [Y/n]: ").lower() not in {"n", "no"}
+        self.context.refresh_time()
+        result = create_backup(self.context, label=label, include_secrets=secrets)
+        if isinstance(result, str):
+            self.say(result)
+            return
+        self.say(f"Backup written: {result.entry.path}")
+        self.say(f"Checksum: {result.entry.checksum}")
+        for note in result.notes:
+            self.say(f"note: {note}")
+
+    def verify_backup_now(self) -> None:
+        selector = _ask("Archive path or ID (blank for latest): ") or None
+        self.say(verify_backup(self.context, selector).summary())
+
+    def restore_backup_now(self) -> None:
+        selector = _ask("Archive path or ID (blank for latest): ") or None
+        entry = backup_entry(self.context, selector)
+        if _ask(
+            f"Restore {entry.path.name}? This replaces live data and takes a safety copy first. "
+            "[y/N]: "
+        ).lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        result = restore_backup(self.context, selector)
+        self.say(result if isinstance(result, str) else result.summary())
 
     def show_welcome(self) -> None:
         self.say(screens.welcome_screen(self.context, self.theme, self.width))

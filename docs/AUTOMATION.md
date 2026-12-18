@@ -1,14 +1,15 @@
 # Scheduled sampling, expiry and recovery
 
-DEIZZEN does not keep a daemon for periodic work. It installs two systemd
-oneshot services and two calendar timers, then gets out of the way:
+DEIZZEN does not keep a daemon for periodic work. It installs three systemd
+oneshot services and three calendar timers, then gets out of the way:
 
 | Unit | What it runs | When |
 | --- | --- | --- |
 | `deizzen-collector.timer` → `deizzen-collector.service` | `deizzen usage sample --scheduled` | Every supported interval, default 60 seconds |
 | `deizzen-expiry.timer` → `deizzen-expiry.service` | `deizzen expire --scheduled` | Daily at `maintenance_time` in the host's local clock, default 00:15 |
+| `deizzen-health.timer` → `deizzen-health.service` | `deizzen health --scheduled` | Daily at the same time; records `ok/warn/fail` counts and failed check names |
 
-Both timers use `Persistent=true`. If the host was off when a calendar run was
+All timers use `Persistent=true`. If the host was off when a calendar run was
 due, systemd runs it once when the timer is next started. That is safe: the
 usage ledger stores per-connection byte baselines, so a replayed sample adds
 nothing, and the expiry sweep only examines accounts that are still active.
@@ -50,15 +51,16 @@ sudo deizzen schedule interval 5m      # save the interval; an active timer is r
 sudo deizzen schedule remove --yes     # stop and remove DEIZZEN's units only
 ```
 
-`schedule install` writes four files: the collector service and timer, and the
-expiry service and timer. The service environment pins `DEIZZEN_CONFIG`,
+`schedule install` writes six files: the collector, expiry and health service and
+timer pairs. The service environment pins `DEIZZEN_CONFIG`,
 `DEIZZEN_STATE_DIR`, `DEIZZEN_LOG_DIR`, `DEIZZEN_SECRETS_DIR` and the effective
 `DEIZZEN_DB` to the values in use, so a timer cannot silently use a different
 database. The `ExecStart` path is the installed launcher (by default
 `/usr/local/bin/deizzen`). Install `scripts/deizzen-launcher.sh` first; the
 automation screen shows the path and whether it exists. The units run as root
 because reading other users' sockets, changing Linux accounts and changing the
-Xray configuration require it. The other hardening options (`PrivateTmp`,
+Xray configuration require it. They set `DEIZZEN_SERVICE=1`; the CLI only
+accepts a timer run as the service identity when that marker is present. The other hardening options (`PrivateTmp`,
 `NoNewPrivileges`, `ProtectKernelTunables`, `ProtectKernelModules`,
 `ProtectControlGroups`, `RestrictRealtime`, `LockPersonality`) are set.
 
@@ -67,7 +69,7 @@ leaves the collector stopped; it does not silently re-enable sampling. An active
 collector timer is restarted so the new period takes effect.
 
 Installation is idempotent. A failed install restores the previous unit files
-and reloads systemd. Removal stops the two timers and deletes only the four
+and reloads systemd. Removal stops the three timers and deletes only the six
 DEIZZEN units; the database, usage history, accounts, Xray configuration and
 secrets are not touched. `sampling_enabled` remains whatever the administrator
 chose, so a later `schedule install` respects it.
@@ -81,6 +83,7 @@ call the same `commands` functions; there is no second implementation.
 ```bash
 sudo deizzen usage sample            # measure now, record and enforce quotas
 sudo deizzen expire                  # run the expiry sweep now
+sudo deizzen health                  # run diagnostics and record the result
 ```
 
 The timer uses the hidden `--scheduled` flag only to label the run source as
@@ -102,9 +105,10 @@ The timer uses the hidden `--scheduled` flag only to label the run source as
 
 ## Run records and diagnostics
 
-Migration 7 adds `maintenance_runs`: one row per manual or timer run with job,
-source, start, finish, outcome (`running`, `success`, `failed`, `skipped`) and a
-short detail. A run that could not measure anything is recorded as `failed`; it
+Migration 7 adds `maintenance_runs`: one row per manual or timer run with job
+(`usage`, `expiry` or `health`), source, start, finish, outcome (`running`,
+`success`, `failed`, `skipped`) and a short detail. Migration 8 rebuilds the
+table to allow the `health` job without losing any existing row. A run that could not measure anything is recorded as `failed`; it
 is never shown as zero traffic. A row left `running` for more than 15 minutes is
 marked failed by the next run's recovery step. When the previous sample is older
 than two intervals plus one minute, the next run records the measured gap in its
@@ -150,6 +154,8 @@ SQLite, so they survive a reboot. After boot:
   boot ids and byte totals there.
 * **Xray under a booted systemd unit is not covered by those guests.** No Xray
   engine was installed there, so Xray sampling and recovery remain ORB-001.
+* The health timer is new in Phase 7. Its units and run rows are tested, but the
+  timer has not yet fired on a booted host; that remains ORB-019.
 * The daily expiry timer uses the host clock because systemd 249 rejects a named
   timezone in `OnCalendar`. The app's expiry boundary still uses `timezone`;
   keep the two aligned, and check the new diagnostics warning after changing

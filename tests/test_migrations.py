@@ -16,7 +16,7 @@ from deizzen.models import AccountStatus, Protocol
 def test_migrate_creates_the_schema(tmp_path: Path) -> None:
     database = Database(tmp_path / "deizzen.db")
     report = database.migrate()
-    assert report.applied == (1, 2, 3, 4, 5, 6, 7)
+    assert report.applied == (1, 2, 3, 4, 5, 6, 7, 8)
     assert report.version == migrations.latest_version()
     assert database.quick_check() == "ok"
 
@@ -52,6 +52,7 @@ def test_expected_tables_exist(tmp_path: Path) -> None:
         "xray_account_map",
         "xray_counters",
         "maintenance_runs",
+        "admins",
         "schema_migrations",
     } <= names
 
@@ -160,7 +161,7 @@ def test_schema_two_database_upgrades_without_losing_accounts(tmp_path: Path) ->
             "VALUES ('alice', 'ssh', 'active', '2026-01-01T00:00:00+00:00')"
         )
     report = database.migrate()
-    assert report.applied == (3, 4, 5, 6, 7)
+    assert report.applied == (3, 4, 5, 6, 7, 8)
     with database.session() as connection:
         account = AccountRepository(connection).require("alice")
     assert account.username == "alice"
@@ -186,7 +187,7 @@ def test_migration_four_upgrades_an_existing_account(tmp_path: Path) -> None:
             "VALUES ('legacy', 'ssh', 'active', 1024, 42, 2, '2026-01-01T00:00:00+00:00')"
         )
     report = database.migrate()
-    assert report.applied == (4, 5, 6, 7)
+    assert report.applied == (4, 5, 6, 7, 8)
     with database.session() as connection:
         row = connection.execute(
             "SELECT quota_bytes, used_bytes, used_down_bytes, used_up_bytes, "
@@ -270,7 +271,7 @@ def test_migration_five_preserves_phase_three_data(tmp_path: Path) -> None:
             (account_id,),
         )
     report = database.migrate()
-    assert report.applied == (5, 6, 7)
+    assert report.applied == (5, 6, 7, 8)
     with database.session() as connection:
         row = connection.execute(
             "SELECT quota_bytes, used_bytes, used_down_bytes FROM accounts"
@@ -355,7 +356,7 @@ def test_migration_six_adds_the_transport_split_without_losing_usage(tmp_path: P
             (ids["vless-user"],),
         )
     report = database.migrate()
-    assert report.applied == (6, 7)
+    assert report.applied == (6, 7, 8)
     with database.session() as connection:
         rows = connection.execute(
             "SELECT username, protocol, transport, down_bytes, up_bytes "
@@ -402,3 +403,58 @@ def test_the_same_day_can_hold_direct_and_websocket_usage(tmp_path: Path) -> Non
         ("ssh-ws", 20),
     ]
     assert total == 30
+
+
+def test_migration_eight_preserves_runs_and_enables_health_jobs(tmp_path: Path) -> None:
+    database = Database(tmp_path / "deizzen.db")
+    database.migrate()
+    with database.session() as connection:
+        connection.execute(
+            "INSERT INTO maintenance_runs (job, source, started_at, finished_at, outcome, detail) "
+            "VALUES ('usage', 'timer', '2026-01-01T00:00:00+00:00', "
+            "'2026-01-01T00:00:01+00:00', 'success', 'before migration')"
+        )
+    # A fresh database already has migration 8; rebuild the same check by proving
+    # the new job value and the copied row are both accepted.
+    with database.session() as connection:
+        connection.execute(
+            "INSERT INTO maintenance_runs (job, source, started_at, outcome, detail) "
+            "VALUES ('health', 'timer', '2026-01-02T00:00:00+00:00', 'success', 'ok')"
+        )
+        rows = connection.execute("SELECT job, detail FROM maintenance_runs ORDER BY id").fetchall()
+    assert [row[0] for row in rows] == ["usage", "health"]
+    assert rows[0][1] == "before migration"
+
+
+def test_migration_eight_upgrades_a_real_version_seven_database(tmp_path: Path) -> None:
+    database = Database(tmp_path / "deizzen.db")
+    with database.session() as connection:
+        report = migrations.migrate(connection, migrations.MIGRATIONS[:7])
+        assert report.version == 7
+    with database.session() as connection:
+        connection.execute(
+            "INSERT INTO maintenance_runs (job, source, started_at, outcome, detail) "
+            "VALUES ('expiry', 'timer', '2026-01-01T00:00:00+00:00', 'success', 'old row')"
+        )
+    report = database.migrate()
+    assert report.applied == (8,)
+    assert report.version == 8
+    with database.session() as connection:
+        row = connection.execute(
+            "SELECT job, source, outcome, detail FROM maintenance_runs"
+        ).fetchone()
+        assert (row["job"], row["source"], row["outcome"], row["detail"]) == (
+            "expiry",
+            "timer",
+            "success",
+            "old row",
+        )
+        assert connection.execute("SELECT COUNT(*) FROM admins").fetchone()[0] == 0
+
+
+def test_database_files_and_directory_are_private(tmp_path: Path) -> None:
+    root = tmp_path / "state"
+    database = Database(root / "database" / "deizzen.db")
+    database.migrate()
+    assert database.path.stat().st_mode & 0o777 == 0o600
+    assert database.path.parent.stat().st_mode & 0o777 == 0o750

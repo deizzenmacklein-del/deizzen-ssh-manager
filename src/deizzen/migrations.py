@@ -302,6 +302,57 @@ MIGRATIONS: tuple[Migration, ...] = (
             "CREATE INDEX maintenance_runs_started_idx ON maintenance_runs (started_at)",
         ),
     ),
+    Migration(
+        version=8,
+        name="administrators_and_health_runs",
+        statements=(
+            # Local administrator identities. A password is stored only as a
+            # salted scrypt hash; the plaintext never reaches the database, a log
+            # or a command line.
+            """
+            CREATE TABLE admins (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                role TEXT NOT NULL
+                    CHECK (role IN ('owner', 'admin', 'operator', 'viewer')),
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                disabled INTEGER NOT NULL DEFAULT 0
+                    CHECK (disabled IN (0, 1)),
+                last_login_at TEXT
+            )
+            """,
+            "CREATE INDEX admins_role_idx ON admins (role)",
+            # The maintenance run table gains the scheduled health check. SQLite
+            # cannot alter a CHECK constraint, so the table is rebuilt and every
+            # existing run row is copied unchanged.
+            """
+            CREATE TABLE maintenance_runs_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job TEXT NOT NULL
+                    CHECK (job IN ('usage', 'expiry', 'health')),
+                source TEXT NOT NULL DEFAULT 'manual'
+                    CHECK (source IN ('manual', 'timer', 'recovery')),
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                outcome TEXT NOT NULL
+                    CHECK (outcome IN ('running', 'success', 'failed', 'skipped')),
+                detail TEXT NOT NULL DEFAULT ''
+            )
+            """,
+            """
+            INSERT INTO maintenance_runs_new
+                (id, job, source, started_at, finished_at, outcome, detail)
+            SELECT id, job, source, started_at, finished_at, outcome, detail
+            FROM maintenance_runs
+            """,
+            "DROP TABLE maintenance_runs",
+            "ALTER TABLE maintenance_runs_new RENAME TO maintenance_runs",
+            "CREATE INDEX maintenance_runs_job_idx ON maintenance_runs (job, started_at)",
+            "CREATE INDEX maintenance_runs_started_idx ON maintenance_runs (started_at)",
+        ),
+    ),
 )
 
 

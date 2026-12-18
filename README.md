@@ -7,10 +7,11 @@ simultaneous login limits through PAM, measures each account's bandwidth, and
 enforces bandwidth quotas.
 
 The project is built in phases and this document only describes what exists.
-**Phase 6 (automatic sampling, systemd timers and run recovery) is implemented
-and verified on booted Ubuntu 22.04.5 and 24.04.5 guests, including real
-reboots.** The SSH-WebSocket relay itself, welcome messages, the installer,
-backups and administrator authentication are **not implemented**.
+**Phase 7 adds a verified installer, database/config/credential backups with a
+tested restore path, local administrator roles with backend authorization, a
+scheduled health run, DNS and port checks, and an `xray verify` operation.** The
+SSH-WebSocket relay, Nginx/TLS management and welcome messages are still **not
+implemented**.
 [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) classifies every
 requirement of the master specification, and
 [`docs/OUTSTANDING_REQUIREMENTS.md`](docs/OUTSTANDING_REQUIREMENTS.md) tracks the
@@ -96,11 +97,37 @@ open work by ID so it cannot disappear between phases.
 * [`docs/BANDWIDTH_ACCOUNTING.md`](docs/BANDWIDTH_ACCOUNTING.md) documents the
   sources, attribution, restart handling and known limits.
 
+**Backups, administrators and installation**
+
+* `deizzen backup create` writes one `0600` archive containing a consistent
+  SQLite snapshot, the configuration, the root-only Xray credential store and
+  the managed Xray configuration. A JSON manifest records every file's SHA-256,
+  schema version and app version. `backup verify` checks the sidecar and every
+  member.
+* `deizzen backup restore` verifies first, takes an automatic safety archive,
+  keeps the replaced files for rollback, restores the database atomically and
+  migrates it. It refuses a backup from a newer schema, a path-traversal member
+  and a configuration that would point at a different database. It does not
+  recreate Linux users or Xray clients, and says so.
+* Administrators are local rows with a salted scrypt hash and one of four roles:
+  owner, admin, operator or viewer. `deizzen login` writes a short-lived
+  root-only session file; every mutating command checks the role in the backend,
+  not only in the menu. Failed logins and every privileged action are audited.
+  With no administrator configured, the previous sudo-only model still applies
+  until `admin add` creates the first owner.
+* `scripts/install.sh` supports Ubuntu 22.04 and 24.04, verifies the OS,
+  architecture, Python, venv, timezone data, commands, memory, disk and watched
+  ports, then creates the directories, virtual environment, launcher,
+  configuration and database. It never installs Xray, Nginx or a relay and never
+  overwrites an existing configuration. `--upgrade` takes a database safety
+  copy and keeps accounts, usage history and settings.
+
 **Scheduled automation**
 
-* `deizzen schedule install` writes four DEIZZEN-owned systemd units: a collector
-  service/timer that runs `usage sample --scheduled` on a fixed interval, and an
-  expiry service/timer that runs `expire --scheduled` daily. Both use
+* `deizzen schedule install` writes six DEIZZEN-owned systemd units: a collector
+  service/timer that runs `usage sample --scheduled` on a fixed interval, an
+  expiry service/timer that runs `expire --scheduled` daily, and a health
+  service/timer that records the read-only diagnostics. All timers use
   `Persistent=true`, so a run missed while the host was off is caught up.
 * The units pin the application environment, run as root only because account
   and engine changes require it, and carry `PrivateTmp`, `NoNewPrivileges` and
@@ -156,15 +183,20 @@ open work by ID so it cannot disappear between phases.
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest` (734 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5), 3.10.22 and 3.12.16 |
+| Tests, lint, format, strict typing | `pytest` (797 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5) and 3.12.16 (development host) |
+| Installer | Ran end to end on official Ubuntu 22.04.5 and 24.04.5 root filesystems: preflight passed, venv built, the package installed, the launcher and config were written, schema 8 was created, `deizzen diagnose` ran, and a second `--upgrade` kept the configuration and database. The trees had no PID 1, so timers were not started |
+| Administrator roles | On those Ubuntu trees: the first owner bootstrapped the model, `login` created a `0600` session, `backup create` was refused without a session, a viewer was refused `backup:create` while account reads still worked, and the audit rows were written |
+| Backup and restore | Created, listed, verified and restored on the Ubuntu trees and in the test suite; the restore kept accounts, settings and audit history, wrote a safety archive, migrated schema 8 and reported the files it replaced |
+| Health run | `deizzen health` and the generated `deizzen-health.timer` are covered by tests and unit text; the timer itself has not fired on a booted host yet (ORB-019) |
 | Real Linux account lifecycle | create, renew, suspend, activate, password change, connection limit, expiry revocation (twice, second run a no-op), delete with home directory, verified with `getent`, `chage --list` and `getent shadow` on Amazon Linux 2023, and again inside a real Ubuntu 22.04.5 root filesystem |
-| Ubuntu 22.04 LTS | 22.04.5 official base image and a booted QEMU guest: full 734-test suite green on Python 3.10.12, `diagnose` reports OS/Python/database/PAM/commands `ok`, account lifecycle run, real SSH login stopped by a limit, systemd collector fired and the timers survived a real reboot |
-| Ubuntu 24.04 LTS | 24.04.5 official base image and a booted QEMU guest: full 734-test suite green on Python 3.12.3, same `diagnose` result, real SSH login stopped by a limit, systemd collector fired and the timers survived a real reboot |
+| Ubuntu 22.04 LTS | 22.04.5 official base image and a booted QEMU guest: full 797-test suite green on Python 3.10.12, `diagnose` reports OS/Python/database/PAM/commands `ok`, account lifecycle run, real SSH login stopped by a limit, systemd collector fired and the timers survived a real reboot |
+| Ubuntu 24.04 LTS | 24.04.5 official base image and a booted QEMU guest: full 797-test suite green on Python 3.12.3, same `diagnose` result, real SSH login stopped by a limit, systemd collector fired and the timers survived a real reboot |
 | Booted-host limits | the guests were QEMU systems with systemd PID 1, not a production VPS, and no Xray engine was installed in them; Xray unit behaviour on a booted host remains ORB-001 |
 | PAM `maxlogins` enforcement | proven with real `sshd` logins: limit 1 refused the second session (`There were too many logins for '<user>'`, exit 254), limit 2 refused the third, removal let it through - on Amazon Linux 2023, Ubuntu 22.04.5 and Ubuntu 24.04.5 |
 | Real Xray engine | Xray 26.11.9 on this development host: setup, config validation, backup, add/remove user through the API, inbound-user verification, and a full create/suspend/activate/renew/delete lifecycle for all three protocols |
+| Xray operational check | `deizzen xray verify` against the running engine: binary/version, `xray run -test`, managed inbounds, real listeners and the StatsService all passed; the unit row stayed `unknown` because this host has no systemd |
 | Real proxy traffic | Xray clients through VLESS, VMess and Trojan transferred a known HTTPS page; StatsService reported each identity separately (`~5.4 KiB` down and `~0.9 KiB` up per connection) and the ledger stored exactly those deltas; a replay added nothing |
-| Xray restart | After restarting the engine, a new sample counted the new counter in full instead of subtracting the pre-restart baseline; the engine-uptime identity changed as expected |
+| Xray restart | Restarted Xray 26.11.9 between samples: the first sample stored 6.2 KiB, the second 6.1 KiB, and the account grew from 6.2 to 12.3 KiB with no negative delta or replayed bytes |
 | Proxy quota enforcement | Removing the VLESS client made the next VLESS connection fail; a VMess client on the same engine still connected. An established VLESS session is now closed by targeted `ss -K` when its address is unique to that identity; a shared address is skipped and reported |
 | Real HTTP Custom client | **not tested**: the field shape is documented by independent guides, but no Android client was driven and no SSH-WebSocket relay exists yet (ORB-007) |
 | SSH-WS bandwidth separately | **implemented, not verified through a relay**: a real sshd on a second listener produced separate direct (`1,421,349 B`) and WebSocket (`2,835,321 B`) rows, a replay added zero, and both count against the same account. The relay that would create the WebSocket side is still absent (ORB-002, ORB-007) |
@@ -182,19 +214,27 @@ Test one real client before handing accounts to customers;
 is not, and `docs/VERIFICATION.md` records the commands used and how to repeat
 them.
 
-## Install (development)
+## Install
+
+On Ubuntu 22.04 or 24.04:
 
 ```bash
 git clone https://github.com/deizzenmacklein-del/deizzen-ssh-manager.git
 cd deizzen-ssh-manager
+sudo ./scripts/install.sh --domain panel.example.com
+```
+
+The installer prints a FAIL/WARN preflight. `--install-packages` installs the
+distribution packages it needs; without it the installer changes nothing when a
+FAIL row is present. It does not install Xray, Nginx or a relay. The layout is
+described in [`docs/INSTALLATION.md`](docs/INSTALLATION.md) and
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). For development:
+
+```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -e ".[dev]"
 .venv/bin/python -m deizzen --help
 ```
-
-The production installer is a later phase. `scripts/deizzen-launcher.sh` is the
-launcher it will install at `/usr/local/bin/deizzen`; the layout it expects is
-described in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Configure
 
@@ -258,6 +298,7 @@ sudo deizzen suspend alice --protocol vless
 sudo deizzen activate alice --protocol vless
 sudo deizzen delete alice --protocol vless --yes
 sudo deizzen xray status
+sudo deizzen xray verify
 sudo deizzen xray setup vless --restart
 sudo deizzen usage                               # server traffic and every account
 sudo deizzen usage sample                        # measure now, lock over-quota accounts
@@ -269,6 +310,17 @@ sudo deizzen schedule enable                    # start it again
 sudo deizzen schedule remove --yes              # stop and remove only DEIZZEN's units
 sudo deizzen usage set alice 50G --protocol vless
 sudo deizzen usage reset alice --yes --protocol vless
+sudo deizzen health                            # diagnostics + a recorded health run
+sudo deizzen backup create --label nightly
+sudo deizzen backup list
+sudo deizzen backup verify
+sudo deizzen backup restore latest --yes
+sudo deizzen admin add owner --role owner      # bootstrap; no session needed yet
+sudo deizzen login
+sudo deizzen whoami
+sudo deizzen admin list
+sudo deizzen domain check
+sudo deizzen ports check
 sudo deizzen diagnose
 sudo deizzen db migrate
 ```
@@ -359,8 +411,15 @@ and a `COLLECTION PROBLEMS` panel lists whatever that run could not read.
 * `usage reset` clears the counters that count against the quota, never the daily
   usage history.
 * Timer installs are idempotent and roll back the previous unit files if systemd
-  rejects a step. Removal stops and deletes only DEIZZEN's four units; account
+  rejects a step. Removal stops and deletes only DEIZZEN's six units; account
   records, usage history and secrets stay.
+* A backup is verified before a restore, the live files are copied to a rollback
+  directory first, a safety archive is written, and a failed restore puts the
+  previous files back.
+* Every mutating operation checks the administrator role in the backend. A
+  viewer can read dashboards but cannot create, back up or restore. Sessions are
+  root-only files with an eight-hour expiry; passwords are scrypt hashes and are
+  never written to a session, log, audit detail or command line.
 * The sampling lock is a non-blocking `flock`; a second sampler records
   `skipped` and never touches the byte baselines.
 
@@ -385,6 +444,12 @@ Documentation:
   measured and attributed, how quotas are enforced, and the known limits.
 * [`docs/AUTOMATION.md`](docs/AUTOMATION.md) - systemd units, intervals, run
   records, missed-run recovery and reboot behaviour.
+* [`docs/INSTALLATION.md`](docs/INSTALLATION.md) - supported hosts, preflight,
+  install/upgrade and recovery.
+* [`docs/BACKUP_RESTORE.md`](docs/BACKUP_RESTORE.md) - archive contents,
+  verification, restore and rollback.
+* [`docs/ADMINISTRATORS.md`](docs/ADMINISTRATORS.md) - roles, login, sessions and
+  bootstrap.
 * [`docs/XRAY_INTEGRATION.md`](docs/XRAY_INTEGRATION.md) - engine setup, API,
   identity mapping, config staging and rollback.
 * [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) - every requirement of

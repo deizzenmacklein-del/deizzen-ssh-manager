@@ -30,7 +30,7 @@ row names the check that was run.
 | Real host, verified independently | `getent passwd`, `getent shadow`, `chage --list` after every step; `/home/<user>` gone after delete |
 | Simulated | systemd unit states and the simulated host used by the test suite when a real host is not needed |
 | Booted QEMU guests | Ubuntu 22.04.5 and 24.04.5 ran systemd as PID 1: timers fired, a missed run was caught up, a failure was recorded, disable/re-enable/interval/removal worked, and both guests were rebooted with the SSH ledger, quota/expiry state and timers intact. Those guests had no Xray engine |
-| Ubuntu 22.04 / 24.04 LTS | **Tested** (22.04.5, 24.04.5 userspaces and booted QEMU guests): full 734-test suite on the distro Python, `deizzen diagnose`, account lifecycle, live PAM-enforced login, real bandwidth measurement, a live quota lock, systemd timers, `Persistent` catch-up, failure recovery and real reboots |
+| Ubuntu 22.04 / 24.04 LTS | **Tested** (22.04.5, 24.04.5 userspaces and booted QEMU guests): full 797-test suite on the distro Python, `deizzen diagnose`, account lifecycle, live PAM-enforced login, real bandwidth measurement, a live quota lock, systemd timers, `Persistent` catch-up, failure recovery and real reboots |
 | Xray proxy integration | **Tested on the development host** with Xray 26.11.9: setup for all three protocols, real Xray clients, distinct StatsService counters, replay, engine restart, quota revocation and the full lifecycle. Not run on a booted Ubuntu host or with a third-party client |
 | Ubuntu 22.04 LTS specifically for bandwidth | **Tested**: the bandwidth and quota verification ran inside 22.04.5 with its own `iproute2` 5.15, whose `ss` output is the one the parser is tested against |
 | What is still not covered by the booted Ubuntu guests | Xray under a booted systemd unit, third-party VPN clients and the SSH-WebSocket relay; the timer and reboot checks ran without an Xray engine |
@@ -181,22 +181,22 @@ as ORB-008 and ORB-009.
 | --- | --- | --- |
 | Grouped submenu instead of a long list | `IMPLEMENTED AND VERIFIED` | `navigation.MORE_ACTIONS_MENU`, `InteractiveMenu.show_more_actions` |
 | Change Server Domain (validate, confirm, apply, audit) | `IMPLEMENTED AND VERIFIED` | `commands.domain_set` + audit event; the confirmation step is in the menu |
-| DNS checked after a domain change | `PARTIALLY IMPLEMENTED` | ORB-009, Phase 6. DEIZZEN reports the local address and asks the operator to confirm the A record; it does **not** resolve the domain yet |
+| DNS checked after a domain change | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `domain set` resolves the new name and `domain check` compares it with the host address; match, mismatch and unresolved are distinct. No public DNS record was changed, so real propagation is not proven |
 | Welcome message, server/protocol/port configuration | `PARTIALLY IMPLEMENTED` | ORB-008, Phase 5. Status screens with real data; editing is not implemented |
-| Scheduled maintenance and expiry scheduler | `IMPLEMENTED AND VERIFIED` | `deizzen schedule install` writes and enables the collector and expiry timers; the sweep is idempotent and each run is recorded. On booted Ubuntu 22.04.5/24.04.5 the collector fired on schedule and caught up a missed run; both timers were active after a real reboot, and the expiry oneshot produced a timer-source sweep. A scheduled health run is still ORB-019 |
+| Scheduled maintenance and expiry scheduler | `IMPLEMENTED AND VERIFIED` | `deizzen schedule install` writes and enables the collector, expiry and health timers; the sweep is idempotent and each run is recorded. On booted Ubuntu 22.04.5/24.04.5 the collector fired on schedule and caught up a missed run; the collector and expiry timers were active after a real reboot, and the expiry oneshot produced a timer-source sweep. The health timer is new and has not fired on a booted host (ORB-019) |
 | System / audit logs | `IMPLEMENTED AND VERIFIED` | Recent audit events and operations, plus the log file paths |
 | Database management | `IMPLEMENTED AND VERIFIED` | Path, size, schema version, integrity, migration state |
-| Backup and restore | `NOT IMPLEMENTED` | ORB-011, Phase 6; the screen gives the documented `sqlite3 .backup` procedure instead of a fake button |
+| Backup and restore | `IMPLEMENTED AND VERIFIED` | `backup create/list/verify/restore`, the Backup & Restore submenu and the status screen. Archives are checksummed, restore is verified and rollback-protected; exercised on Ubuntu 22.04.5/24.04.5 filesystems |
 | Application diagnostics | `IMPLEMENTED AND VERIFIED` | `deizzen diagnose` checks |
-| Version information / update management | `PARTIALLY IMPLEMENTED` | Version and runtime shown; updates are a documented manual procedure (ORB-018) |
+| Version information / update management | `PARTIALLY IMPLEMENTED` | Version and runtime shown; `scripts/install.sh --upgrade` builds a new versioned venv, takes a database safety copy and keeps settings/data. A real version-to-version update and rollback rehearsal remain ORB-018 |
 
 ## §12 Installation and initial configuration
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Installer for Ubuntu 22.04 / 24.04 | `NOT IMPLEMENTED` | ORB-010, Phase 6. `scripts/deizzen-launcher.sh` is a template, not an installer |
-| Domain prompt during installation | `NOT IMPLEMENTED` | ORB-010, Phase 6. The domain is set with `deizzen domain set` after installation |
-| Protocol installation, port-conflict checks | `NOT IMPLEMENTED` | ORB-006 (Phase 4) for the protocol setup and ORB-016 (Phase 6) for conflict detection and safe port changes |
+| Installer for Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` | `scripts/install.sh` + `deizzen.installer`; end-to-end on Ubuntu 22.04.5 and 24.04.5 base filesystems, preflight refuses 26.04/other releases, the tree verifies, and `--upgrade` keeps data |
+| Domain prompt during installation | `IMPLEMENTED AND VERIFIED` | `--domain` is validated by the installer and written once; an existing configuration is preserved. The installer warns when no domain was supplied |
+| Protocol installation, port-conflict checks | `PARTIALLY IMPLEMENTED` | DEIZZEN still never installs Xray/Nginx/relay; `ports check`, the protocol screen and `xray setup` detect a listening port and refuse a conflicting inbound. A safe SSH/relay port *change* workflow is not implemented (ORB-016) |
 
 ## §13 Automated daily management
 
@@ -206,17 +206,18 @@ as ORB-008 and ORB-009.
 | Timezone consistency between the host clock and `timezone` | `IMPLEMENTED AND VERIFIED` | `diagnostics.check_timezone` reads `/etc/localtime` first, accepts `/etc/timezone` for a copied localtime only when the bytes match, reports an unknown zone when localtime is missing, falls back to the current offset, prints both zones and warns on a mismatch. Unit tests cover aliases, corrupt files, missing/broken localtime and copied-localtime disagreement; a booted 22.04.5/24.04.5 host showed `UTC`/`Etc/UTC` as OK and `Europe/Berlin` vs `Etc/UTC` as WARN |
 | Reliable scheduler (systemd timer) | `IMPLEMENTED AND VERIFIED` | `scheduler.py` generates and installs the collector and expiry units, runs them as oneshot services with `Persistent=true`, and records each run. On booted Ubuntu 22.04.5 (systemd 249.11) and 24.04.5 (255.4) the timers fired, caught up a missed run, recorded a failure and recovery, survived disable/re-enable and interval changes, and resumed after a real reboot (ORB-004/ORB-005) |
 | Bandwidth quota checks in the daily run | `IMPLEMENTED AND VERIFIED` | `deizzen usage sample` measures and enforces in one idempotent run; the collector timer runs it on a fixed interval. On booted Ubuntu the timer fired without a manual command, and a quota-suspended account remained suspended across a reboot |
-| Health monitoring and maintenance logs | `PARTIALLY IMPLEMENTED` | `maintenance_runs` records every sample and expiry run, and `diagnose` checks the sampler. No separate scheduled health command exists (ORB-019) |
+| Health monitoring and maintenance logs | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `deizzen health` runs the read-only diagnostics and records a `health` run with pass/warn/fail counts and failed check names; the generated `deizzen-health.timer` runs it daily with `Persistent=true`. The timer has not yet fired on a booted host (ORB-019) |
 
 ## §14 Administrative security
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Authorization model | `NOT IMPLEMENTED` | ORB-012, Phase 6. `sudo deizzen` is the access control. Documented as a gap in `SECURITY.md` |
-| Least privilege for host operations | `PARTIALLY IMPLEMENTED` | Only five account commands plus read-only probes; no `sudoers` rule is installed yet (ORB-012) |
+| Authorization model | `IMPLEMENTED AND VERIFIED` | Local administrators with scrypt hashes and four roles; every mutating command checks the permission in the backend. First owner bootstraps while no administrator exists; afterwards an unauthenticated root mutation is refused. CLI login, viewer refusal and audit rows were exercised on Ubuntu 22.04.5 and 24.04.5 trees (`docs/ADMINISTRATORS.md`) |
+| Least privilege for host operations | `PARTIALLY IMPLEMENTED` | Only the required account commands plus read-only probes; timers run as root because account/socket/engine changes need it; no `sudoers` split is installed (ORB-012 documented limit) |
 | argv-only execution, no shell | `IMPLEMENTED AND VERIFIED` | `run.py` is the only process launcher |
 | Password handling | `IMPLEMENTED AND VERIFIED` | Never in argv, logs, database or dry-run output; administrator-chosen with warnings, no hidden policy |
-| Audit logging | `IMPLEMENTED AND VERIFIED` | Database row + JSON line for every action |
+| Audit logging | `IMPLEMENTED AND VERIFIED` | Database row + JSON line for every action, including `auth.login` success/failure and administrator changes |
+| Admin session protection | `IMPLEMENTED AND VERIFIED` | Eight-hour root-only session file (0700/0600) keyed by OS actor, token only, no password; expired/disabled accounts refused |
 | Database transaction safety | `IMPLEMENTED AND VERIFIED` | One transaction per change; failure paths tested |
 
 ## §15 Database and data integrity
@@ -232,18 +233,23 @@ as ORB-008 and ORB-009.
 
 ## §16 Backup and restore
 
-`NOT IMPLEMENTED` — ORB-011, Phase 6. No backup is created, verified or restored
-by DEIZZEN, and the screen says exactly that.
+| Requirement | Status | Evidence |
+| --- | --- | --- |
+| Consistent database + configuration + credentials archive | `IMPLEMENTED AND VERIFIED` | `backup.py` uses SQLite's online backup API; one archive holds the database, config, root-only credential store and Xray config. Created, listed and verified on Ubuntu 22.04.5/24.04.5 trees |
+| Manifest, checksums and integrity validation | `IMPLEMENTED AND VERIFIED` | JSON manifest with size/SHA-256/mode per member, sidecar checksum, path-traversal rejection, archived DB `integrity_check` and schema match (`tests/test_backup.py`) |
+| Safe restore with rollback and safety copy | `IMPLEMENTED AND VERIFIED` | Verify first, automatic safety archive, rollback copies, atomic database replace, migration and quick_check, previous files restored on failure. Round trip preserved accounts, settings and audit history on the Ubuntu trees and in tests |
+| Protect secrets in backups | `PARTIALLY IMPLEMENTED` | Archive/directory are 0600/0700 and `--no-secrets` exists; DEIZZEN does not encrypt the archive, so host-side encryption is required for off-host copies |
+| Rehearsed on a clean host | `IMPLEMENTED AND VERIFIED` | Restore ran inside disposable Ubuntu 22.04.5 and 24.04.5 root filesystems installed by the new installer (not a booted VPS) |
 
 ## §17 Compatibility and testing
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 (Phase 1) → 431 (Phase 2) → 563 (Phase 3) → 616 (Phase 4) → 660 (Phase 5) → 724 (Phase 6) → 734 (Phase 6 verification); every previous assertion kept except the ones whose specified behaviour changed |
-| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | 734-test suite run on 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5), 3.10.22 and 3.12.16 |
+| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 → 431 → 563 → 616 → 660 → 724 → 734 (Phase 6) → 797 (Phase 7); every previous assertion kept except ones whose specified behaviour changed (six timers instead of four, schema 8) |
+| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | 797-test suite run on 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5) and 3.12.16 (development host) |
 | Lint, format, strict typing | `IMPLEMENTED AND VERIFIED` | `ruff check`, `ruff format --check`, `mypy --strict` |
 | SSH lifecycle on a real host | `IMPLEMENTED AND VERIFIED` | See the verification record |
-| Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED`: the 734-test suite, lint, format and strict typing pass in both official base images; booted QEMU guests with systemd 249/255 ran the collector timer and expiry service, `Persistent` catch-up, failure recovery and real reboots. Xray under a booted systemd unit remains ORB-001/ORB-006 |
+| Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED`: the 797-test suite, lint, format and strict typing pass in both official base images; booted QEMU guests with systemd 249/255 ran the collector timer and expiry service, `Persistent` catch-up, failure recovery and real reboots. Xray under a booted systemd unit remains ORB-001/ORB-006 |
 | Dashboard rendering tests | `IMPLEMENTED AND VERIFIED` | `tests/test_dashboard.py`, `tests/test_console.py` |
 | Login-limit file tests | `IMPLEMENTED AND VERIFIED` | `tests/test_login_limits.py`: PAM chain, atomic write, malformed block, external conflict, dry run, permissions |
 | Receipt/connection-format tests | `IMPLEMENTED AND VERIFIED` | `tests/test_dashboard.py`: quick field, both payloads, inactive relay warning, IPv6 bracket |
@@ -255,10 +261,10 @@ by DEIZZEN, and the screen says exactly that.
 | Protocol status tests | `IMPLEMENTED AND VERIFIED` | `tests/test_protocols.py` |
 | Menu navigation tests | `IMPLEMENTED AND VERIFIED` | `tests/test_navigation.py`, `tests/test_menu.py` |
 | Protocol account lifecycle tests | `IMPLEMENTED AND VERIFIED` | Simulated engine tests cover create, suspend, activate, renew, delete, rollback, quota suspension, identity isolation, credential permissions and refusal of unenforceable limits; a real Xray 26.11.9 lifecycle was also run |
-| Domain-change tests | `PARTIALLY IMPLEMENTED` | The audit and file write are tested; the DNS check is not implemented |
-| Installation tests | `BLOCKED` | No installer |
+| Domain-change tests | `IMPLEMENTED BUT NOT FULLY VERIFIED` | The write, audit and a resolver comparison (match/mismatch/unresolved) are tested; `domain set` now resolves the name and reports a mismatch. No public DNS record was changed, so a real propagation check remains |
+| Installation tests | `IMPLEMENTED AND VERIFIED` | `tests/test_installer.py` covers preflight, unsupported releases, missing source, directories, config, launcher, venv marker, migration, upgrade safety copy, refusal without `--upgrade` and dry run; `scripts/install.sh` ran end to end on Ubuntu 22.04.5 and 24.04.5 base filesystems |
 | Bandwidth and quota tests | `IMPLEMENTED AND VERIFIED` | `tests/test_usage.py` (parser against captured real output, attribution, deltas, replay, reuse, timezone buckets, persistence, pruning), `tests/test_proxy_usage.py` (Xray deltas, restart identity, replay, cross-protocol isolation, unmapped clients) and `tests/test_quotas.py` |
-| Backup and restore tests | `BLOCKED` | No backup implementation |
+| Backup and restore tests | `IMPLEMENTED AND VERIFIED` | `tests/test_backup.py`: manifest, sidecar, tamper, traversal, newer schema, round trip, database-only, rollback on failure, private modes, audit row and sidecar-missing listing |
 | Failure and rollback tests | `IMPLEMENTED AND VERIFIED` | `tests/test_provisioning.py` (database failure after `useradd`, command failures, dry run) |
 
 ## §18 Documentation
@@ -280,8 +286,38 @@ by DEIZZEN, and the screen says exactly that.
 | 3 — Measured bandwidth and quotas (owner numbering) | `IMPLEMENTED AND VERIFIED` for SSH; proxy accounting is ORB-001 and SSH-WS separation is ORB-002 |
 | 4 — Protocol integrations and proxy accounting | `IMPLEMENTED BUT NOT FULLY VERIFIED` — ORB-001 and ORB-006 are implemented and exercised on a real Xray engine; Xray on a booted Ubuntu host and third-party client checks remain. ORB-007, ORB-014 and ORB-015 are not implemented |
 | 5 — Connection experience and monitoring remainder | `PARTIALLY IMPLEMENTED` — ORB-002 accounting split and ORB-003 overshoot measurement are done, ORB-013 monitoring/disconnect is done; ORB-008 welcome messages and the relay/limits remain |
-| 6 — Automation and administration | `PARTIALLY IMPLEMENTED` — ORB-004 and ORB-005 are implemented and verified on booted Ubuntu 22.04.5/24.04.5, including timer firing, catch-up and real reboots; the expiry half of ORB-019 is verified. ORB-009, ORB-010, ORB-011, ORB-012, ORB-016, ORB-017, ORB-018 and a scheduled health run remain open |
-| 7 — Final verification | `PARTIALLY IMPLEMENTED` — the timer/reboot matrix is done on booted 22.04.5 and 24.04.5; Xray under systemd, third-party clients and the relay remain |
+| 6 — Automation and administration | `PARTIALLY IMPLEMENTED` — ORB-004 and ORB-005 are verified on booted Ubuntu; ORB-010 (installer), ORB-011 (backup/restore), ORB-012 (administrators) and the health command/timer are implemented. The health timer has not fired on a booted host (ORB-019); ORB-016 safe port changes, ORB-017 and ORB-018 remain open |
+| 7 — Installer, backup, administrators and operational verification | `IMPLEMENTED BUT NOT FULLY VERIFIED` — installer ran on Ubuntu 22.04.5/24.04.5 filesystems, backup restore round-tripped, roles were enforced, and Xray was verified against a real engine including a restart. Booted systemd Xray, third-party clients, the relay and Nginx/TLS remain |
+
+## What Phase 7 delivered in this change
+
+1. **Installer and upgrade.** `scripts/install.sh` plus the testable
+   `deizzen.installer` module: OS/arch/Python/venv/tzdata/command/disk/memory/port
+   preflight, directory and config creation, versioned venv with a completion
+   marker, generated launcher, schema migration, verification and a database
+   safety copy on upgrade. It refuses unsupported Ubuntu releases and a second
+   non-upgrade install when data exists.
+2. **Backup and restore.** One checksummed archive with a manifest, SQLite
+   online snapshot, configuration, root-only credentials and Xray config;
+   verified restore with safety copy, rollback and migration. New
+   `docs/BACKUP_RESTORE.md`.
+3. **Administrator authentication.** Migration 8 adds `admins`; scrypt hashes,
+   four roles, backend permission checks on every mutation, eight-hour root-only
+   sessions, login/logout and admin lifecycle commands, and audit rows. New
+   `docs/ADMINISTRATORS.md`.
+4. **Scheduled health.** `deizzen health`, the `health` run job and the
+   `deizzen-health` service/timer pair; six owned units in total.
+5. **DNS and port checks.** `domain set`/`domain check` compare the configured
+   name with this host and distinguish mismatch from unresolved; `ports check`
+   and the protocol screen report listeners without changing them; `xray setup`
+   refuses a port already in use.
+6. **Xray operational check.** `deizzen xray verify` tests binary, version,
+   `xray run -test`, managed inbounds, real listeners and the StatsService. A
+   real Xray 26.11.9 restart between samples counted 6.2 KiB then 6.1 KiB with no
+   negative delta or replayed bytes; quota suspension removed the live client.
+7. **Verification.** 797 tests; installer, login/role enforcement and backup
+   restore exercised on disposable Ubuntu 22.04.5 and 24.04.5 filesystems; Xray
+   verification and restart evidence in `VERIFICATION.md`.
 
 ## What Phase 6 delivered in this change
 

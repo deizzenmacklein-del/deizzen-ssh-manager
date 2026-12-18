@@ -42,6 +42,27 @@ inbounds and clients are preserved. If the configuration uses a different API
 tag, a non-loopback API listener or a different API port, setup refuses with an
 explanation instead of silently rerouting it.
 
+## 1a. Operational check
+
+```bash
+sudo deizzen xray verify
+```
+
+This is read-only. It reports, separately:
+
+* the binary and its version;
+* the managed configuration file;
+* `xray run -test` on the current file;
+* the managed inbounds and their configured client counts;
+* whether each inbound port is actually listening;
+* the StatsService on the loopback API;
+* the configured unit (`deizzen-xray` or `xray`) through systemd.
+
+`UNKNOWN` is used when systemd cannot be queried or no configuration exists; a
+missing binary, failed config test or unreachable statistics API is `FAIL`. The
+command exits 2 if any check failed. A configuration file alone is never treated
+as proof that the engine runs.
+
 ## 2. Configuration keys
 
 | Key | Default | Meaning |

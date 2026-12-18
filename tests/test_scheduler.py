@@ -72,6 +72,7 @@ def test_generated_units_run_the_same_commands_and_environment(config: Config) -
     assert 'ExecStart="/usr/local/bin/deizzen" usage sample --scheduled' in collector
     assert 'Environment="DEIZZEN_CONFIG=' in collector
     assert 'Environment="DEIZZEN_DB=' in collector
+    assert "Environment=DEIZZEN_SERVICE=1" in collector
     assert "Type=oneshot" in collector
     assert "User=root" in collector
     assert "NoNewPrivileges=yes" in collector
@@ -82,6 +83,9 @@ def test_generated_units_run_the_same_commands_and_environment(config: Config) -
     expiry = units[scheduler.EXPIRY_TIMER]
     assert "OnCalendar=*-*-* 00:15:00" in expiry
     assert f"Unit={scheduler.EXPIRY_SERVICE}" in expiry
+    health = units[scheduler.HEALTH_SERVICE]
+    assert "health --scheduled" in health
+    assert "OnCalendar=*-*-* 00:15:00" in units[scheduler.HEALTH_TIMER]
 
 
 def test_generated_units_pin_the_effective_database(config: Config, tmp_path: Path) -> None:
@@ -117,20 +121,22 @@ def test_units_are_generated_from_the_current_interval(config: Config, tmp_path:
     assert "OnCalendar=*-*-* *:0/5:00" in timer.content
 
 
-def test_installer_writes_all_units_and_enables_both_timers(
+def test_installer_writes_all_units_and_enables_every_timer(
     config: Config, tmp_path: Path, fake_host: FakeHost
 ) -> None:
     fake_host.systemd_available = True
     configured = make_config(config, tmp_path)
     result = scheduler.ScheduleInstaller(configured, fake_host).install()
-    assert len(result.files) == 4
+    assert len(result.files) == 6
     for path in result.files:
         assert path.is_file()
         assert path.stat().st_mode & 0o777 == 0o644
     assert f"systemctl enable --now {scheduler.COLLECTOR_TIMER}" in result.commands
     assert f"systemctl enable --now {scheduler.EXPIRY_TIMER}" in result.commands
+    assert f"systemctl enable --now {scheduler.HEALTH_TIMER}" in result.commands
     assert fake_host.systemd_units[scheduler.COLLECTOR_TIMER] == "active"
     assert fake_host.systemd_units[scheduler.EXPIRY_TIMER] == "active"
+    assert fake_host.systemd_units[scheduler.HEALTH_TIMER] == "active"
 
 
 def test_installer_respects_a_disabled_sampler(
@@ -142,6 +148,7 @@ def test_installer_respects_a_disabled_sampler(
     assert f"systemctl disable --now {scheduler.COLLECTOR_TIMER}" in result.commands
     assert fake_host.systemd_units[scheduler.COLLECTOR_TIMER] == "inactive"
     assert fake_host.systemd_units[scheduler.EXPIRY_TIMER] == "active"
+    assert fake_host.systemd_units[scheduler.HEALTH_TIMER] == "active"
 
 
 def test_dry_run_writes_and_runs_nothing(
@@ -167,6 +174,7 @@ def test_failed_install_restores_the_previous_unit(
     with pytest.raises(BackendError):
         scheduler.ScheduleInstaller(configured, fake_host).install()
     assert path.read_text(encoding="utf-8") == "old timer\n"
+    assert fake_host.systemd_units.get(scheduler.HEALTH_TIMER, "inactive") == "inactive"
 
 
 def test_remove_deletes_only_the_owned_units(
@@ -179,11 +187,12 @@ def test_remove_deletes_only_the_owned_units(
     installer = scheduler.ScheduleInstaller(configured, fake_host)
     installer.install()
     result = installer.remove()
-    assert len(result.removed) == 4
+    assert len(result.removed) == 6
     assert all(not path.exists() for path in result.removed)
     assert database.read_text(encoding="utf-8") == "keep me"
     assert fake_host.systemd_units[scheduler.COLLECTOR_TIMER] == "inactive"
     assert fake_host.systemd_units[scheduler.EXPIRY_TIMER] == "inactive"
+    assert fake_host.systemd_units[scheduler.HEALTH_TIMER] == "inactive"
 
 
 def test_status_reads_files_timer_state_and_next_run(
@@ -197,6 +206,7 @@ def test_status_reads_files_timer_state_and_next_run(
     assert status.installed is True
     assert status.collector_timer.state is ServiceState.RUNNING
     assert status.expiry_timer.state is ServiceState.RUNNING
+    assert status.health_timer.state is ServiceState.RUNNING
     assert "2026-01-01 12:01" in status.collector_clock.next_run
     assert "2026-01-01 12:00" in status.collector_clock.last_trigger
 
@@ -209,6 +219,7 @@ def test_status_does_not_claim_an_uninstalled_timer(
     assert status.installed is False
     assert status.collector_timer.state is ServiceState.NOT_INSTALLED
     assert status.expiry_timer.state is ServiceState.NOT_INSTALLED
+    assert status.health_timer.state is ServiceState.NOT_INSTALLED
 
 
 def test_sampling_lock_refuses_a_second_holder(tmp_path: Path) -> None:

@@ -24,10 +24,12 @@ from .audit import AuditLog, OperationLog
 from .commands import (
     AppContext,
     automation_report,
+    backup_manager,
     dashboard_data,
     database_info,
     managed_accounts,
     migration_status,
+    port_report,
     proxy_sessions,
     resolved_ssh_port,
     scan_sessions,
@@ -612,16 +614,16 @@ def protocol_config_screen(
         ),
         "\n".join(
             console.boxed(
-                "PORT CHANGES",
-                [
-                    "Changing the SSH or relay port is not implemented in this release.",
-                    stream.dim(
-                        "It is a later phase because a mistaken change can lock the "
-                        "administrator out of the server."
-                    ),
-                ],
+                "PORT STATE (READ ONLY)",
+                port_report(context).splitlines(),
                 stream,
                 _width(width),
+                notes=[
+                    stream.dim(
+                        "Changing the SSH or relay port is not implemented: a mistaken "
+                        "change can lock the administrator out of the server."
+                    )
+                ],
             )
         ),
     ]
@@ -680,10 +682,12 @@ def automation_screen(
     timezone_check = check_timezone(context.config, host_zone)
     collector_state = schedule.collector_timer.state.value
     expiry_state = schedule.expiry_timer.state.value
+    health_state = schedule.health_timer.state.value
     next_sampling = schedule.collector_clock.next_run or "not scheduled"
     last_trigger = schedule.collector_clock.last_trigger or "never"
     next_expiry = schedule.expiry_clock.next_run or "not scheduled"
     last_expiry_trigger = schedule.expiry_clock.last_trigger or "never"
+    next_health = schedule.health_clock.next_run or "not scheduled"
 
     sampling_rows = [
         (
@@ -736,9 +740,25 @@ def automation_screen(
         ("Last successful sweep", _moment(report.last_expiry_success, context)),
         ("Last failed sweep", _moment(report.last_expiry_failure, context)),
     ]
+    health_rows = [
+        (
+            "Unit files",
+            "installed" if schedule.health_files else "not installed",
+        ),
+        (
+            "Service",
+            f"{schedule.health_service.state.value} "
+            f"({_first_line(schedule.health_service.detail)})",
+        ),
+        ("Timer", health_state),
+        ("Next run", next_health),
+        ("Last successful health", _moment(report.last_health_success, context)),
+        ("Last failed health", _moment(report.last_health_failure, context)),
+    ]
     blocks = [
         "\n".join(console.panel("AUTOMATIC SAMPLING", sampling_rows, stream, _width(width))),
         "\n".join(console.panel("SCHEDULED EXPIRY", expiry_rows, stream, _width(width))),
+        "\n".join(console.panel("SCHEDULED HEALTH", health_rows, stream, _width(width))),
     ]
     if timezone_check.status is CheckStatus.WARN:
         blocks.append(
@@ -819,7 +839,7 @@ def automation_screen(
         )
 
     runs = sorted(
-        (*report.usage_runs, *report.expiry_runs),
+        (*report.usage_runs, *report.expiry_runs, *report.health_runs),
         key=lambda run: (run.started_at, run.id),
         reverse=True,
     )[:12]
@@ -977,37 +997,63 @@ def database_screen(
 
 
 def backup_screen(context: AppContext, theme: Theme | None = None, width: int | None = None) -> str:
-    """Backup and restore state, stated honestly."""
+    """Backup and restore state, from the real archive directory."""
     stream = _theme(theme)
     info = database_info(context)
-    state_dir = context.config.paths.state_dir
-    backup_dir = state_dir / "backups"
-    return "\n".join(
-        console.boxed(
-            "BACKUP & RESTORE",
-            [
-                f"Database : {info.path}",
-                f"Size     : {format_bytes(context.database.size_bytes())}",
-                f"Integrity: {'ok' if info.healthy else 'problem reported'}",
-                f"Backups  : {backup_dir} "
-                f"({'directory exists' if backup_dir.is_dir() else 'not created yet'})",
-                "",
-                stream.yellow(
-                    "Creating, verifying and restoring a backup is not implemented in this "
-                    "release (Phase 6). No backup has been taken by DEIZZEN."
-                ),
-                "",
-                "Until then, a consistent copy of a SQLite database can be taken with:",
-                f"  sqlite3 {info.path} \".backup '{backup_dir / 'deizzen.db'}'\"",
-                stream.dim(
-                    "Restoring replaces live data: stop the application, keep a copy of the "
-                    "current file, restore, then run 'deizzen db migrate' and 'deizzen diagnose'."
-                ),
-            ],
-            stream,
-            _width(width),
-        )
+    manager = backup_manager(context)
+    entries = manager.list_entries()
+    latest = entries[0] if entries else None
+    lines = console.boxed(
+        "BACKUP & RESTORE",
+        [
+            f"Database : {info.path}",
+            f"Size     : {format_bytes(context.database.size_bytes())}",
+            f"Integrity: {'ok' if info.healthy else 'problem reported'}",
+            f"Directory: {manager.directory} "
+            f"({'exists' if manager.directory.is_dir() else 'not created yet'})",
+            f"Archives : {len(entries)}",
+            f"Latest   : {latest.path.name if latest else 'none'}",
+        ],
+        stream,
+        _width(width),
     )
+    if entries:
+        rows = [
+            [
+                entry.path.name,
+                format_local(entry.created_at, context.config.tz) if entry.created_at else "-",
+                format_bytes(entry.size_bytes),
+                str(entry.schema_version),
+                "yes" if entry.includes_secrets else "no",
+                entry.problem or "valid",
+            ]
+            for entry in entries[:5]
+        ]
+        lines.extend(
+            console.table(
+                ["ARCHIVE", "CREATED", "SIZE", "SCHEMA", "SECRETS", "STATE"],
+                rows,
+                stream,
+                _width(width),
+                title="AVAILABLE BACKUPS",
+                notes=(
+                    "A backup contains the database, configuration, Xray configuration and, "
+                    "when selected, the root-only protocol credential store.",
+                    "Archives are 0600 but not encrypted by DEIZZEN; protect or encrypt the "
+                    "backup directory according to host policy.",
+                ),
+            )
+        )
+    else:
+        lines.extend(
+            console.boxed(
+                "NO BACKUPS",
+                ["No archive has been created by DEIZZEN on this host."],
+                stream,
+                _width(width),
+            )
+        )
+    return "\n".join(lines)
 
 
 def audit_rows(context: AppContext, limit: int = 10) -> list[list[str]]:

@@ -12,17 +12,23 @@ history file.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
 from . import __version__, console
+from .auth import SESSION_TTL, Role
 from .commands import (
     AppContext,
     account_detail,
     activate_proxy_account,
     activate_ssh_account,
+    add_admin,
+    backup_entry,
+    change_admin_password,
     change_ssh_password,
     collect_usage,
+    create_backup,
     create_proxy_account,
     create_ssh_account,
     dashboard_text,
@@ -30,30 +36,44 @@ from .commands import (
     delete_ssh_account,
     diagnostics_report,
     disconnect_proxy_account,
+    domain_check,
     domain_set,
     domain_show,
+    list_admins,
+    list_backups,
     list_proxy_accounts,
     list_ssh_accounts,
+    login,
+    login_status,
+    logout,
     migrate,
     migration_status,
+    port_report,
     prompt_password,
     read_password_from_stdin,
     recent_audit,
     recent_operations,
+    remove_admin,
     renew_proxy_account,
     renew_ssh_account,
     reset_account_usage,
+    restore_backup,
     run_expiry_sweep,
+    run_health_check,
     schedule_install,
     schedule_remove,
     schedule_set_enabled,
     schedule_set_interval,
     set_account_quota,
+    set_admin_disabled,
+    set_admin_role,
     set_connection_limit,
     suspend_proxy_account,
     suspend_ssh_account,
+    verify_backup,
     xray_setup,
     xray_status_text,
+    xray_verify,
 )
 from .errors import DeizzenError, ValidationError
 from .logsetup import configure_logging
@@ -185,6 +205,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="record this run as timer-triggered (used by the systemd unit)",
     )
 
+    health = subparsers.add_parser("health", help="run read-only diagnostics and record the run")
+    health.add_argument(
+        "--scheduled",
+        action="store_true",
+        help="record this run as timer-triggered (used by the systemd unit)",
+    )
+
     limits = subparsers.add_parser(
         "limits", help="show or change per-account simultaneous login limits"
     )
@@ -205,6 +232,10 @@ def build_parser() -> argparse.ArgumentParser:
     domain_subparsers.add_parser("show", help="show the configured primary domain")
     domain_set_parser = domain_subparsers.add_parser("set", help="set the primary domain")
     domain_set_parser.add_argument("domain")
+    domain_subparsers.add_parser("check", help="resolve the configured domain and compare it")
+
+    ports = subparsers.add_parser("ports", help="report listening ports without changing them")
+    ports.add_argument("action", choices=["check"], nargs="?", default="check")
 
     traffic_usage = subparsers.add_parser(
         "usage", help="per-account bandwidth usage, sampling and quotas"
@@ -268,6 +299,9 @@ def build_parser() -> argparse.ArgumentParser:
     xray = subparsers.add_parser("xray", help="inspect or set up the Xray engine")
     xray_subparsers = xray.add_subparsers(dest="action", required=True)
     xray_subparsers.add_parser("status", help="show the engine, API and managed inbounds")
+    xray_subparsers.add_parser(
+        "verify", help="check the engine, service, configuration and statistics API"
+    )
     xray_setup_parser = xray_subparsers.add_parser(
         "setup", help="add a managed inbound (explicit administrator action)"
     )
@@ -282,6 +316,76 @@ def build_parser() -> argparse.ArgumentParser:
     database_subparsers = database.add_subparsers(dest="action", required=True)
     database_subparsers.add_parser("migrate", help="apply pending schema migrations")
     database_subparsers.add_parser("status", help="show the schema version")
+
+    backup = subparsers.add_parser("backup", help="create, verify or restore a backup")
+    backup_subparsers = backup.add_subparsers(dest="action", required=True)
+    backup_create = backup_subparsers.add_parser(
+        "create", help="archive the database, configuration, credentials and managed files"
+    )
+    backup_create.add_argument("--label", default="", help="free-text note stored in the manifest")
+    backup_create.add_argument(
+        "--no-secrets",
+        action="store_true",
+        help="leave the root-only protocol credential store out of the archive",
+    )
+    backup_subparsers.add_parser("list", help="list backups and their verification state")
+    backup_verify = backup_subparsers.add_parser(
+        "verify", help="check the checksum, manifest and every archived file"
+    )
+    backup_verify.add_argument("archive", nargs="?", help="archive path or ID; default is latest")
+    backup_restore = backup_subparsers.add_parser(
+        "restore", help="verify an archive and restore it, keeping a safety copy"
+    )
+    backup_restore.add_argument("archive", nargs="?", help="archive path or ID; default is latest")
+    backup_restore.add_argument(
+        "--database-only",
+        action="store_true",
+        help="restore only the database and keep the current configuration and credentials",
+    )
+    backup_restore.add_argument(
+        "--no-safety", action="store_true", help="do not take a safety backup first"
+    )
+    backup_restore.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+
+    login_parser = subparsers.add_parser("login", help="start an administrator session")
+    login_parser.add_argument("--username", "-u", help="administrator name; prompted when omitted")
+    login_parser.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="read the password from standard input instead of prompting",
+    )
+    subparsers.add_parser("logout", help="end the administrator session for this actor")
+    subparsers.add_parser("whoami", help="show the active administrator session")
+
+    admin = subparsers.add_parser("admin", help="manage DEIZZEN administrators and roles")
+    admin_subparsers = admin.add_subparsers(dest="action", required=True)
+    admin_subparsers.add_parser("list", help="list administrators")
+    admin_add_parser = admin_subparsers.add_parser(
+        "add", help="create an administrator (the first one bootstraps the model)"
+    )
+    admin_add_parser.add_argument("username")
+    admin_add_parser.add_argument(
+        "--role", choices=[role.value for role in Role], default="operator"
+    )
+    admin_add_parser.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="read the password from standard input instead of prompting",
+    )
+    admin_remove_parser = admin_subparsers.add_parser("remove", help="delete an administrator")
+    admin_remove_parser.add_argument("username")
+    admin_remove_parser.add_argument("--yes", action="store_true", help="do not ask")
+    admin_role_parser = admin_subparsers.add_parser("role", help="change an administrator's role")
+    admin_role_parser.add_argument("username")
+    admin_role_parser.add_argument("role", choices=[role.value for role in Role])
+    admin_password_parser = admin_subparsers.add_parser(
+        "passwd", help="change an administrator's password"
+    )
+    admin_password_parser.add_argument("username")
+    admin_password_parser.add_argument("--password-stdin", action="store_true")
+    for name, label in (("disable", "disable"), ("enable", "enable")):
+        parser_for_state = admin_subparsers.add_parser(name, help=f"{label} an administrator")
+        parser_for_state.add_argument("username")
 
     audit = subparsers.add_parser("audit", help="show recent administrative actions")
     audit.add_argument("--limit", type=int, default=20)
@@ -307,6 +411,10 @@ def main(argv: list[str] | None = None) -> int:
             audit_log=context.config.paths.audit_log,
             verbose=args.verbose,
         )
+        if getattr(args, "scheduled", False) and os.environ.get("DEIZZEN_SERVICE") == "1":
+            # Only the root-owned unit sets this marker; a manual --scheduled
+            # run still has to pass the administrator check.
+            context.service_mode = True
         return _dispatch(parser, args, context)
     except DeizzenError as exc:
         print(f"deizzen: {exc}", file=sys.stderr)
@@ -418,6 +526,107 @@ def _dispatch_schedule(args: argparse.Namespace, context: AppContext) -> int:
     raise ValidationError(f"unknown schedule action {action!r}")
 
 
+def _prompt_secret() -> str:
+    import getpass
+
+    try:
+        return getpass.getpass("Password: ")
+    except EOFError:
+        raise ValidationError("no password was entered") from None
+
+
+def _dispatch_admin(args: argparse.Namespace, context: AppContext) -> int:
+    if args.action == "list":
+        print(list_admins(context))
+        return EXIT_OK
+    if args.action == "add":
+        password = (
+            read_password_from_stdin() if args.password_stdin else prompt_password(args.username)
+        )
+        admin = add_admin(context, args.username, args.role, password)
+        print(f"{admin.username}: {admin.role.value}")
+        print("Create a session with 'deizzen login' before the next privileged action.")
+        return EXIT_OK
+    if args.action == "passwd":
+        password = (
+            read_password_from_stdin() if args.password_stdin else prompt_password(args.username)
+        )
+        admin = change_admin_password(context, args.username, password)
+        print(f"{admin.username}: password updated")
+        return EXIT_OK
+    if args.action == "role":
+        admin = set_admin_role(context, args.username, args.role)
+        print(f"{admin.username}: {admin.role.value}")
+        return EXIT_OK
+    if args.action in {"disable", "enable"}:
+        admin = set_admin_disabled(context, args.username, args.action == "disable")
+        print(f"{admin.username}: {'disabled' if admin.disabled else 'enabled'}")
+        return EXIT_OK
+    if args.action == "remove":
+        if not context.dry_run and not args.yes:
+            try:
+                answer = input(f"Remove administrator {args.username}? [y/N] ")
+            except EOFError:
+                print("deizzen: no confirmation available; re-run with --yes", file=sys.stderr)
+                return EXIT_ERROR
+            if answer.strip().lower() not in {"y", "yes"}:
+                print("cancelled")
+                return EXIT_ERROR
+        remove_admin(context, args.username)
+        print(f"{args.username}: removed")
+        return EXIT_OK
+    return EXIT_ERROR
+
+
+def _dispatch_backup(args: argparse.Namespace, context: AppContext) -> int:
+    if args.action == "create":
+        result = create_backup(context, label=args.label, include_secrets=not args.no_secrets)
+        if isinstance(result, str):
+            print(result)
+            return EXIT_OK
+        print("Backup written.")
+        print(f"  archive : {result.entry.path}")
+        print(f"  checksum: {result.entry.checksum}")
+        print(f"  files   : {len(result.included)}")
+        print(f"  secrets : {'included' if result.entry.includes_secrets else 'not included'}")
+        for note in result.notes:
+            print(f"  note    : {note}")
+        return EXIT_OK
+    if args.action == "list":
+        print(list_backups(context))
+        return EXIT_OK
+    if args.action == "verify":
+        verification = verify_backup(context, args.archive)
+        print(verification.summary())
+        return EXIT_OK
+    if args.action == "restore":
+        if not context.dry_run and not args.yes:
+            entry = backup_entry(context, args.archive)
+            scope = (
+                "the database only"
+                if args.database_only
+                else "the database, configuration, credentials and Xray configuration"
+            )
+            question = f"Restore {entry.path.name} over {scope}? [y/N] "
+            try:
+                answer = input(question)
+            except EOFError:
+                print("deizzen: no confirmation available; re-run with --yes", file=sys.stderr)
+                return EXIT_ERROR
+            if answer.strip().lower() not in {"y", "yes"}:
+                print("cancelled")
+                return EXIT_ERROR
+        restored = restore_backup(
+            context,
+            args.archive,
+            database_only=args.database_only,
+            safety=not args.no_safety,
+        )
+        print(restored if isinstance(restored, str) else restored.summary())
+        return EXIT_OK
+    return EXIT_ERROR
+
+
 def _dispatch(
     parser: argparse.ArgumentParser, args: argparse.Namespace, context: AppContext
 ) -> int:
@@ -432,6 +641,13 @@ def _dispatch(
 
     if args.command == "diagnose":
         report, failed = diagnostics_report(context)
+        print(report)
+        return EXIT_FAILED_CHECKS if failed else EXIT_OK
+
+    if args.command == "health":
+        report, failed = run_health_check(
+            context, "timer" if getattr(args, "scheduled", False) else "manual"
+        )
         print(report)
         return EXIT_FAILED_CHECKS if failed else EXIT_OK
 
@@ -629,8 +845,14 @@ def _dispatch(
     if args.command == "domain":
         if args.action == "show":
             print(domain_show(context))
+        elif args.action == "check":
+            print(domain_check(context))
         else:
             print(domain_set(context, args.domain))
+        return EXIT_OK
+
+    if args.command == "ports":
+        print(port_report(context))
         return EXIT_OK
 
     if args.command == "usage":
@@ -639,15 +861,50 @@ def _dispatch(
     if args.command == "xray":
         if args.action == "status":
             print(xray_status_text(context))
-        else:
-            print(
-                xray_setup(
-                    context,
-                    Protocol(args.protocol),
-                    restart=args.restart,
-                )
+            return EXIT_OK
+        if args.action == "verify":
+            report, failed = xray_verify(context)
+            print(report)
+            return EXIT_FAILED_CHECKS if failed else EXIT_OK
+        print(
+            xray_setup(
+                context,
+                Protocol(args.protocol),
+                restart=args.restart,
             )
+        )
         return EXIT_OK
+
+    if args.command == "login":
+        if not args.username and not sys.stdin.isatty():
+            print(
+                "deizzen: --username is required when standard input is not a terminal",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+        username = args.username or input("Administrator: ").strip()
+        password = (
+            read_password_from_stdin()
+            if args.password_stdin or not sys.stdin.isatty()
+            else _prompt_secret()
+        )
+        admin = login(context, username, password)
+        print(f"Signed in as {admin.label()}; the session lasts {SESSION_TTL}.")
+        return EXIT_OK
+
+    if args.command == "logout":
+        print(logout(context))
+        return EXIT_OK
+
+    if args.command == "whoami":
+        print(login_status(context))
+        return EXIT_OK
+
+    if args.command == "admin":
+        return _dispatch_admin(args, context)
+
+    if args.command == "backup":
+        return _dispatch_backup(args, context)
 
     if args.command == "db":
         print(migrate(context) if args.action == "migrate" else migration_status(context))

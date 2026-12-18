@@ -31,6 +31,10 @@ Do not include passwords, keys or host details in a public report.
   through argv. The `XrayCredential` representation hides both fields.
 * No TLS private key is copied by DEIZZEN. `xray setup` stores the configured
   path in the engine configuration; the key stays where the administrator put it.
+* Administrator passwords are stored only as a salted scrypt hash
+  (`scrypt$N$r$p$salt$hash`). `deizzen admin add`/`admin passwd` read the value
+  from a prompt or standard input, never from argv. A login session file contains
+  a random token, the administrator name and an expiry, never the password.
 
 ## Command execution
 
@@ -69,7 +73,7 @@ Do not include passwords, keys or host details in a public report.
   restart Xray after a validated setup, and it can enable, disable, restart or
   remove only its own collector/expiry timers. It does not start, stop or
   restart unrelated units.
-* The four scheduled units are generated from validated settings and written to
+* The six scheduled units are generated from validated settings and written to
   fixed names under `/etc/systemd/system` (override: `DEIZZEN_SYSTEMD_DIR`) with
   mode 0644. Their service environment pins the config, state, log and secrets
   directories, so a timer cannot be pointed at another database by a stray
@@ -77,11 +81,38 @@ Do not include passwords, keys or host details in a public report.
   account locking and Xray changes require it, and carry `PrivateTmp`,
   `NoNewPrivileges`, `ProtectKernelTunables`, `ProtectKernelModules`,
   `ProtectControlGroups`, `RestrictRealtime` and `LockPersonality`.
-* `deizzen schedule remove` stops and deletes only those four units. It never
+* `deizzen schedule remove` stops and deletes only those six units. It never
   deletes the database, usage ledger, accounts or secrets.
 * Xray configuration changes require root, are validated by the engine before
   replacement, are written atomically with mode 0600 and keep the previous file
   as a `.deizzen-backup`.
+* The installer checks the OS, architecture, Python, venv, timezone data,
+  commands, disk, memory and watched ports before writing. It does not overwrite
+  an existing configuration, does not install Xray/Nginx/relay software, takes a
+  database safety copy on upgrade, and refuses a second non-upgrade install when
+  a database exists. `--install-packages` is opt-in and installs only core
+  distribution tools.
+
+## Administrator authorization
+
+* Roles are `owner`, `admin`, `operator` and `viewer`. The mapping is a closed
+  `Permission` set checked in the backend by every mutating command, not in the
+  menu.
+* The first administrator is a deliberate bootstrap; until one exists, the
+  existing host sudo gate is the only control. Afterwards an unauthenticated
+  mutation is refused even when run as root.
+* Session files live under `/var/lib/deizzen/sessions` (0700/0600) and expire
+  after eight hours. They are keyed by the resolved OS actor, so they identify
+  the sudo account rather than a physical person. A root compromise can replace
+  them; this model protects against role mistakes and shared sudo use, not a
+  compromised root account.
+* Failed and successful logins, role changes, password changes, disabling and
+  removal are audited. The attempted name is recorded on failure; the password
+  never is.
+* The last enabled owner cannot be demoted, disabled or removed.
+* Timer units run as root with `--scheduled` and `DEIZZEN_SERVICE=1` (set in the
+  unit file) and are treated as the trusted service identity. A manual
+  `--scheduled` run without the marker is not trusted.
 
 ## What the console reads
 
@@ -119,6 +150,13 @@ guessing.
   problem rather than pretending the secret is gone.
 * Audit events record the actor, action, target, outcome and environment, but
   never credentials.
+* Backups contain the database, configuration, managed Xray configuration and,
+  by default, the root-only proxy credential store. The backup directory is
+  0700 and each archive/sidecar is 0600. DEIZZEN does not encrypt the archive,
+  so the directory must be protected or the archive encrypted before it leaves
+  the host. A restore verifies every checksum, keeps a safety archive and a
+  rollback copy, and refuses a newer schema or a configuration that points at a
+  different database.
 
 ## Login limits
 

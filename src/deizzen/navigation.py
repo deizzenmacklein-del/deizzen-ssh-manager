@@ -119,6 +119,21 @@ MORE_ACTIONS_MENU: tuple[MenuOption, ...] = (
     MenuOption("8", "BACKUP & RESTORE", "backup", "Protect and restore DEIZZEN data"),
     MenuOption("9", "APPLICATION DIAGNOSTICS", "diagnostics", "Read-only health checks"),
     MenuOption("10", "VERSION INFORMATION", "version", "Version, runtime and updates"),
+    MenuOption("11", "ADMINISTRATORS & PERMISSIONS", "more.admin", "Accounts, roles and sessions"),
+    BACK,
+)
+
+#: Administrator administration. Every operation is authorized in the backend;
+#: a viewer sees the list but is refused a change.
+ADMIN_MENU: tuple[MenuOption, ...] = (
+    MenuOption("1", "LIST ADMINISTRATORS", "admin.list"),
+    MenuOption("2", "ADD ADMINISTRATOR", "admin.add"),
+    MenuOption("3", "CHANGE PASSWORD", "admin.password"),
+    MenuOption("4", "CHANGE ROLE", "admin.role"),
+    MenuOption("5", "DISABLE ADMINISTRATOR", "admin.disable"),
+    MenuOption("6", "ENABLE ADMINISTRATOR", "admin.enable"),
+    MenuOption("7", "REMOVE ADMINISTRATOR", "admin.remove"),
+    MenuOption("8", "LOGIN STATUS", "admin.status"),
     BACK,
 )
 
@@ -134,6 +149,18 @@ MAINTENANCE_MENU: tuple[MenuOption, ...] = (
     MenuOption("7", "INSTALL / UPDATE TIMERS", "automation.install"),
     MenuOption("8", "REMOVE TIMERS", "automation.remove", "Keeps the database and accounts"),
     MenuOption("9", "RUN EXPIRY SWEEP NOW", "automation.expire"),
+    MenuOption("10", "RUN HEALTH CHECK NOW", "automation.health", "Records the result"),
+    BACK,
+)
+
+#: Backup and restore live in one submenu so the main menu stays short and the
+#: destructive restore is one deliberate step away.
+BACKUP_MENU: tuple[MenuOption, ...] = (
+    MenuOption("1", "CREATE BACKUP", "backup.create", "Database, configuration and credentials"),
+    MenuOption("2", "LIST BACKUPS", "backup.list"),
+    MenuOption("3", "VERIFY A BACKUP", "backup.verify", "Checksums and database integrity"),
+    MenuOption("4", "RESTORE A BACKUP", "backup.restore", "Keeps a safety copy first"),
+    MenuOption("5", "BACKUP STATUS", "backup.status"),
     BACK,
 )
 

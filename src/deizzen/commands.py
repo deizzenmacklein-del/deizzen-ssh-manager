@@ -14,14 +14,18 @@ from datetime import date, datetime, timedelta
 from functools import partial
 from pathlib import Path
 
-from . import console, migrations, protocols, quotas, scheduler, usage
+from . import auth, console, migrations, protocols, quotas, scheduler, usage
 from .accounts import XrayAccountMapRepository
 from .audit import AuditLog, OperationLog
+from .auth import Admin, AuthError, Permission, Role
+from .backup import BackupEntry, BackupManager, BackupResult, RestoreResult, Verification
 from .config import Config
 from .config_writer import write_setting
 from .dashboard import DashboardData, DatabaseInfo, render_dashboard
 from .database import Database
 from .diagnostics import (
+    Check,
+    CheckStatus,
     format_checks,
     has_failures,
     run_diagnostics,
@@ -31,6 +35,7 @@ from .errors import DeizzenError, PrivilegeError, ValidationError
 from .expiry import expire_due, expire_proxy_due, merge_reports
 from .logsetup import get_logger
 from .models import Account, AccountStatus, Protocol
+from .netcheck import check_domain, check_ports
 from .protocols import PortReading, ProtocolKey, ProtocolStatus
 from .provisioning import SshAccountService
 from .proxy_provisioning import ProxyAccountRequest, XrayAccountService
@@ -49,7 +54,7 @@ from .receipt import (
     build_ssh_receipt,
 )
 from .run import Command, CommandRunner, SubprocessRunner
-from .services import ServiceProbe, ServiceState
+from .services import ServiceProbe, ServiceSpec, ServiceState
 from .sessions import SessionReading, read_sessions
 from .ssh_manager import PROC_ROOT, LookupFn, passwd_lookup, read_session_process, resolve_ssh_port
 from .system_monitor import (
@@ -103,6 +108,11 @@ class AppContext:
     #: True when the caller supplied a fixed clock, which tests do and the menu
     #: does not: the interactive dashboard must show the real time.
     fixed_time: bool = False
+    #: The authenticated administrator for this process, when one has logged in.
+    admin: Admin | None = None
+    #: A timer invocation is the root-owned systemd service identity, not a human
+    #: session; it is allowed to run the scheduled jobs without a login file.
+    service_mode: bool = False
     _service: SshAccountService | None = field(default=None, repr=False)
     _proxy_service: XrayAccountService | None = field(default=None, repr=False)
     _engine: XrayEngine | None = field(default=None, repr=False)
@@ -179,18 +189,40 @@ class AppContext:
         return self._proxy_service
 
     def migrate(self) -> None:
+        latest = migrations.latest_version()
+        current = self.database.version() if self.database.path.exists() else 0
+        if current < latest:
+            # A pending schema change is a write, even when it is triggered by a
+            # read-only screen. Bootstrap/pre-migration and the timer service
+            # path are still allowed by auth.require.
+            self.require_permission(Permission.MAINTENANCE_WRITE)
         self.database.migrate()
 
-    def require_privileges(self) -> None:
-        """Refuse a host change when the process cannot make one."""
+    def require_privileges(
+        self, permission: Permission | None = None, *, service: bool = False
+    ) -> None:
+        """Refuse a host change when the process cannot make one.
+
+        When a permission is given, the administrator model is checked too. The
+        order matters: without root there is nothing to authorize, and with a
+        dry run nothing is changed, so neither needs a login.
+        """
         if self.dry_run:
             return
         if not hasattr(os, "geteuid") or os.geteuid() == 0:
+            if permission is not None:
+                self.require_permission(permission, service=service)
             return
         raise PrivilegeError(
             "changing Linux accounts requires root; re-run with sudo, "
             "or add --dry-run to see the commands that would be executed"
         )
+
+    def require_permission(self, permission: Permission, *, service: bool = False) -> None:
+        """Check the administrator role in the backend, not in the menu."""
+        from . import auth
+
+        auth.require(self, permission, service=service or self.service_mode)
 
 
 # --------------------------------------------------------------------------- #
@@ -402,6 +434,64 @@ def diagnostics_report(context: AppContext) -> tuple[str, bool]:
     return f"{format_checks(checks)}\n\nSummary: {summarise(checks)}", has_failures(checks)
 
 
+def run_health_check(context: AppContext, trigger: str = "manual") -> tuple[str, bool]:
+    """Run the read-only diagnostics and record the result as a maintenance run."""
+    context.migrate()
+    run_id: int | None = None
+    if not context.dry_run:
+        with context.database.session() as connection:
+            run_id = scheduler.start_run(connection, scheduler.JOB_HEALTH, context.now, trigger)
+    try:
+        report, failed = diagnostics_report(context)
+    except Exception as exc:
+        if run_id is not None:
+            with context.database.session() as connection:
+                scheduler.finish_run(
+                    connection,
+                    run_id,
+                    scheduler.RUN_FAILED,
+                    f"health check could not complete: {exc}",
+                    context.now,
+                )
+        raise
+    detail = _health_detail(report)
+    if run_id is not None:
+        with context.database.session() as connection:
+            scheduler.finish_run(
+                connection,
+                run_id,
+                scheduler.RUN_FAILED if failed else scheduler.RUN_SUCCESS,
+                detail,
+                context.now,
+            )
+    return report, failed
+
+
+def _health_detail(report: str) -> str:
+    """One compact line for the run record; the full output stays on screen."""
+    counts = {"ok": 0, "warn": 0, "fail": 0, "unknown": 0}
+    failed_names: list[str] = []
+    labels = {"OK": "ok", "WARN": "warn", "FAIL": "fail", "UNKNOWN": "unknown"}
+    for line in report.splitlines():
+        fields = line.split()
+        # format_checks lays out ``NAME  STATUS  DETAIL`` with an uppercase
+        # status. A status word is a standalone token, never part of the name.
+        status = next((labels[item] for item in fields if item in labels), "")
+        if not status:
+            continue
+        counts[status] += 1
+        if status == "fail":
+            name = line.split("FAIL", 1)[0].strip()
+            if name:
+                failed_names.append(name)
+    summary = f"{counts['ok']} pass, {counts['warn']} warn, {counts['fail']} fail" + (
+        f", {counts['unknown']} unknown" if counts["unknown"] else ""
+    )
+    if failed_names:
+        summary += ": " + ", ".join(failed_names[:4])
+    return summary
+
+
 # --------------------------------------------------------------------------- #
 # SSH accounts
 # --------------------------------------------------------------------------- #
@@ -434,7 +524,7 @@ def create_ssh_account(
     max_connections: str = "unlimited",
 ) -> str:
     """Create an SSH account and return the receipt to display."""
-    context.require_privileges()
+    context.require_privileges(Permission.ACCOUNT_WRITE)
     context.migrate()
     today = context.now.astimezone(context.config.tz).date()
     request = AccountRequest.build(
@@ -520,7 +610,7 @@ def create_proxy_account(
     notes: str = "",
 ) -> str:
     """Create one Xray-backed account and return its receipt."""
-    context.require_privileges()
+    context.require_privileges(Permission.PROXY_WRITE)
     context.migrate()
     today = context.now.astimezone(context.config.tz).date()
     request = ProxyAccountRequest.build(
@@ -550,7 +640,7 @@ def create_proxy_account(
 def renew_proxy_account(
     context: AppContext, protocol: Protocol, username: str, expiry: str
 ) -> Account:
-    context.require_privileges()
+    context.require_privileges(Permission.PROXY_WRITE)
     context.migrate()
     today = context.now.astimezone(context.config.tz).date()
     expires_on = _expiry_or_raise(expiry, today)
@@ -558,19 +648,19 @@ def renew_proxy_account(
 
 
 def suspend_proxy_account(context: AppContext, protocol: Protocol, username: str) -> Account:
-    context.require_privileges()
+    context.require_privileges(Permission.PROXY_WRITE)
     context.migrate()
     return context.proxy_service().suspend(username, protocol)
 
 
 def activate_proxy_account(context: AppContext, protocol: Protocol, username: str) -> Account:
-    context.require_privileges()
+    context.require_privileges(Permission.PROXY_WRITE)
     context.migrate()
     return context.proxy_service().activate(username, protocol)
 
 
 def delete_proxy_account(context: AppContext, protocol: Protocol, username: str) -> Account:
-    context.require_privileges()
+    context.require_privileges(Permission.PROXY_WRITE)
     context.migrate()
     return context.proxy_service().delete(username, protocol)
 
@@ -709,7 +799,7 @@ def disconnect_proxy_account(
     context: AppContext, protocol: Protocol, username: str
 ) -> TerminationOutcome:
     """Close established sessions of one proxy account, leaving its record alone."""
-    context.require_privileges()
+    context.require_privileges(Permission.PROXY_WRITE)
     context.migrate()
     return context.proxy_service().disconnect(username, protocol)
 
@@ -758,7 +848,7 @@ def account_detail(context: AppContext, username: str, protocol: Protocol = Prot
 
 
 def renew_ssh_account(context: AppContext, username: str, expiry: str) -> Account:
-    context.require_privileges()
+    context.require_privileges(Permission.ACCOUNT_WRITE)
     context.migrate()
     today = context.now.astimezone(context.config.tz).date()
     expires_on = _expiry_or_raise(expiry, today)
@@ -766,32 +856,32 @@ def renew_ssh_account(context: AppContext, username: str, expiry: str) -> Accoun
 
 
 def suspend_ssh_account(context: AppContext, username: str) -> Account:
-    context.require_privileges()
+    context.require_privileges(Permission.ACCOUNT_WRITE)
     context.migrate()
     return context.service().suspend(username)
 
 
 def activate_ssh_account(context: AppContext, username: str) -> Account:
-    context.require_privileges()
+    context.require_privileges(Permission.ACCOUNT_WRITE)
     context.migrate()
     return context.service().activate(username)
 
 
 def change_ssh_password(context: AppContext, username: str, password: str) -> None:
-    context.require_privileges()
+    context.require_privileges(Permission.ACCOUNT_WRITE)
     context.migrate()
     context.service().change_password(username, password)
 
 
 def delete_ssh_account(context: AppContext, username: str, remove_home: bool = True) -> Account:
-    context.require_privileges()
+    context.require_privileges(Permission.ACCOUNT_WRITE)
     context.migrate()
     return context.service().delete(username, remove_home=remove_home)
 
 
 def set_connection_limit(context: AppContext, username: str, limit: str | int | None) -> Account:
     """Change one account's simultaneous-login limit, on the host and in the record."""
-    context.require_privileges()
+    context.require_privileges(Permission.ACCOUNT_WRITE)
     context.migrate()
     account = context.service().set_connection_limit(username, parse_connections(limit))
     return account
@@ -804,7 +894,9 @@ def run_expiry_sweep(context: AppContext, trigger: str = "manual") -> str:
     lets the schedule screen distinguish a successful daily run from one that
     never reported a result.
     """
-    context.require_privileges()
+    context.require_privileges(
+        Permission.MAINTENANCE_RUN, service=trigger == "timer" and context.service_mode
+    )
     context.migrate()
     run_id = None
     if not context.dry_run:
@@ -1068,7 +1160,9 @@ def collect_usage(context: AppContext, enforce: bool = True, trigger: str = "man
     last failure, including a run that could not measure anything.
     """
     if enforce:
-        context.require_privileges()
+        context.require_privileges(
+            Permission.MAINTENANCE_RUN, service=trigger == "timer" and context.service_mode
+        )
     context.migrate()
     run_id = None
     if not context.dry_run:
@@ -1155,10 +1249,13 @@ class AutomationReport:
     schedule: scheduler.ScheduleStatus
     usage_runs: tuple[scheduler.ScheduleRun, ...] = ()
     expiry_runs: tuple[scheduler.ScheduleRun, ...] = ()
+    health_runs: tuple[scheduler.ScheduleRun, ...] = ()
     last_usage_success: datetime | None = None
     last_usage_failure: datetime | None = None
     last_expiry_success: datetime | None = None
     last_expiry_failure: datetime | None = None
+    last_health_success: datetime | None = None
+    last_health_failure: datetime | None = None
     last_usage_sample: datetime | None = None
     usage_sample_count: int = 0
 
@@ -1171,10 +1268,13 @@ def automation_report(context: AppContext) -> AutomationReport:
     with context.database.session() as connection:
         usage_runs = scheduler.recent_runs(connection, scheduler.JOB_USAGE, 10)
         expiry_runs = scheduler.recent_runs(connection, scheduler.JOB_EXPIRY, 10)
+        health_runs = scheduler.recent_runs(connection, scheduler.JOB_HEALTH, 10)
         usage_success = scheduler.last_run(connection, scheduler.JOB_USAGE, scheduler.RUN_SUCCESS)
         usage_failure = scheduler.last_run(connection, scheduler.JOB_USAGE, scheduler.RUN_FAILED)
         expiry_success = scheduler.last_run(connection, scheduler.JOB_EXPIRY, scheduler.RUN_SUCCESS)
         expiry_failure = scheduler.last_run(connection, scheduler.JOB_EXPIRY, scheduler.RUN_FAILED)
+        health_success = scheduler.last_run(connection, scheduler.JOB_HEALTH, scheduler.RUN_SUCCESS)
+        health_failure = scheduler.last_run(connection, scheduler.JOB_HEALTH, scheduler.RUN_FAILED)
         last_sample = usage.last_sample(connection)
         sample_count = int(
             connection.execute("SELECT COUNT(*) AS total FROM usage_samples").fetchone()["total"]
@@ -1183,10 +1283,13 @@ def automation_report(context: AppContext) -> AutomationReport:
         schedule=status,
         usage_runs=usage_runs,
         expiry_runs=expiry_runs,
+        health_runs=health_runs,
         last_usage_success=usage_success.started_at if usage_success else None,
         last_usage_failure=usage_failure.started_at if usage_failure else None,
         last_expiry_success=expiry_success.started_at if expiry_success else None,
         last_expiry_failure=expiry_failure.started_at if expiry_failure else None,
+        last_health_success=health_success.started_at if health_success else None,
+        last_health_failure=health_failure.started_at if health_failure else None,
         last_usage_sample=last_sample,
         usage_sample_count=sample_count,
     )
@@ -1216,7 +1319,7 @@ def _record_schedule_audit(
 
 def schedule_install(context: AppContext) -> str:
     """Write the DEIZZEN-owned units and enable the configured timers."""
-    context.require_privileges()
+    context.require_privileges(Permission.MAINTENANCE_WRITE)
     context.migrate()
     try:
         result = _schedule_installer(context).install()
@@ -1229,7 +1332,7 @@ def schedule_install(context: AppContext) -> str:
 
 def schedule_remove(context: AppContext) -> str:
     """Stop and remove only DEIZZEN's units; the database and accounts stay."""
-    context.require_privileges()
+    context.require_privileges(Permission.MAINTENANCE_WRITE)
     context.migrate()
     try:
         result = _schedule_installer(context).remove()
@@ -1242,7 +1345,7 @@ def schedule_remove(context: AppContext) -> str:
 
 def schedule_set_enabled(context: AppContext, enabled: bool) -> str:
     """Enable or stop automatic sampling, keeping configuration and timer aligned."""
-    context.require_privileges()
+    context.require_privileges(Permission.MAINTENANCE_WRITE)
     context.migrate()
     previous = context.config.sampling_enabled
     changed = previous != enabled
@@ -1286,7 +1389,7 @@ def schedule_set_enabled(context: AppContext, enabled: bool) -> str:
 
 def schedule_set_interval(context: AppContext, value: str | int) -> str:
     """Change the sampling interval and refresh an installed timer."""
-    context.require_privileges()
+    context.require_privileges(Permission.MAINTENANCE_WRITE)
     context.migrate()
     interval = scheduler.parse_interval(value)
     previous = context.config.sampling_interval_seconds
@@ -1362,7 +1465,7 @@ def set_account_quota(
     is the convention the account form uses. Any other value is parsed strictly,
     so a zero-byte quota can never be mistaken for an unlimited one.
     """
-    context.require_privileges()
+    context.require_privileges(Permission.QUOTA_WRITE)
     context.migrate()
     parsed = parse_quota_input(quota)
     if protocol is Protocol.SSH:
@@ -1374,7 +1477,7 @@ def reset_account_usage(
     context: AppContext, username: str, protocol: Protocol = Protocol.SSH
 ) -> Account:
     """Clear the quota counters of one account, keeping the daily history."""
-    context.require_privileges()
+    context.require_privileges(Permission.QUOTA_WRITE)
     context.migrate()
     if protocol is Protocol.SSH:
         return context.service().reset_usage(username)
@@ -1419,6 +1522,125 @@ def xray_status_text(context: AppContext) -> str:
     return "\n".join(lines)
 
 
+def xray_verify(context: AppContext) -> tuple[str, bool]:
+    """Operational checks against the real engine, service and API.
+
+    A configuration file is not proof that the engine is running or that its
+    statistics work. This report separates those facts and never turns an
+    unavailable measurement into a pass.
+    """
+    context.migrate()
+    engine = context.engine()
+    status = engine.status()
+    checks: list[Check] = [
+        Check(
+            "engine binary",
+            CheckStatus.OK if status.binary_present else CheckStatus.FAIL,
+            str(status.binary),
+        )
+    ]
+    if status.binary_present:
+        checks.append(Check("engine version", CheckStatus.OK, status.version or "unavailable"))
+    else:
+        checks.append(Check("engine version", CheckStatus.UNKNOWN, "binary missing"))
+
+    checks.append(
+        Check(
+            "managed configuration",
+            CheckStatus.OK if status.config_present else CheckStatus.FAIL,
+            str(status.config),
+        )
+    )
+    if status.config_present:
+        try:
+            text = status.config.read_text(encoding="utf-8")
+            result = engine.validate_text(text)
+        except (OSError, DeizzenError) as exc:
+            checks.append(Check("configuration test", CheckStatus.FAIL, str(exc)))
+        else:
+            checks.append(
+                Check(
+                    "configuration test",
+                    CheckStatus.OK if result.ok else CheckStatus.FAIL,
+                    "xray run -test accepted the file"
+                    if result.ok
+                    else (result.output() or "xray run -test failed"),
+                )
+            )
+        try:
+            inbounds = engine.managed_inbounds()
+        except DeizzenError as exc:
+            checks.append(Check("managed inbounds", CheckStatus.FAIL, str(exc)))
+            inbounds = ()
+        if inbounds:
+            summary = ", ".join(
+                f"{item.protocol.value}:{item.port} ({item.clients})" for item in inbounds
+            )
+            checks.append(Check("managed inbounds", CheckStatus.OK, summary))
+        else:
+            checks.append(
+                Check(
+                    "managed inbounds",
+                    CheckStatus.WARN,
+                    "none; run 'deizzen xray setup <protocol>'",
+                )
+            )
+        if inbounds:
+            ports = [item.port for item in inbounds]
+            readings = check_ports(ports)
+            listening = [f"{item.port}" for item in readings if item.in_use]
+            missing = [str(item.port) for item in readings if not item.in_use]
+            checks.append(
+                Check(
+                    "inbound listeners",
+                    CheckStatus.OK if not missing else CheckStatus.WARN,
+                    ("listening (owner not identified): " + ", ".join(listening))
+                    if listening and not missing
+                    else ("not listening: " + ", ".join(missing)),
+                )
+            )
+    else:
+        checks.append(Check("configuration test", CheckStatus.UNKNOWN, "no configuration to test"))
+        checks.append(
+            Check(
+                "managed inbounds",
+                CheckStatus.UNKNOWN,
+                "no configuration; run 'deizzen xray setup <protocol>'",
+            )
+        )
+
+    stats = engine.stats()
+    checks.append(
+        Check(
+            "statistics API",
+            CheckStatus.OK if stats.available else CheckStatus.FAIL,
+            status.api if stats.available else (stats.detail or "not reachable"),
+        )
+    )
+    units = []
+    for unit in (context.config.xray_unit, "xray"):
+        units.append(context.probe().status(ServiceSpec(unit, f"Xray ({unit})", required=False)))
+    running = [item for item in units if item.state is ServiceState.RUNNING]
+    failed = [item for item in units if item.state is ServiceState.FAILED]
+    unknown = [item for item in units if item.state is ServiceState.UNKNOWN]
+    if running:
+        checks.append(Check("service unit", CheckStatus.OK, running[0].unit))
+    elif failed:
+        checks.append(Check("service unit", CheckStatus.FAIL, failed[0].unit + " failed"))
+    elif len(unknown) == len(units):
+        checks.append(Check("service unit", CheckStatus.UNKNOWN, "systemd cannot be queried"))
+    else:
+        checks.append(
+            Check(
+                "service unit",
+                CheckStatus.WARN,
+                "no running " + " or ".join(item.unit for item in units),
+            )
+        )
+    failed_any = has_failures(checks)
+    return f"{format_checks(checks)}\n\nSummary: {summarise(checks)}", failed_any
+
+
 def xray_setup(context: AppContext, protocol: Protocol, restart: bool = False) -> str:
     """Create a managed inbound only when the administrator asks explicitly.
 
@@ -1427,11 +1649,24 @@ def xray_setup(context: AppContext, protocol: Protocol, restart: bool = False) -
     """
     if protocol not in PROXY_PROTOCOLS:
         raise ValidationError(f"{protocol.value} is not managed by Xray")
-    context.require_privileges()
+    context.require_privileges(Permission.SETTINGS_WRITE)
     context.migrate()
     engine = context.engine()
     tag = engine.tag_for(protocol)
     port = engine.port_for(protocol)
+    if not context.dry_run:
+        try:
+            engine.inbound(protocol)
+        except DeizzenError:
+            # No managed inbound yet: the port must be free. An existing managed
+            # inbound is reused (and may legitimately be listening), so it is not
+            # treated as a conflict here.
+            reading = check_ports([port])[0]
+            if reading.in_use:
+                raise ValidationError(
+                    f"port {port} is already listening; DEIZZEN will not add an inbound that "
+                    "conflicts with an existing service. Choose another port and retry."
+                ) from None
     if context.dry_run:
         return (
             f"DRY RUN: would add/validate inbound {tag} on port {port} for {protocol.label}; "
@@ -1484,14 +1719,125 @@ def domain_show(context: AppContext) -> str:
     return context.config.primary_domain or "No primary domain configured."
 
 
-def domain_set(context: AppContext, domain: str, path: Path | None = None) -> str:
-    """Save a new primary domain and report the address it should point at.
+# --------------------------------------------------------------------------- #
+# Backup and restore
+# --------------------------------------------------------------------------- #
 
-    The returned text asks the operator to confirm the DNS A record: DEIZZEN does
-    not perform a resolver lookup in this phase.
+
+def backup_manager(context: AppContext) -> BackupManager:
+    return BackupManager(
+        config=context.config,
+        database=context.database,
+        clock=lambda: context.now,
+        actor=context.actor,
+    )
+
+
+def create_backup(
+    context: AppContext,
+    label: str = "",
+    include_secrets: bool = True,
+) -> BackupResult | str:
+    """Write a backup; a dry run says what would be written instead."""
+    if context.dry_run:
+        return (
+            "DRY RUN: no backup was written. It would contain the database, "
+            f"configuration{', protocol credentials' if include_secrets else ''}, "
+            "managed Xray configuration and DEIZZEN systemd units."
+        )
+    context.require_privileges(Permission.BACKUP_CREATE)
+    context.migrate()
+    return backup_manager(context).create(label=label, include_secrets=include_secrets)
+
+
+def list_backups(context: AppContext) -> str:
+    entries = backup_manager(context).list_entries()
+    if not entries:
+        return f"No DEIZZEN backups in {backup_manager(context).directory}."
+    lines = [f"{'BACKUP':<34}  {'CREATED':<20}  {'SIZE':<10}  {'SCHEMA':<6}  {'SECRETS':<8}  STATE"]
+    for entry in entries:
+        created = format_local(entry.created_at, context.config.tz) if entry.created_at else "-"
+        lines.append(
+            f"{entry.path.name:<34}  {created:<20}  {_size_label(entry.size_bytes):<10}  "
+            f"{entry.schema_version:<6}  {('yes' if entry.includes_secrets else 'no'):<8}  "
+            f"{entry.problem or 'valid'}"
+        )
+    return "\n".join(lines)
+
+
+def _size_label(value: int) -> str:
+    size = float(value)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if size < 1024 or unit == "GiB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GiB"  # pragma: no cover - unreachable
+
+
+def verify_backup(context: AppContext, selector: str | None = None) -> Verification:
+    return backup_manager(context).verify(selector)
+
+
+def restore_backup(
+    context: AppContext,
+    selector: str | None = None,
+    *,
+    database_only: bool = False,
+    safety: bool = True,
+) -> RestoreResult | str:
+    """Restore a verified archive; the caller is responsible for confirmation."""
+    if context.dry_run:
+        verification = verify_backup(context, selector)
+        return (
+            "DRY RUN: the archive is valid and nothing was restored.\n"
+            + verification.summary()
+            + "\nA real restore replaces live files and keeps a safety copy first."
+        )
+    context.require_privileges(Permission.BACKUP_RESTORE)
+    result = backup_manager(context).restore(selector, database_only=database_only, safety=safety)
+    missing = _missing_linux_accounts(context)
+    if missing:
+        result = replace(
+            result,
+            notes=result.notes
+            + (
+                "active SSH accounts without a Linux user after this restore: "
+                + ", ".join(missing)
+                + "; recreate or remove them deliberately",
+            ),
+        )
+    return result
+
+
+def _missing_linux_accounts(context: AppContext) -> list[str]:
+    """Managed SSH accounts whose Linux user is absent from the host."""
+    with context.database.session() as connection:
+        rows = connection.execute(
+            "SELECT username FROM accounts WHERE protocol = 'ssh' AND status = 'active'"
+        ).fetchall()
+    missing: list[str] = []
+    for row in rows:
+        username = str(row["username"])
+        try:
+            if context.lookup(username) is None:
+                missing.append(username)
+        except Exception:  # noqa: BLE001 - a lookup failure is not proof of absence
+            continue
+    return sorted(missing)
+
+
+def backup_entry(context: AppContext, selector: str | None = None) -> BackupEntry:
+    manager = backup_manager(context)
+    return manager.entry(manager.resolve(selector))
+
+
+def domain_set(context: AppContext, domain: str, path: Path | None = None) -> str:
+    """Save a new primary domain and compare it with the host address.
+
+    DEIZZEN resolves the name for a report, never changes a DNS record.
     """
     value = validate_domain(domain)
-    context.require_privileges()
+    context.require_privileges(Permission.SETTINGS_WRITE)
     context.migrate()
     previous = context.config.primary_domain or "(none)"
     write_setting(context.config, "primary_domain", value, path=path)
@@ -1506,10 +1852,53 @@ def domain_set(context: AppContext, domain: str, path: Path | None = None) -> st
         )
     address = primary_ip(context.runner)
     lines = [f"Primary domain set to {value}."]
-    if address.available:
-        lines.append(f"Local primary address is {address.value}; confirm the DNS A record matches.")
+    if address.available and address.value:
+        lines.append(f"Local primary address is {address.value}.")
+        result = check_domain(value, [address.value])
+        lines.append(result.summary())
+        if result.answer.value == "unresolved":
+            lines.append(
+                "The domain may take time to propagate. DEIZZEN does not change DNS; "
+                "check 'deizzen domain check' after creating the record."
+            )
     else:
         lines.append("Could not determine the local primary address; check DNS manually.")
+    return "\n".join(lines)
+
+
+def domain_check(context: AppContext) -> str:
+    """Resolve the configured domain and compare it with this host's address."""
+    domain = context.config.primary_domain
+    if not domain:
+        return "No primary domain configured; run 'deizzen domain set <name>' first."
+    address = primary_ip(context.runner)
+    expected = [address.value] if address.available and address.value else []
+    result = check_domain(domain, expected)
+    return result.summary()
+
+
+def port_report(context: AppContext) -> str:
+    """Report the ports DEIZZEN cares about, without stopping anything."""
+    wanted = {
+        "SSH": resolved_ssh_port(context)[0] or 22,
+        "SSH-WS relay": context.config.ssh_ws_port or 80,
+        "Xray Trojan": context.config.xray_trojan_port,
+        "Xray VLESS": context.config.xray_vless_port,
+        "Xray VMess": context.config.xray_vmess_port,
+    }
+    checks = check_ports(wanted.values())
+    lines = ["Port   Service        State"]
+    for (label, port), reading in zip(wanted.items(), checks, strict=True):
+        lines.append(f"{port:<6} {label:<14} {reading.summary().split(': ', 1)[1]}")
+    used = [check for check in checks if check.in_use]
+    lines.append("")
+    if used:
+        lines.append(
+            "Ports already listening are owned by an existing service. DEIZZEN did not "
+            "stop or change it."
+        )
+    else:
+        lines.append("No conflict was detected on these ports.")
     return "\n".join(lines)
 
 
@@ -1554,6 +1943,7 @@ def migration_status(context: AppContext) -> str:
 
 
 def migrate(context: AppContext) -> str:
+    context.require_privileges(Permission.MAINTENANCE_WRITE)
     report = context.database.migrate()
     if not report.changed:
         return f"Database already at schema version {report.version}; nothing to do."
@@ -1567,6 +1957,207 @@ def _expiry_or_raise(expiry: str, today: date | None = None) -> date | None:
     if value is not None and value <= reference:
         raise ValidationError("expiry date must be in the future")
     return value
+
+
+# --------------------------------------------------------------------------- #
+# Administrators and login
+# --------------------------------------------------------------------------- #
+
+
+def login(context: AppContext, username: str, password: str) -> Admin:
+    """Verify one administrator and start a short-lived session."""
+    return auth.login(context, username, password)
+
+
+def logout(context: AppContext) -> str:
+    auth.logout(context)
+    return "Logged out."
+
+
+def current_admin(context: AppContext) -> Admin | None:
+    return auth.current(context)
+
+
+def login_status(context: AppContext) -> str:
+    if not auth.configured(context):
+        return (
+            "No DEIZZEN administrator is configured. Host sudo access is the only gate. "
+            "Create the first one with 'deizzen admin add <name> --role owner'."
+        )
+    admin = current_admin(context)
+    if admin is None:
+        return "No active administrator session for this actor; run 'deizzen login'."
+    return f"Signed in as {admin.label()}; the session expires after {auth.SESSION_TTL}."
+
+
+def list_admins(context: AppContext) -> str:
+    context.migrate()
+    auth.require(context, Permission.DIAGNOSE)
+    connection = context.database.connect()
+    try:
+        admins = auth.AdminRepository(connection).list()
+    finally:
+        connection.close()
+    if not admins:
+        return "No DEIZZEN administrators configured."
+    lines = [f"{'ADMIN':<20}  {'ROLE':<10}  {'STATE':<9}  {'LAST LOGIN':<20}  CREATED"]
+    for admin in admins:
+        last = format_local(admin.last_login_at, context.config.tz) if admin.last_login_at else "-"
+        lines.append(
+            f"{admin.username:<20}  {admin.role.value:<10}  "
+            f"{'disabled' if admin.disabled else 'enabled':<9}  {last:<20}  "
+            f"{format_local(admin.created_at, context.config.tz)}"
+        )
+    return "\n".join(lines)
+
+
+def add_admin(context: AppContext, username: str, role: str, password: str) -> Admin:
+    """Create an administrator; the first one is the only bootstrap command."""
+    context.migrate()
+    context.require_privileges(Permission.ADMIN_MANAGE)
+    try:
+        parsed = Role(role)
+    except ValueError as exc:
+        raise ValidationError(
+            f"unknown role {role!r}; use owner, admin, operator or viewer"
+        ) from exc
+    connection = context.database.connect()
+    try:
+        repository = auth.AdminRepository(connection)
+        admin = repository.create(username, parsed, password, context.now)
+        AuditLog(connection, context.config.environment).record(
+            actor=context.actor,
+            action="admin.create",
+            target=username,
+            outcome="success",
+            detail=f"role={parsed.value}",
+            when=context.now,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    return admin
+
+
+def change_admin_password(context: AppContext, username: str, password: str) -> Admin:
+    context.migrate()
+    admin = current_admin(context)
+    if admin is None or admin.username != username:
+        context.require_privileges(Permission.ADMIN_MANAGE)
+    connection = context.database.connect()
+    try:
+        repository = auth.AdminRepository(connection)
+        updated = repository.set_password(username, password, context.now)
+        AuditLog(connection, context.config.environment).record(
+            actor=context.actor,
+            action="admin.password",
+            target=username,
+            outcome="success",
+            when=context.now,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    return updated
+
+
+def set_admin_role(context: AppContext, username: str, role: str) -> Admin:
+    context.migrate()
+    context.require_privileges(Permission.ADMIN_MANAGE)
+    try:
+        parsed = Role(role)
+    except ValueError as exc:
+        raise ValidationError(
+            f"unknown role {role!r}; use owner, admin, operator or viewer"
+        ) from exc
+    connection = context.database.connect()
+    try:
+        repository = auth.AdminRepository(connection)
+        target = repository.get(username)
+        if target is None:
+            raise AuthError(f"no administrator named {username!r}")
+        if target.role is Role.OWNER and parsed is not Role.OWNER:
+            owners = [
+                item
+                for item in repository.list()
+                if item.role is Role.OWNER and not item.disabled and item.username != username
+            ]
+            if not owners:
+                raise AuthError("the last enabled owner cannot be demoted")
+        updated = repository.set_role(username, parsed, context.now)
+        AuditLog(connection, context.config.environment).record(
+            actor=context.actor,
+            action="admin.role",
+            target=username,
+            outcome="success",
+            detail=f"{target.role.value} -> {parsed.value}",
+            when=context.now,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    return updated
+
+
+def set_admin_disabled(context: AppContext, username: str, disabled: bool) -> Admin:
+    context.migrate()
+    context.require_privileges(Permission.ADMIN_MANAGE)
+    connection = context.database.connect()
+    try:
+        repository = auth.AdminRepository(connection)
+        target = repository.get(username)
+        if target is None:
+            raise AuthError(f"no administrator named {username!r}")
+        if disabled and target.role is Role.OWNER:
+            owners = [
+                item
+                for item in repository.list()
+                if item.role is Role.OWNER and not item.disabled and item.username != username
+            ]
+            if not owners:
+                raise AuthError("the last enabled owner cannot be disabled")
+        updated = repository.set_disabled(username, disabled, context.now)
+        AuditLog(connection, context.config.environment).record(
+            actor=context.actor,
+            action="admin.disable" if disabled else "admin.enable",
+            target=username,
+            outcome="success",
+            when=context.now,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    return updated
+
+
+def remove_admin(context: AppContext, username: str) -> None:
+    context.migrate()
+    context.require_privileges(Permission.ADMIN_MANAGE)
+    connection = context.database.connect()
+    try:
+        repository = auth.AdminRepository(connection)
+        target = repository.get(username)
+        if target is None:
+            raise AuthError(f"no administrator named {username!r}")
+        if target.role is Role.OWNER:
+            owners = [
+                item
+                for item in repository.list()
+                if item.role is Role.OWNER and not item.disabled and item.username != username
+            ]
+            if not owners:
+                raise AuthError("the last enabled owner cannot be removed; add another owner first")
+        repository.delete(username)
+        AuditLog(connection, context.config.environment).record(
+            actor=context.actor,
+            action="admin.remove",
+            target=username,
+            outcome="success",
+            when=context.now,
+        )
+        connection.commit()
+    finally:
+        connection.close()
 
 
 def read_password_from_stdin() -> str:

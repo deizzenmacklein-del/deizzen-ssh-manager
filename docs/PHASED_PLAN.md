@@ -254,10 +254,11 @@ and recovery, obeyed disable/re-enable and interval changes, removed cleanly, an
 survived real reboots with the ledger, quota/expiry state and timer state intact
 (ORB-004, ORB-005).
 
-Still open: a scheduled health command, the installer with the domain prompt
-(ORB-010), backup/restore (ORB-011), administrator authentication (ORB-012), DNS
-verification (ORB-009), safe port changes (ORB-016), updates (ORB-018) and the
-optional integrations (ORB-017).
+Still open after Phase 6: the installer (ORB-010), backup/restore (ORB-011),
+administrator authentication (ORB-012), DNS verification (ORB-009), a scheduled
+health run (ORB-019), safe port changes (ORB-016), updates (ORB-018) and the
+optional integrations (ORB-017). Phase 7 implemented most of these; the register
+holds the current status.
 
 Exit criteria: automatic sampling runs on a timer and catches up a missed run
 (ORB-004); the timer fires after reboot and the reboot matrix passes on Ubuntu
@@ -266,12 +267,30 @@ disposable Ubuntu machines (ORB-010, ORB-011, ORB-018); permission checks are
 enforced in the backend, not only in the menu (ORB-012); the domain change
 reports whether the name actually resolves (ORB-009).
 
-### Phase 7 - Final verification
+### Phase 7 - Installer, backup, administrators and operational verification (delivered in part)
 
-Scope: full regression, Ubuntu compatibility on both booted targets, real-client
-tests, reboot and recovery matrix, security review, documentation review. The
-timer/reboot matrix (ORB-004/ORB-005) is complete; Xray under a booted unit and
-third-party clients remain.
+Scope delivered: `scripts/install.sh` + `deizzen.installer` for Ubuntu
+22.04/24.04 (preflight, directories, versioned venv, config, launcher, migration,
+verify, `--upgrade` with a database safety copy); checksummed backup/restore with
+manifest, safety copy, rollback and migration; migration 8 administrators with
+scrypt hashes, four roles, backend permission checks, eight-hour root-only
+sessions and audited login/logout; `deizzen health` and the `deizzen-health`
+service/timer pair; `domain check`, `ports check` and refusal of a listening
+inbound port; `deizzen xray verify` plus a real Xray restart/counter-continuity
+check.
+
+Evidence: install, login/role enforcement and backup restore ran on disposable
+Ubuntu 22.04.5 and 24.04.5 filesystems. Xray 26.11.9 was restarted between
+samples (6.2 KiB then 6.1 KiB, total 12.3 KiB, no negative/replayed bytes); a
+1 KiB quota removed the live client from the engine and configuration. The
+797-test suite, `ruff`, `mypy --strict` pass on Python 3.10 and 3.12.
+
+Still open: the health timer has not fired on a booted host (ORB-019); Xray
+under a booted systemd unit and a third-party client remain ORB-001/ORB-006;
+backup encryption/off-host copy and a clean-host disaster restore limit ORB-011;
+safe port changes (ORB-016), a real version-to-version update/rollback (ORB-018),
+welcome messages (ORB-008), the SSH-WebSocket relay (ORB-007), Nginx (ORB-014)
+and TLS (ORB-015) are not implemented.
 
 Exit criteria: every row of `REQUIREMENTS_MAP.md` and
 [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md) is either verified or

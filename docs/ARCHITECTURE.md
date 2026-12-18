@@ -125,6 +125,7 @@ SQLite in WAL mode, foreign keys enabled, one file per installation.
 | `xray_account_map` | Account id to one Xray `email` identity and inbound tag; no credential |
 | `xray_counters` | Last cumulative Xray counters per identity, plus the engine identity |
 | `maintenance_runs` | One row per manual or timer sample/expiry run: source, start, finish, outcome and detail |
+| `admins` | Local administrator name, role, scrypt hash, state and last login |
 | `schema_migrations` | Applied migration versions |
 
 Migrations are plain SQL with a version number and are applied in a
@@ -132,7 +133,7 @@ transaction, so `deizzen db migrate` is idempotent.
 
 ## Scheduled automation
 
-`scheduler.py` generates four units from the configuration rather than keeping
+`scheduler.py` generates six units from the configuration rather than keeping
 hand-edited copies:
 
 | Unit | Role |
@@ -141,11 +142,13 @@ hand-edited copies:
 | `deizzen-collector.timer` | calendar interval (15s to 1h), `Persistent=true` |
 | `deizzen-expiry.service` | oneshot: `deizzen expire --scheduled` |
 | `deizzen-expiry.timer` | daily at the host-local `maintenance_time`, `Persistent=true` |
+| `deizzen-health.service` | oneshot: `deizzen health --scheduled` |
+| `deizzen-health.timer` | daily at `maintenance_time`, `Persistent=true` |
 
 The service environment pins the config, state, log and secrets directories used
 at install time. `deizzen schedule install` writes the files atomically, runs
-`systemctl daemon-reload`, enables the two timers, and restores the previous
-files if any step fails. Removal stops and deletes only these four units.
+`systemctl daemon-reload`, enables the three timers, and restores the previous
+files if any step fails. Removal stops and deletes only these six units.
 
 `SamplingLock` takes a non-blocking `flock` under `<state_dir>/run` around every
 SSH+Xray sample, so a dashboard render and the timer cannot both read the same
@@ -162,6 +165,29 @@ only when the two files match; if localtime is missing, the zone is reported as
 unknown rather than taken from the name file, because libc then uses UTC. It
 prints both zones and warns when they differ; it never silently assumes the
 configured zone is the one the host clock uses.
+
+## Administrator authorization
+
+`auth.py` owns identities, roles and sessions. `AdminRepository` stores a salted
+scrypt hash, never a plaintext password. `Permission` is a closed set and
+`ROLE_PERMISSIONS` maps the four roles to it. Every mutating command calls
+`AppContext.require_privileges(permission)`, which checks the OS privilege first
+and then the backend role; the menu is not a security boundary. `SessionStore`
+writes an eight-hour root-only file keyed by the resolved OS actor; the file
+holds a random token and username, never the password. The timer path uses
+`--scheduled` as the trusted root-owned service identity. See
+[`ADMINISTRATORS.md`](ADMINISTRATORS.md).
+
+## Backup and restore
+
+`backup.py` creates a `0600` archive with a `manifest.json` and a SHA-256
+sidecar. The database is copied with SQLite's online backup API, so WAL contents
+are included. Verification checks the sidecar, every member checksum and the
+archived database's integrity and schema. Restore verifies first, writes a
+safety archive and rollback copies, replaces only the database, configuration,
+secrets and Xray configuration, migrates and quick-checks the database, and
+restores the old files on failure. It deliberately does not recreate Linux users
+or Xray clients. See [`BACKUP_RESTORE.md`](BACKUP_RESTORE.md).
 
 ## Status transitions
 
@@ -384,7 +410,7 @@ the build.
 | --- | --- |
 | Real Linux account lifecycle | Amazon Linux 2023 and a real Ubuntu 22.04.5 root filesystem, verified with `getent`, `chage --list`, `getent shadow` and a real SSH login |
 | Login-limit file and PAM-chain check | both Ubuntu releases plus the development machine, with real `sshd` logins; see "Login limits" above |
-| Ubuntu 22.04 / 24.04 | official Ubuntu base images (22.04.5, 24.04.5): full 734-test suite on their own Python, `deizzen diagnose`, account lifecycle and PAM enforcement. Booted QEMU guests with systemd PID 1 also ran the collector timer and expiry oneshot, `Persistent` catch-up, a recorded failure and recovery, disable/re-enable/interval/removal, and a real reboot that preserved the SSH ledger, quota/expiry state and timers. Xray under a booted unit remains unverified |
+| Ubuntu 22.04 / 24.04 | official Ubuntu base images (22.04.5, 24.04.5): full 797-test suite on their own Python, `deizzen diagnose`, account lifecycle and PAM enforcement. Booted QEMU guests with systemd PID 1 also ran the collector timer and expiry oneshot, `Persistent` catch-up, a recorded failure and recovery, disable/re-enable/interval/removal, and a real reboot that preserved the SSH ledger, quota/expiry state and timers. Xray under a booted unit remains unverified |
 | Per-account bandwidth and quota enforcement | a real Ubuntu 22.04.5 root filesystem with a real `sshd` and client: byte-exact attribution, an idempotent second sample, and a quota lock that removed the shell, locked the password, terminated the open sessions and refused the next login |
 | Xray integration | Xray 26.11.9 on the development host: validated setup for all three protocols, real clients, distinct StatsService counters, replay, engine restart, quota revocation, targeted session termination and the full lifecycle; see `docs/VERIFICATION.md` |
 | Client connection formats | proxy links exercised with an Xray client; no third-party app or SSH-WebSocket relay. See `docs/CLIENT_COMPATIBILITY.md` |

@@ -25,7 +25,7 @@ DEFAULT_LOG_DIR = Path("/var/log/deizzen")
 #: Root-only store for engine credentials. The database keeps the mapping to an
 #: engine identity, never the credential that authenticates with it.
 DEFAULT_SECRETS_DIR = Path("/etc/deizzen/secrets")
-#: Where the four DEIZZEN-owned systemd units are installed.
+#: Where the six DEIZZEN-owned systemd units are installed.
 DEFAULT_SYSTEMD_DIR = Path("/etc/systemd/system")
 #: DEIZZEN manages one marked block in this file. Other lines are preserved.
 DEFAULT_LIMITS_FILE = Path("/etc/security/limits.d/deizzen.conf")

@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from deizzen import commands, migrations, scheduler
+from deizzen.auth import AuthenticationRequired
 from deizzen.config import Config
 from deizzen.models import AccountStatus
 from deizzen.paths import Paths
@@ -611,3 +612,49 @@ def test_changing_the_interval_does_not_reactivate_disabled_sampling(
     assert fake_host.systemd_units[scheduler.COLLECTOR_TIMER] == "inactive"
     timer_text = (tmp_path / "systemd" / scheduler.COLLECTOR_TIMER).read_text(encoding="utf-8")
     assert "OnCalendar=*-*-* *:0/5:00" in timer_text
+
+
+def test_health_check_records_a_maintenance_run(context: commands.AppContext) -> None:
+    report, failed = commands.run_health_check(context)
+    assert "Summary:" in report
+    with context.database.session() as connection:
+        row = connection.execute(
+            "SELECT job, source, outcome, detail FROM maintenance_runs ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    assert row["job"] == "health"
+    assert row["source"] == "manual"
+    assert row["outcome"] == ("failed" if failed else "success")
+    assert "pass" in row["detail"]
+    assert "0 pass, 0 warn, 0 fail" not in row["detail"]
+
+
+def test_health_check_dry_run_records_nothing(context: commands.AppContext) -> None:
+    context.dry_run_override = True
+    report, _ = commands.run_health_check(context)
+    assert "Summary:" in report
+    with context.database.session() as connection:
+        count = connection.execute(
+            "SELECT COUNT(*) FROM maintenance_runs WHERE job = 'health'"
+        ).fetchone()[0]
+    assert count == 0
+
+
+def test_restore_reports_active_accounts_missing_from_the_linux_host(
+    context: commands.AppContext, fake_host: FakeHost
+) -> None:
+    commands.create_ssh_account(context, "restored", "secretpw", "30d")
+    created = commands.create_backup(context)
+    assert not isinstance(created, str)
+    fake_host.users.pop("restored")
+    result = commands.restore_backup(context, str(created.entry.path))
+    assert not isinstance(result, str)
+    assert any("without a Linux user" in note for note in result.notes)
+    assert "restored" in " ".join(result.notes)
+
+
+def test_database_migration_command_requires_a_session_once_configured(
+    context: commands.AppContext,
+) -> None:
+    commands.add_admin(context, "owner", "owner", "migration-password")
+    with pytest.raises(AuthenticationRequired):
+        commands.migrate(context)
