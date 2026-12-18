@@ -560,3 +560,113 @@ What to look for:
 On a host without root, `ss` cannot show other users' processes, so attribution
 is impossible: DEIZZEN then reports `usage unavailable ... requires root` instead
 of showing zero.
+
+## Phase 8 evidence (2026-12-18)
+
+### Environment
+
+* **Development host:** Amazon Linux 2023, kernel 6.18, Python 3.12.16 and
+  Python 3.10.22 (uv-managed).
+* **Real software used:** OpenSSH 9.9p1 (`sshd` and client), Nginx 1.30.7,
+  OpenSSL 3.5.8, `ss` from iproute2 6.10. Xray was **not** installed for this
+  run.
+* **Not available in this run:** a booted Ubuntu 22.04/24.04 guest, a
+  third-party HTTP Custom/Android client, and a production VPS. Phase 6's
+  booted-guest timer and reboot evidence remains the Ubuntu systemd evidence.
+
+### Relay, real SSH login and split accounting
+
+A real sshd listened on 2222 (direct) and 10022 (the relay target, loopback).
+The relay listened on 8080 with path `/`; a small loopback WebSocket-to-TCP
+bridge was used as the SSH `ProxyCommand`. No third-party application was
+involved.
+
+```bash
+deizzen relay status                 # configured, unit/socket state
+deizzen relay install                # writes deizzen-ssh-ws.service and starts it
+ssh -o ProxyCommand='<websocket bridge>' orbitwstest@127.0.0.1 'echo RELAY_SSH_OK'
+```
+
+Observed: `RELAY_SSH_OK` and `orbitwstest`; a normal `GET /` without the
+WebSocket upgrade was rejected with HTTP 400 and sshd was never contacted.
+The relay unit text uses `DynamicUser=yes`, `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`
+and `ProtectSystem=strict`; `User=root` is absent. `systemd-analyze verify`
+accepted the generated unit. It allows `AF_UNIX` as well as `AF_INET`/`AF_INET6`
+because Python's asyncio event loop creates an `AF_UNIX` self-pipe at startup.
+
+An account made a 1 MiB direct transfer and a 2 MiB transfer through the relay.
+A sample taken while both sessions were open stored:
+
+```
+ssh     3201 down / 1052065 up
+ssh-ws  3237 down / 2101793 up
+```
+
+A second sample added no duplicate bytes. This is the end-to-end proof for
+ORB-002; the remaining ORB-007 gap is the third-party client.
+
+A second run set the account quota to 1 MiB, transferred 3 MiB through the
+relay, and sampled. The account was locked, the relay session ended, the shell
+became `/usr/sbin/nologin`, and the next SSH-through-relay attempt was refused.
+The audit recorded the measured overshoot; enforcement was still at sample time,
+not byte-exact (ORB-003).
+
+### Nginx and TLS
+
+A real Nginx 1.30.7 was started with a temporary configuration that included
+the managed site. `deizzen nginx apply` wrote the site and a symlink; `nginx -t`
+accepted it and `nginx -T` showed the site was included.
+
+```
+GET /       -> HTTP/1.1 404 Not Found
+GET /orbit  -> HTTP/1.1 101 Switching Protocols
+```
+
+An SSH login through Nginx -> relay -> sshd returned
+`NGINX_RELAY_SSH_OK` and `orbitrelay`. A second run used a self-signed
+certificate on 9443: the managed site rendered `listen 9443 ssl`, `nginx -t` and
+`nginx -T` accepted and included it, a TLS client received `HTTP/1.1 101
+Switching Protocols` on `/orbit`, and an SSH login through TLS -> Nginx ->
+relay -> sshd returned `TLS_NGINX_RELAY_SSH_OK` / `orbitrelay`. The reload step
+inside the manager was answered by a simulated systemd runner; a live
+`systemctl reload nginx` on a booted host is still unverified (ORB-014).
+
+`deizzen tls status` used `openssl x509`, `openssl pkey` and `openssl verify` to
+report dates, subject/issuer, key match and chain. A certificate/key mismatch
+and an expired certificate are refused before the site is written. The
+self-signed run reported `29` days remaining and `key_matches True`. No ACME
+issuance or renewal is implemented (ORB-015).
+
+### Welcome banner
+
+A temporary `sshd_config` included a temporary `sshd_config.d/*.conf`. The
+manager wrote `Banner <managed file>`, `sshd -t` accepted the configuration and
+`sshd -T` reported the managed path. A real SSH login displayed the rendered
+message before the shell output; `welcome disable` removed the drop-in and
+`sshd -T` returned `banner none`. The message is static and pre-authentication;
+proxy clients do not display it (ORB-008).
+
+### Automated checks
+
+```bash
+ruff check .
+ruff format --check .
+mypy
+pytest
+```
+
+Result on 2026-12-18: lint, format and strict typing clean; `pytest` 840 passed
+on Python 3.12.16 and on Python 3.10.22. The same suite had passed on Python 3.10.12 and 3.12.3 in
+the Ubuntu 22.04.5/24.04.5 userspaces in Phase 7. No Phase 8 claim of a booted
+Ubuntu result is made.
+
+### What Phase 8 did not verify
+
+* A booted Ubuntu 22.04/24.04 Nginx unit, health timer or reboot after these
+  changes.
+* Xray under a booted systemd unit or a third-party proxy client.
+* A real HTTP Custom/HTTP Injector connection, so the quick field and both
+  payloads remain reference text in `docs/CLIENT_COMPATIBILITY.md`.
+* ACME issuance/renewal, encrypted archives, off-host backup copy, automatic
+  Linux-user/Xray-client reconstruction after a disaster, and a safe SSH port
+  change with a recovery session.

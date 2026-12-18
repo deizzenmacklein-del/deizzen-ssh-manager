@@ -5,9 +5,10 @@ This document answers one question for every connection format DEIZZEN prints:
 
 The rule is simple: generating a string is not proof that a client can connect
 with it. A format is only marked *tested* here when a real client was driven
-against a real server. Xray share links were exercised with a real Xray client;
-no third-party phone application was driven, and the SSH-WebSocket relay still
-does not exist. The relay and the HTTP Custom test are tracked as ORB-007 in
+against a real server. Xray share links were exercised with a real Xray client
+and the SSH-WebSocket relay was exercised with a real OpenSSH client through a
+small WebSocket bridge; no third-party phone application was driven. The relay
+is implemented; the HTTP Custom/Injector test is still tracked as ORB-007 in
 [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md).
 
 ## What DEIZZEN prints
@@ -36,8 +37,8 @@ credential is invented.
 | Format | Target client | Status | Evidence / limitation |
 | --- | --- | --- | --- |
 | `host:port@username:password` | HTTP Custom (Android) | **Documented format, not tested by DEIZZEN** | Independent setup guides (listed below) describe this exact field for HTTP Custom's SSH screen. The values DEIZZEN puts in it (host, port, username, password) were confirmed against a real SSH login; the app's own parsing path was not exercised. |
-| WebSocket payload with `[crlf]` | HTTP Custom (Android) | **Constructed, not tested** | The headers match published SSH-WS payload examples. It cannot work until the SSH-WebSocket relay exists and runs; the receipt marks it reference-only while the relay is inactive. |
-| `CONNECT host:port HTTP/1.1` + `Host: host:port` | Nginx / HTTP relay | **Constructed from the project specification, not tested** | No relay is implemented in this release, so no request can reach a server that accepts this form. |
+| WebSocket payload with `[crlf]` | HTTP Custom (Android) | **Relay-verified with OpenSSH, app not tested** | The relay accepts this upgrade on the configured path and forwards it to a dedicated sshd listener; a real OpenSSH client logged in through a WebSocket bridge. HTTP Custom itself was not driven, so the app row stays unverified. |
+| `CONNECT host:port HTTP/1.1` + `Host: host:port` | Nginx / HTTP relay | **Constructed from the project specification, not tested** | The managed Nginx site serves the WebSocket GET path, not this CONNECT form; no request was tested against a server that accepts CONNECT. |
 | Importable `.hc` profile | HTTP Custom | **Not offered** | No profile format has been verified. DEIZZEN does not generate one. |
 | Any format for HTTP Injector, Dark Tunnel or another client | Those clients | **Not verified** | No client was tested. No format is claimed for them. |
 | `vless://uuid@host:port?...` | Xray client | **Engine-verified** | A real Xray 26.11.9 client authenticated and fetched HTTPS through the generated inbound; the fields came from the actual engine configuration. No Android/desktop app was driven. |
@@ -83,24 +84,25 @@ not at the values.
 
 A real verification requires:
 
-1. an SSH-WebSocket relay that terminates the WebSocket request and forwards it
-   to the local sshd;
-2. a DEIZZEN account created against that relay;
+1. ~~an SSH-WebSocket relay that terminates the WebSocket request and forwards
+   it to the local sshd~~ (done; a real OpenSSH client passed through it);
+2. a DEIZZEN account created against that relay (done in the accounting test);
 3. a physical or emulated Android device with the named client installed;
 4. a successful login, a data transfer through the tunnel and a clean
-   disconnect;
+   disconnect in that client;
 5. the expiry and revocation steps repeated while the client is connected.
 
-Until all five are done, the receipt and this page keep saying *documented* or
-*not tested*. No README or dashboard text upgrades a format on the strength of
+Until the client steps are done, the receipt and this page keep saying
+*documented* or *not tested*. No README or dashboard text upgrades a format on the strength of
 the code that formats it.
 
 ## Related limits
 
 * The quick field includes the password. DEIZZEN shows it once, never stores it
   and does not print the field on a screen that does not know the password.
-* The SSH-WS port can be configured while the relay is absent. In that state the
-  receipt prints the port and payloads but explicitly says the relay is not
-  running, so the strings are not mistaken for a working configuration.
+* The SSH-WS port can be configured while the relay unit is absent. In that
+  state the receipt prints the port and payloads but explicitly says the relay
+  is not running, so the strings are not mistaken for a working configuration.
+  `relay install` is an explicit administrator action.
 * A registered account is not proof of a working connection; the dashboard
   counts authenticated sessions from `who`, not open TCP connections.

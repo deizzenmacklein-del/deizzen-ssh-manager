@@ -57,10 +57,26 @@ Restore:
 
 **What a restore does not do:** it does not delete or recreate Linux users, PAM
 limits, home directories, running Xray clients or proxy credentials already on
-the host. Restoring an older database can therefore leave host accounts that the
-database no longer knows about. Compare `getent passwd`, the account list and
-`deizzen diagnose` after a restore, and reconcile deliberately. A restore is a
-data recovery operation, not an OS snapshot.
+the host. It reports active SSH accounts whose Linux user is missing, but it
+cannot restore a password because DEIZZEN never stores one. Restoring an older
+database can therefore leave host accounts that the database no longer knows
+about. Compare `getent passwd`, the account list and `deizzen diagnose` after a
+restore, and reconcile deliberately. A restore is a data recovery operation, not
+an OS snapshot. A clean-host disaster rehearsal has not been performed.
+
+## Encryption and off-host copy
+
+The Phase 8 investigation considered three options: shelling out to `gpg`, using
+`openssl enc`, or adding a Python cryptography dependency. None was adopted in
+this change. `gpg` is not guaranteed on a minimal Ubuntu image, `openssl enc` is
+easy to misuse as an unauthenticated stream, and a new dependency would need a
+packaging and key-management decision. The recommended host policy is to encrypt
+the archive with `gpg --symmetric --cipher-algo AES256` (or `age`) before copying
+it to another machine, store the passphrase outside the VPS, and keep the
+backup directory `0700`. An encrypted archive must be decrypted to a temporary
+file before `deizzen backup verify`; DEIZZEN does not read an encrypted archive
+directly. No off-host destination is configured, so a backup on the same disk
+still does not survive a lost VPS.
 
 ## Known limits
 

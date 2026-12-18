@@ -120,6 +120,49 @@ MORE_ACTIONS_MENU: tuple[MenuOption, ...] = (
     MenuOption("9", "APPLICATION DIAGNOSTICS", "diagnostics", "Read-only health checks"),
     MenuOption("10", "VERSION INFORMATION", "version", "Version, runtime and updates"),
     MenuOption("11", "ADMINISTRATORS & PERMISSIONS", "more.admin", "Accounts, roles and sessions"),
+    MenuOption(
+        "12",
+        "SSH-WEBSOCKET RELAY",
+        "more.relay",
+        "Install, inspect and remove the WebSocket relay",
+    ),
+    MenuOption(
+        "13",
+        "NGINX & TLS",
+        "more.nginx",
+        "Managed reverse proxy and certificate state",
+    ),
+    BACK,
+)
+
+#: Nginx owns one marked site. The menu never edits an unrelated site.
+NGINX_MENU: tuple[MenuOption, ...] = (
+    MenuOption("1", "FRONT END STATUS", "nginx.status", "Site, include check and TLS"),
+    MenuOption("2", "APPLY / UPDATE SITE", "nginx.apply", "Validate, include-check and reload"),
+    MenuOption("3", "REMOVE MANAGED SITE", "nginx.remove", "Leave every other site untouched"),
+    MenuOption("4", "TLS CERTIFICATE STATUS", "nginx.tls", "Dates, key match and chain"),
+    BACK,
+)
+
+#: The SSH banner is static and pre-authentication. These actions change only
+#: the DEIZZEN-marked sshd drop-in, never /etc/motd or an unrelated site.
+WELCOME_MENU: tuple[MenuOption, ...] = (
+    MenuOption("1", "WELCOME STATUS", "welcome.status"),
+    MenuOption("2", "SET AND APPLY MESSAGE", "welcome.set"),
+    MenuOption("3", "PREVIEW MESSAGE", "welcome.preview"),
+    MenuOption("4", "DISABLE BANNER", "welcome.disable", "Keeps the saved message"),
+    MenuOption("5", "CLEAR SAVED MESSAGE", "welcome.clear"),
+    BACK,
+)
+
+#: The relay is one long-running unit, not a timer. It is installed separately
+#: from the collection and expiry timers so a failed relay cannot stop accounting.
+RELAY_MENU: tuple[MenuOption, ...] = (
+    MenuOption("1", "RELAY STATUS", "relay.status", "Unit, socket and target"),
+    MenuOption("2", "INSTALL / UPDATE RELAY", "relay.install", "Write and start the unit"),
+    MenuOption("3", "RESTART RELAY", "relay.restart", "Restart and verify the listener"),
+    MenuOption("4", "CHANGE PUBLIC PORT", "relay.port", "Rewrite, restart and verify the port"),
+    MenuOption("5", "REMOVE RELAY", "relay.remove", "Stop and remove the unit"),
     BACK,
 )
 

@@ -14,8 +14,36 @@
 # SSH port for receipts. When omitted the port is read from sshd_config.
 # ssh_port: 22
 
-# Public port of the SSH-WebSocket relay, once that phase exists.
+# Public port of the SSH-WebSocket relay. The relay itself listens here unless
+# ssh_ws_relay_port is set for an Nginx TLS front end.
 # ssh_ws_port: 80
+
+# Relay listener. Leave unset to listen on ssh_ws_port; set it when Nginx
+# terminates TLS and forwards to the relay on loopback.
+# ssh_ws_relay_port: 10080
+# ssh_ws_bind: 127.0.0.1
+
+# WebSocket path accepted by the relay (default "/", as used by HTTP Custom).
+# ssh_ws_path: /
+
+# Optional Nginx TLS front end. When enabled, the relay must bind loopback and
+# use a different local port; Nginx owns the public port and serves only the
+# configured WebSocket path. DEIZZEN does not obtain or renew certificates.
+# nginx_enabled: false
+# nginx_binary: /usr/sbin/nginx
+# nginx_config: /etc/nginx/nginx.conf
+# nginx_site_dir: /etc/nginx/sites-available
+# nginx_enabled_dir: /etc/nginx/sites-enabled
+# nginx_site_name: deizzen-orbit.conf
+# nginx_tls_cert: /etc/deizzen/tls/fullchain.pem
+# nginx_tls_key: /etc/deizzen/tls/privkey.pem
+
+# Static SSH login banner. It is stored here but is not written to sshd until
+# `deizzen welcome set` (or the menu) is run.
+# welcome_message: |
+#   DEIZZEN ORBIT
+#   Server: {server}
+#   Domain: {domain}
 
 # Local sshd port that the relay forwards to. When set, DEIZZEN separates
 # SSH-WebSocket bytes from direct SSH by the port sshd accepted the login on.

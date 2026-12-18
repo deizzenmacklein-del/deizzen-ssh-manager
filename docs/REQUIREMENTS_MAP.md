@@ -30,7 +30,7 @@ row names the check that was run.
 | Real host, verified independently | `getent passwd`, `getent shadow`, `chage --list` after every step; `/home/<user>` gone after delete |
 | Simulated | systemd unit states and the simulated host used by the test suite when a real host is not needed |
 | Booted QEMU guests | Ubuntu 22.04.5 and 24.04.5 ran systemd as PID 1: timers fired, a missed run was caught up, a failure was recorded, disable/re-enable/interval/removal worked, and both guests were rebooted with the SSH ledger, quota/expiry state and timers intact. Those guests had no Xray engine |
-| Ubuntu 22.04 / 24.04 LTS | **Tested** (22.04.5, 24.04.5 userspaces and booted QEMU guests): full 797-test suite on the distro Python, `deizzen diagnose`, account lifecycle, live PAM-enforced login, real bandwidth measurement, a live quota lock, systemd timers, `Persistent` catch-up, failure recovery and real reboots |
+| Ubuntu 22.04 / 24.04 LTS | **Tested** (22.04.5, 24.04.5 userspaces and booted QEMU guests): full 797-test suite at the time on the distro Python, `deizzen diagnose`, account lifecycle, live PAM-enforced login, real bandwidth measurement, a live quota lock, systemd timers, `Persistent` catch-up, failure recovery and real reboots |
 | Xray proxy integration | **Tested on the development host** with Xray 26.11.9: setup for all three protocols, real Xray clients, distinct StatsService counters, replay, engine restart, quota revocation and the full lifecycle. Not run on a booted Ubuntu host or with a third-party client |
 | Ubuntu 22.04 LTS specifically for bandwidth | **Tested**: the bandwidth and quota verification ran inside 22.04.5 with its own `iproute2` 5.15, whose `ss` output is the one the parser is tested against |
 | What is still not covered by the booted Ubuntu guests | Xray under a booted systemd unit, third-party VPN clients and the SSH-WebSocket relay; the timer and reboot checks ran without an Xray engine |
@@ -54,7 +54,7 @@ carried forward after the bandwidth phase are:
 | ID | Requirement | Status | Phase |
 | --- | --- | --- | --- |
 | ORB-001 | Trojan, VLESS and VMess per-account bandwidth accounting | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 |
-| ORB-002 | SSH-WS accounting separated from direct SSH | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 5 (relay test open) |
+| ORB-002 | SSH-WS accounting separated from direct SSH | `IMPLEMENTED AND VERIFIED` | 5 (relay added in 8) |
 | ORB-003 | Exact quota cutoff instead of sample-time enforcement | `PARTIALLY IMPLEMENTED` (overshoot measured) | 5 |
 | ORB-004 | Automatic bandwidth sampling | `IMPLEMENTED AND VERIFIED` | 6 |
 | ORB-005 | Reboot recovery of accounting, quotas and timers | `IMPLEMENTED AND VERIFIED` | 6 |
@@ -69,11 +69,11 @@ as ORB-008 and ORB-009.
 | Requirement | Status | Evidence / next step |
 | --- | --- | --- |
 | SSH management | `IMPLEMENTED AND VERIFIED` | Real Linux lifecycle on the sandbox host (table above) |
-| SSH-WS management | `NOT IMPLEMENTED` | No relay exists (ORB-007). The dashboard shows the row, the relay unit state and the configured port, and the screen states that lifecycle management is unavailable. Separate SSH-WS **accounting** is implemented for a dedicated `ssh_ws_listener_port` (ORB-002); the relay path is still unverified |
+| SSH-WS management | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `deizzen-ssh-ws.service` accepts one restricted WebSocket path and forwards to the dedicated sshd listener; a real OpenSSH login through the relay succeeded. A third-party HTTP Custom/HTTP Injector client was not driven (ORB-007); the account lifecycle remains the SSH lifecycle because SSH-WS shares the Linux account |
 | Trojan / VLESS / VMess management | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `proxy_provisioning.py` creates genuine Xray clients and manages their lifecycle; exercised against Xray 26.11.9 on the development host. A booted Ubuntu unit and a third-party client remain (ORB-006) |
 | Independent records per protocol | `IMPLEMENTED AND VERIFIED` | `accounts` is unique per `(protocol, username)`; `xray_account_map` maps one account to one engine identity; the same label can exist in different families |
 | Preferred default ports (22/80/443) | `IMPLEMENTED AND VERIFIED` | `protocols.port_for` + unit tests; SSH port is read from `sshd_config`, never assumed |
-| Detect listeners and avoid conflicts | `NOT IMPLEMENTED` | No port-conflict check exists; ORB-016 covers conflict detection and safe port changes |
+| Detect listeners and avoid conflicts | `PARTIALLY IMPLEMENTED` | `ports check` reports listeners, `xray setup` refuses a conflicting inbound, `relay set-port` checks and verifies the relay port; a safe SSH port change is still absent (ORB-016) |
 | Show a protocol as INACTIVE when not installed | `IMPLEMENTED AND VERIFIED` | `ProtocolStatus.state_label` distinguishes ACTIVE / INACTIVE / UNKNOWN; `tests/test_protocols.py` |
 | No automatic protocol installation | `IMPLEMENTED AND VERIFIED` | DEIZZEN runs no package manager at all |
 
@@ -89,7 +89,7 @@ as ORB-008 and ORB-009.
 | Panel 2 — CPU / RAM / STORAGE bars | `IMPLEMENTED AND VERIFIED` | `/proc/stat` sampling, `/proc/meminfo`, `shutil.disk_usage`; bars turn yellow at 75% and red at 90% |
 | Panel 2 — Active devices | `PARTIALLY IMPLEMENTED` | Real authenticated logins from `who`, plus Xray online session counts from the StatsService when `statsUserOnline` is enabled. This is a **session** count, not a physical device count. SSH-WS sessions are separated only with a dedicated listener (ORB-002); a shared source address cannot be safely disconnected (ORB-013) |
 | Panel 3 — Daily / monthly / lifetime traffic | `IMPLEMENTED AND VERIFIED` | Persistent ledger (`traffic.py`, migration 2) fed by interface counter samples; first sample is a baseline and counter resets contribute nothing (`tests/test_traffic.py`) |
-| Panel 3 — Per-account bandwidth | `IMPLEMENTED BUT NOT FULLY VERIFIED` for SSH, Xray and SSH-WS classification | SSH uses kernel per-connection counters; Trojan/VLESS/VMess use the Xray StatsService with a persistent baseline and engine-restart identity. A dedicated `ssh_ws_listener_port` separates SSH-WS rows; without it the bytes stay in the SSH row and the screen says so (ORB-002). The relay itself is ORB-007 |
+| Panel 3 — Per-account bandwidth | `IMPLEMENTED BUT NOT FULLY VERIFIED` for SSH, Xray and SSH-WS classification | SSH uses kernel per-connection counters; Trojan/VLESS/VMess use the Xray StatsService with a persistent baseline and engine-restart identity. A dedicated `ssh_ws_listener_port` separates SSH-WS rows; without it the bytes stay in the SSH row and the screen says so (ORB-002). The relay is implemented and the relay-to-sshd path was exercised in Phase 8 |
 | Panel 4 — Protocol & service status | `IMPLEMENTED AND VERIFIED` | systemd probe per protocol row; ACTIVE only when the unit runs, UNKNOWN when systemd cannot be asked; proxy ports are read from the managed inbound |
 | Never mark ACTIVE from a config file | `IMPLEMENTED AND VERIFIED` | `protocols.probe_protocols` only reads service state |
 
@@ -137,8 +137,8 @@ as ORB-008 and ORB-009.
 | --- | --- | --- |
 | Organised confirmation with account and connection blocks | `IMPLEMENTED AND VERIFIED` | `receipt.build_ssh_receipt` |
 | Quick connection string (`host:port@user:password`) | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `receipt.build_quick_connection`; the form is documented by published HTTP Custom guides, but no app connection was tested |
-| Nginx `CONNECT` payload | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `receipt.build_nginx_payload`, printed with a reference-only warning while the relay is absent |
-| HTTP Custom payload with the configured domain | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `build_http_custom_payload`, built from `payload_host`/`primary_domain`; relay absent |
+| Nginx `CONNECT` payload | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `receipt.build_nginx_payload`; the relay and Nginx path now work with a real SSH client, but the `CONNECT` form itself and HTTP Custom were not tested |
+| HTTP Custom payload with the configured domain | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `build_http_custom_payload`, built from `payload_host`/`primary_domain`; the relay path accepts it, but no HTTP Custom app was tested |
 | Separate SSH and SSH-WS ports | `IMPLEMENTED AND VERIFIED` | SSH port from `sshd_config`/config, relay port from `ssh_ws_port`; the receipt names the transport it used |
 | Compatibility matrix | `IMPLEMENTED AND VERIFIED` | `docs/CLIENT_COMPATIBILITY.md`; it marks every unverified row as such. The relay and real-client test are ORB-007 |
 | Copy-ready output | `IMPLEMENTED AND VERIFIED` | Each field/payload is printed on its own line; the password appears once and is never stored |
@@ -166,7 +166,7 @@ as ORB-008 and ORB-009.
 | Per-account quota stored and shown | `IMPLEMENTED AND VERIFIED` | `accounts.quota_bytes`, bandwidth screen |
 | Per-account usage attribution (SSH) | `IMPLEMENTED AND VERIFIED` | `usage.py`: `ss` `tcp_info` counters attributed via the sshd session uid; byte-exact on a real host, two accounts never mixed, replay and 4-tuple reuse handled (`tests/test_usage.py`) |
 | Per-account usage attribution (Trojan/VLESS/VMess) | `IMPLEMENTED BUT NOT FULLY VERIFIED` | Xray StatsService per engine identity, cumulative baselines, replay and restart handling, protocol-separated daily ledger; real Xray 26.11.9 evidence. Ubuntu booted and third-party client checks remain (ORB-001) |
-| Per-account usage attribution (SSH-WS) | `IMPLEMENTED BUT NOT FULLY VERIFIED` | ORB-002. The local port sshd accepted the login on classifies `ssh` vs `ssh-ws` when a dedicated listener is configured; migration 6 stores the transport in the ledger. A real two-listener run produced separate rows with no double count. The relay path is still unverified |
+| Per-account usage attribution (SSH-WS) | `IMPLEMENTED AND VERIFIED` | ORB-002. The local port sshd accepted the login on classifies `ssh` vs `ssh-ws` when a dedicated listener is configured; migration 6 stores the transport in the ledger. Phase 8 produced separate `ssh 3201/1052065` and `ssh-ws 3237/2101793` rows through a real relay, with no double count |
 | Daily / monthly / lifetime per account | `IMPLEMENTED AND VERIFIED` | `usage_daily` ledger with the configured timezone; `tests/test_usage.py` covers the day and month boundaries |
 | Proxy session monitoring and forced disconnect | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `proxy_sessions.py` reads the StatsService online map and closes one identity's established TCP sockets with a shared-address guard. Real-engine evidence: VLESS socket closed while VMess stayed up; a quota-suspended VMess lost its socket. A shared address is refused (ORB-013) |
 | Per-account proxy connection limit | `NOT IMPLEMENTED` | Xray exposes online counts but no per-account simultaneous-connection enforcement in the selected API; DEIZZEN refuses to store a limit it cannot enforce (ORB-013) |
@@ -182,7 +182,7 @@ as ORB-008 and ORB-009.
 | Grouped submenu instead of a long list | `IMPLEMENTED AND VERIFIED` | `navigation.MORE_ACTIONS_MENU`, `InteractiveMenu.show_more_actions` |
 | Change Server Domain (validate, confirm, apply, audit) | `IMPLEMENTED AND VERIFIED` | `commands.domain_set` + audit event; the confirmation step is in the menu |
 | DNS checked after a domain change | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `domain set` resolves the new name and `domain check` compares it with the host address; match, mismatch and unresolved are distinct. No public DNS record was changed, so real propagation is not proven |
-| Welcome message, server/protocol/port configuration | `PARTIALLY IMPLEMENTED` | ORB-008, Phase 5. Status screens with real data; editing is not implemented |
+| Welcome message, server/protocol/port configuration | `IMPLEMENTED BUT NOT FULLY VERIFIED` | ORB-008. `welcome set/preview/disable/clear` manages a marked `sshd_config.d` banner; it was applied, validated with `sshd -t/-T`, displayed on a real SSH login and removed. Proxy clients do not display it |
 | Scheduled maintenance and expiry scheduler | `IMPLEMENTED AND VERIFIED` | `deizzen schedule install` writes and enables the collector, expiry and health timers; the sweep is idempotent and each run is recorded. On booted Ubuntu 22.04.5/24.04.5 the collector fired on schedule and caught up a missed run; the collector and expiry timers were active after a real reboot, and the expiry oneshot produced a timer-source sweep. The health timer is new and has not fired on a booted host (ORB-019) |
 | System / audit logs | `IMPLEMENTED AND VERIFIED` | Recent audit events and operations, plus the log file paths |
 | Database management | `IMPLEMENTED AND VERIFIED` | Path, size, schema version, integrity, migration state |
@@ -196,7 +196,7 @@ as ORB-008 and ORB-009.
 | --- | --- | --- |
 | Installer for Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` | `scripts/install.sh` + `deizzen.installer`; end-to-end on Ubuntu 22.04.5 and 24.04.5 base filesystems, preflight refuses 26.04/other releases, the tree verifies, and `--upgrade` keeps data |
 | Domain prompt during installation | `IMPLEMENTED AND VERIFIED` | `--domain` is validated by the installer and written once; an existing configuration is preserved. The installer warns when no domain was supplied |
-| Protocol installation, port-conflict checks | `PARTIALLY IMPLEMENTED` | DEIZZEN still never installs Xray/Nginx/relay; `ports check`, the protocol screen and `xray setup` detect a listening port and refuse a conflicting inbound. A safe SSH/relay port *change* workflow is not implemented (ORB-016) |
+| Protocol installation, port-conflict checks | `PARTIALLY IMPLEMENTED` | DEIZZEN still never installs Xray/Nginx/relay; `ports check`, the protocol screen and `xray setup` detect a listening port and refuse a conflicting inbound. `relay set-port` changes the relay port with unit/config rollback; a safe SSH port change is still absent (ORB-016) |
 
 ## §13 Automated daily management
 
@@ -245,16 +245,16 @@ as ORB-008 and ORB-009.
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 → 431 → 563 → 616 → 660 → 724 → 734 (Phase 6) → 797 (Phase 7); every previous assertion kept except ones whose specified behaviour changed (six timers instead of four, schema 8) |
-| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | 797-test suite run on 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5) and 3.12.16 (development host) |
+| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 → 431 → 563 → 616 → 660 → 724 → 734 (Phase 6) → 797 (Phase 7) → 840 (Phase 8); every previous assertion kept except ones whose specified behaviour changed (six timers instead of four, schema 8) |
+| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | 840-test suite on 3.10.22 and 3.12.16 (development host); the 797-test Phase 7 suite also passed on 3.10.12 (Ubuntu 22.04.5) and 3.12.3 (Ubuntu 24.04.5). Phase 8 added relay/nginx/welcome tests; no new Ubuntu userspace run was made |
 | Lint, format, strict typing | `IMPLEMENTED AND VERIFIED` | `ruff check`, `ruff format --check`, `mypy --strict` |
 | SSH lifecycle on a real host | `IMPLEMENTED AND VERIFIED` | See the verification record |
-| Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED`: the 797-test suite, lint, format and strict typing pass in both official base images; booted QEMU guests with systemd 249/255 ran the collector timer and expiry service, `Persistent` catch-up, failure recovery and real reboots. Xray under a booted systemd unit remains ORB-001/ORB-006 |
+| Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` through Phase 7: the 797-test suite at the time, lint, format and strict typing passed in both official base images; booted QEMU guests with systemd 249/255 ran the collector timer and expiry service, `Persistent` catch-up, failure recovery and real reboots. Phase 8 did not boot a new Ubuntu guest; Xray under a booted systemd unit remains ORB-001/ORB-006 |
 | Dashboard rendering tests | `IMPLEMENTED AND VERIFIED` | `tests/test_dashboard.py`, `tests/test_console.py` |
 | Login-limit file tests | `IMPLEMENTED AND VERIFIED` | `tests/test_login_limits.py`: PAM chain, atomic write, malformed block, external conflict, dry run, permissions |
 | Receipt/connection-format tests | `IMPLEMENTED AND VERIFIED` | `tests/test_dashboard.py`: quick field, both payloads, inactive relay warning, IPv6 bracket |
 | Connection-limit enforcement tests | `IMPLEMENTED AND VERIFIED` | Provisioning rollback, DB restore, host/record comparison and PAM include styles tested; live enforcement proven with real SSH logins on Ubuntu 22.04.5, Ubuntu 24.04.5 and Amazon Linux 2023 |
-| Client compatibility tests | `PARTIALLY IMPLEMENTED` | Proxy links were exercised with a real Xray client; no third-party Android/desktop app and no SSH-WebSocket relay, so those rows stay documented-only in `docs/CLIENT_COMPATIBILITY.md` |
+| Client compatibility tests | `PARTIALLY IMPLEMENTED` | Proxy links were exercised with a real Xray client; the SSH-WS relay was exercised with an OpenSSH-over-WebSocket bridge. No third-party Android/desktop app was driven, so HTTP Custom/Injector rows stay documented-only in `docs/CLIENT_COMPATIBILITY.md` |
 | Traffic accounting tests | `IMPLEMENTED AND VERIFIED` | `tests/test_traffic.py` |
 | Scheduled automation tests | `IMPLEMENTED AND VERIFIED` | `tests/test_scheduler.py`: interval/calendar generation, unit text, install/rollback/removal, status, sampling lock, run records, interrupted-run recovery and pruning; `tests/test_commands.py` exercises enable/disable/interval; `tests/test_diagnostics.py` checks the schedule health |
 | Session tests | `IMPLEMENTED AND VERIFIED` | `tests/test_sessions.py` |
@@ -284,10 +284,34 @@ as ORB-008 and ORB-009.
 | 1 — Foundation and corrections | `IMPLEMENTED AND VERIFIED` |
 | 2 — SSH account experience | `IMPLEMENTED BUT NOT FULLY VERIFIED` — credentials, expiry, receipts, formats, paging and PAM limits are in place and a live blocked login is proven; a real client connection is still open (ORB-007) |
 | 3 — Measured bandwidth and quotas (owner numbering) | `IMPLEMENTED AND VERIFIED` for SSH; proxy accounting is ORB-001 and SSH-WS separation is ORB-002 |
-| 4 — Protocol integrations and proxy accounting | `IMPLEMENTED BUT NOT FULLY VERIFIED` — ORB-001 and ORB-006 are implemented and exercised on a real Xray engine; Xray on a booted Ubuntu host and third-party client checks remain. ORB-007, ORB-014 and ORB-015 are not implemented |
-| 5 — Connection experience and monitoring remainder | `PARTIALLY IMPLEMENTED` — ORB-002 accounting split and ORB-003 overshoot measurement are done, ORB-013 monitoring/disconnect is done; ORB-008 welcome messages and the relay/limits remain |
+| 4 — Protocol integrations and proxy accounting | `PARTIALLY IMPLEMENTED` — ORB-001 and ORB-006 are implemented and exercised on a real Xray engine; Xray on a booted Ubuntu host and third-party client checks remain. ORB-007 and ORB-014 are implemented and exercised with real SSH/Nginx; ORB-015 has inspection/deployment but no ACME issuance |
+| 5 — Connection experience and monitoring remainder | `PARTIALLY IMPLEMENTED` — ORB-002 accounting split and ORB-003 overshoot measurement are done, ORB-013 monitoring/disconnect is done, ORB-008 welcome banner is implemented and displayed on a real login; a third-party UI and per-account proxy limits remain |
 | 6 — Automation and administration | `PARTIALLY IMPLEMENTED` — ORB-004 and ORB-005 are verified on booted Ubuntu; ORB-010 (installer), ORB-011 (backup/restore), ORB-012 (administrators) and the health command/timer are implemented. The health timer has not fired on a booted host (ORB-019); ORB-016 safe port changes, ORB-017 and ORB-018 remain open |
-| 7 — Installer, backup, administrators and operational verification | `IMPLEMENTED BUT NOT FULLY VERIFIED` — installer ran on Ubuntu 22.04.5/24.04.5 filesystems, backup restore round-tripped, roles were enforced, and Xray was verified against a real engine including a restart. Booted systemd Xray, third-party clients, the relay and Nginx/TLS remain |
+| 7 — Installer, backup, administrators and operational verification | `PARTIALLY IMPLEMENTED` — installer, backup restore, roles and a real Xray engine/restart are implemented. Booted systemd Xray, third-party clients, encrypted/off-host backups and safe SSH port changes remain |
+| 8 — Relay, Nginx/TLS and welcome banner | `IMPLEMENTED BUT NOT FULLY VERIFIED` — real relay login and split accounting, real Nginx path/404/include tests, TLS inspection/deployment and a real SSH banner. A live systemd/Ubuntu host, third-party HTTP Custom client, ACME issuance and an encrypted/off-host backup remain |
+
+## What Phase 8 delivered in this change
+
+1. **SSH-WebSocket relay.** `deizzen-ssh-ws.service` runs as a dynamic user with
+   only `CAP_NET_BIND_SERVICE`, accepts one configured path, validates the
+   WebSocket handshake, refuses every other request before contacting sshd and
+   forwards binary frames to the dedicated loopback listener. `relay
+   status/install/restart/set-port/remove` and a relay submenu manage it.
+2. **Nginx and TLS.** One marked site, `nginx -t` validation, `nginx -T` include
+   verification, path-only proxy with a 404 catch-all, rollback and reload.
+   Certificate dates, key match, chain and expiry are read with `openssl`; an
+   expired or mismatched certificate is refused before a site is written.
+   `deizzen nginx` and `deizzen tls` expose the state.
+3. **Welcome banner.** A saved message with `{server}`/`{domain}`, preview,
+   apply, disable and clear. Apply writes one marked `sshd_config.d` drop-in,
+   validates with `sshd -t`, proves the effective banner with `sshd -T`, reloads
+   the SSH service when present and rolls back on failure. Proxy clients are
+   documented as unable to show it.
+4. **Verification.** 840 tests; real relay -> sshd login; direct 1 MiB vs
+   WebSocket 2 MiB rows (`ssh 3201/1052065`, `ssh-ws 3237/2101793`); real Nginx
+   `/` 404 and `/orbit` 101 plus SSH through Nginx -> relay -> sshd; real banner
+   on login. A quota lock through the relay also ended the session and refused
+   the next login.
 
 ## What Phase 7 delivered in this change
 
@@ -315,7 +339,7 @@ as ORB-008 and ORB-009.
    `xray run -test`, managed inbounds, real listeners and the StatsService. A
    real Xray 26.11.9 restart between samples counted 6.2 KiB then 6.1 KiB with no
    negative delta or replayed bytes; quota suspension removed the live client.
-7. **Verification.** 797 tests; installer, login/role enforcement and backup
+7. **Verification.** 840 tests; installer, login/role enforcement and backup
    restore exercised on disposable Ubuntu 22.04.5 and 24.04.5 filesystems; Xray
    verification and restart evidence in `VERIFICATION.md`.
 

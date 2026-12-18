@@ -43,11 +43,15 @@ provisioning.py   proxy_provisioning.py   screens.py + reports.py
       |                 |                        read-only screens/aggregates
 ssh_manager.py    xray.py (config, API, credential store)
       |                 |
-login_limits.py   accounts.py + audit.py + database.py
+login_limits.py   relay.py / nginx.py / welcome.py (managed host units)
       |                 |
+accounts.py + audit.py + database.py
+      |
 run.py (argv)     filesystem (atomic) + SQLite (WAL, foreign keys, migrations)
       |
 Linux host: useradd, usermod, chage, chpasswd, userdel
+sshd: dedicated listener, banner drop-in
+Nginx: one managed site, validated before reload
 Xray engine: configuration, loopback HandlerService/StatsService
 ```
 
@@ -95,6 +99,9 @@ result instead of a guessed value:
 | `proxy_usage.py` | Xray counter deltas, engine-restart handling and per-protocol ledger |
 | `proxy_sessions.py` | Xray online map, session counts/addresses, shared-address guard and `ss -K` termination |
 | `login_limits.py` | PAM `maxlogins` detection and the managed limits file block |
+| `relay.py` | Restricted SSH-WebSocket listener, framing, unit generation and its install/restart/port lifecycle |
+| `nginx.py` | One managed Nginx site, `nginx -t`/`-T` validation, TLS inspection and rollback |
+| `welcome.py` | Managed SSH banner file/drop-in, `sshd -t`/`-T` validation and reload |
 | `expiry.py` | Timezone-aware expiry sweep |
 | `scheduler.py` | Systemd unit generation, timer installation, the sampling `flock` and `maintenance_runs` history |
 | `receipt.py` | Account receipts, quick connection field and payloads |
@@ -315,14 +322,18 @@ so no hand-edited PAM file was involved.
 /opt/deizzen/                  application and virtual environment
 /etc/deizzen/deizzen.yaml      configuration (0600)
 /etc/deizzen/secrets/          root-only proxy credentials (0700; files 0600)
+/etc/deizzen/welcome.txt       managed SSH banner (0644, pre-auth text)
+/etc/ssh/sshd_config.d/deizzen-welcome.conf  marked banner drop-in
+/etc/nginx/sites-available/deizzen-orbit.conf  managed site; symlink in sites-enabled
 /etc/security/limits.d/deizzen.conf  marked login-limit block (0644)
 /var/lib/deizzen/database/     SQLite database
 /var/log/deizzen/              application.log, audit.log (JSON lines)
 /usr/local/bin/deizzen         launcher (scripts/deizzen-launcher.sh)
 ```
 
-The installer itself is not part of this phase; `scripts/deizzen-launcher.sh` is
-the launcher it will install.
+`scripts/install.sh` and `deizzen.installer` install this layout. The optional
+`deizzen-ssh-ws.service` is a separate unit installed by `deizzen relay install`;
+Nginx configuration is optional and only written by `deizzen nginx apply`.
 
 ## Dashboard, protocols and measurement
 
@@ -410,11 +421,11 @@ the build.
 | --- | --- |
 | Real Linux account lifecycle | Amazon Linux 2023 and a real Ubuntu 22.04.5 root filesystem, verified with `getent`, `chage --list`, `getent shadow` and a real SSH login |
 | Login-limit file and PAM-chain check | both Ubuntu releases plus the development machine, with real `sshd` logins; see "Login limits" above |
-| Ubuntu 22.04 / 24.04 | official Ubuntu base images (22.04.5, 24.04.5): full 797-test suite on their own Python, `deizzen diagnose`, account lifecycle and PAM enforcement. Booted QEMU guests with systemd PID 1 also ran the collector timer and expiry oneshot, `Persistent` catch-up, a recorded failure and recovery, disable/re-enable/interval/removal, and a real reboot that preserved the SSH ledger, quota/expiry state and timers. Xray under a booted unit remains unverified |
+| Ubuntu 22.04 / 24.04 | official Ubuntu base images (22.04.5, 24.04.5): full test suite on their own Python (797 tests at the time; 840 now), `deizzen diagnose`, account lifecycle and PAM enforcement. Booted QEMU guests with systemd PID 1 also ran the collector timer and expiry oneshot, `Persistent` catch-up, a recorded failure and recovery, disable/re-enable/interval/removal, and a real reboot that preserved the SSH ledger, quota/expiry state and timers. Xray under a booted unit remains unverified |
 | Per-account bandwidth and quota enforcement | a real Ubuntu 22.04.5 root filesystem with a real `sshd` and client: byte-exact attribution, an idempotent second sample, and a quota lock that removed the shell, locked the password, terminated the open sessions and refused the next login |
 | Xray integration | Xray 26.11.9 on the development host: validated setup for all three protocols, real clients, distinct StatsService counters, replay, engine restart, quota revocation, targeted session termination and the full lifecycle; see `docs/VERIFICATION.md` |
-| Client connection formats | proxy links exercised with an Xray client; no third-party app or SSH-WebSocket relay. See `docs/CLIENT_COMPATIBILITY.md` |
-| Unit, integration and rendering tests | `pytest`, on Python 3.10 and 3.12 |
+| Client connection formats | proxy links exercised with an Xray client; the SSH-WebSocket relay exercised with a real OpenSSH client; no third-party HTTP Custom app. See `docs/CLIENT_COMPATIBILITY.md` |
+| Unit, integration and rendering tests | `pytest` (840 tests), on Python 3.10 and 3.12 |
 | Lint, format, strict typing | `ruff check`, `ruff format --check`, `mypy` |
 
 ## Adding another protocol

@@ -34,7 +34,7 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | Account engagement summary from stored records | implemented and verified |
 | `deizzen diagnose` health checks | implemented and verified |
 | Primary domain stored once and reused on receipts | implemented and verified |
-| HTTP Custom payload generation | implemented; values verified against a real login, but the relay and client path are not tested (ORB-007) |
+| HTTP Custom payload generation | implemented; values verified against a real login, and the relay path works with a real SSH client, but no HTTP Custom app was driven (ORB-007) |
 | Tests, lint, type check, CI on Python 3.10 and 3.12 | implemented and verified |
 | Ubuntu 22.04 / 24.04 compatibility | verified in official 22.04.5 and 24.04.5 base images and in booted QEMU guests with systemd PID 1: services, timers and real reboots (ORB-004/ORB-005) |
 
@@ -49,8 +49,8 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | PAM `maxlogins` connection limits, stored and enforced at login | implemented and verified, including real blocked logins on Ubuntu 22.04.5, Ubuntu 24.04.5 and Amazon Linux 2023 (limit, boundary and removal) |
 | Limit change action with host/record comparison | implemented and verified |
 | Quick connection field (`host:port@user:password`) | implemented; format documented, **no real client test** (ORB-007) |
-| Nginx `CONNECT` payload | implemented; **relay absent, not tested** (ORB-007) |
-| HTTP Custom WebSocket payload | implemented; **relay absent, not tested** (ORB-007) |
+| Nginx `CONNECT` payload | implemented; the WebSocket GET path is relay-verified, but the CONNECT form itself is not tested (ORB-007) |
+| HTTP Custom WebSocket payload | implemented; relay path verified with OpenSSH, app not tested (ORB-007) |
 | Client compatibility matrix | implemented as `docs/CLIENT_COMPATIBILITY.md`; it states what is unverified |
 | Ubuntu 22.04 / 24.04 for the above | verified in the official 22.04.5 and 24.04.5 base images and in booted QEMU guests with systemd; the HTTP Custom client path remains ORB-007 |
 
@@ -70,7 +70,7 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | Usage history kept across a reset and an account deletion | implemented and verified |
 | Dashboard figures for measured / near-quota / over-quota accounts | implemented and verified |
 | Trojan, VLESS, VMess per-account usage | implemented and exercised on a real Xray engine (ORB-001): per-identity StatsService counters, replay and restart handling, quota revocation. Booted Ubuntu and third-party clients remain |
-| SSH-WS counted separately from SSH | implemented for a dedicated `ssh_ws_listener_port`; a real two-listener run produced separate rows, but the relay path is unverified - ORB-002 |
+| SSH-WS counted separately from SSH | implemented and verified with a real relay: 1 MiB direct and 2 MiB WebSocket produced separate `ssh` and `ssh-ws` rows - ORB-002 |
 | Exact quota cutoff | not implemented - ORB-003: enforcement is at sample time; a controlled 1-second run measured about 1.008 MiB overshoot at ~1 MiB/s |
 | Proxy session counts and forced disconnect | implemented and exercised on a real Xray engine; a unique source address is targeted, a shared address is refused - ORB-013 (per-account limits still unsupported) |
 | Automatic sampling | implemented and verified on booted Ubuntu 22.04.5/24.04.5 - ORB-004 |
@@ -86,12 +86,12 @@ view by phase.
 | --- | --- | --- |
 | ORB-006 | Xray managed configuration, staged activation and Trojan/VLESS/VMess accounts | 4 (implemented, Ubuntu/client recheck in 7) |
 | ORB-001 | Proxy per-account bandwidth accounting and quota enforcement | 4 (implemented, Ubuntu/client recheck in 7) |
-| ORB-007 | SSH-over-WebSocket relay and real-client payload verification | 4 |
-| ORB-014 | Nginx integration and safe reload | 4 |
-| ORB-015 | TLS certificate lifecycle | 4 |
-| ORB-002 | SSH-WS separate accounting | 5, implemented for a dedicated listener; relay test open |
+| ORB-007 | SSH-over-WebSocket relay and real-client payload verification | 4, implemented in 8; third-party client open |
+| ORB-014 | Nginx integration and safe reload | 4, implemented and exercised with real Nginx; live reload open |
+| ORB-015 | TLS certificate lifecycle | 4, inspection/deployment implemented; ACME open |
+| ORB-002 | SSH-WS separate accounting | 5, implemented and verified through the Phase 8 relay |
 | ORB-003 | Exact quota cutoff investigation and measurement | 5, measured; still partial |
-| ORB-008 | Welcome message management | 5 |
+| ORB-008 | Welcome message management | 5, implemented and displayed on a real SSH login |
 | ORB-013 | Proxy session monitoring, forced disconnect and connection limits | 5, partial: monitoring/disconnect done, limits unsupported |
 | ORB-004 | Automatic sampling timer | 6, implemented and verified on booted Ubuntu 22.04.5/24.04.5 |
 | ORB-005 | Reboot recovery verification | 6, implemented and verified with real reboots on both targets |
@@ -99,7 +99,7 @@ view by phase.
 | ORB-010 | Installer, OS preflight, dependency checks and the domain prompt | 6 |
 | ORB-011 | Backup and restore | 6 |
 | ORB-012 | Administrator authentication and permissions | 6 |
-| ORB-016 | Port conflict detection and safe port changes | 6 |
+| ORB-016 | Port conflict detection and safe port changes | 6, relay port change implemented; SSH port change open |
 | ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | 6, blocked on definition |
 | ORB-018 | Update management | 6 |
 | ORB-019 | Scheduled expiry and health runs | 6, expiry timer implemented; health run open |
@@ -114,7 +114,7 @@ gone; every open row above has an ID.
 | Traffic accounting source for the proxy protocols | Decided and implemented: the Xray StatsService, one stable engine `email` per account, cumulative counters with a persisted baseline and an engine-uptime identity (ORB-001) |
 | Quota enforcement | SSH: lock the account and end its sessions. Proxy: remove the engine client, then close the identity's established TCP sockets when its source address is unique; a shared address is refused and reported. Sampling means neither is a byte-exact cutoff (ORB-003) |
 | Xray version and StatsService surface | Exercised with Xray 26.11.9: `statsquery`, `statssys`, `adu`, `rmu`, `inbounduser`, `run -test`. The managed configuration remains version-pinned by the installed binary; older VMess options are not assumed |
-| SSH-WebSocket relay | The relay must be restricted, preserve an account mapping for attribution (ORB-002) and not become an open proxy. No implementation has been chosen |
+| SSH-WebSocket relay | Decided and implemented: one configured path, no client-supplied target, dynamic user with only `CAP_NET_BIND_SERVICE`, dedicated sshd listener for attribution (ORB-002/ORB-007) |
 | "DNS plugin" and "UMS" | Both are names without a defined protocol, authentication method or server component |
 | Shadowsocks and multi-server profiles | Not in the primary specification; scope and credential storage need confirmation |
 | Client connection formats | The format is documented, not guessed, but a real HTTP Custom test is still required before claiming compatibility (ORB-007); see `docs/CLIENT_COMPATIBILITY.md` |
@@ -212,8 +212,8 @@ protocol stayed up, and the full lifecycle with configuration rollback tests.
 
 Still open: booted Ubuntu with a systemd unit, a third-party client, termination
 of an established proxy connection, per-account proxy sessions and connection
-limits (ORB-013). The relay, Nginx and TLS items were not implemented; the
-phase is therefore delivered for proxy accounts, not fully closed.
+limits (ORB-013). The relay, Nginx and TLS items were delivered later in Phase 8;
+this phase is therefore delivered for proxy accounts, not fully closed.
 
 ### Phase 5 - Connection experience and monitoring remainder (delivered in part)
 
@@ -296,3 +296,42 @@ Exit criteria: every row of `REQUIREMENTS_MAP.md` and
 [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md) is either verified or
 explicitly out of scope, with the evidence recorded. No open row may be silently
 removed to make the phase look complete.
+
+## Phase 8 delivery
+
+| Feature | Status |
+| --- | --- |
+| Restricted SSH-WebSocket relay and systemd unit | implemented; real relay -> sshd login and split accounting verified |
+| Relay status/install/restart/set-port/remove and menu | implemented; port rollback covered by code/tests |
+| Managed Nginx site with `nginx -t`/`-T`, path-only proxy and rollback | implemented; real Nginx path/404/upgrade and SSH-through-Nginx verified |
+| TLS certificate dates, key match, chain and deployment checks | implemented; ACME issuance/renewal is external |
+| SSH welcome banner with preview/apply/disable/clear | implemented; real sshd login displayed it and disable restored `banner none` |
+| Third-party HTTP Custom/Android client | not tested (ORB-007) |
+| Booted Ubuntu systemd run of the relay/Nginx/health timer | not tested in Phase 8 (ORB-014/ORB-019) |
+
+## Release-readiness assessment (Phase 8)
+
+**Verdict: CONDITIONALLY READY — specific limitations remain.**
+
+The release is coherent and internally consistent: 840 tests pass on Python
+3.10.22 and 3.12.16, lint/format/strict typing are clean, the real relay and
+Nginx paths were exercised with real SSH, the banner was displayed on a real
+login, and the Phase 7 installer/backup/administrator evidence is unchanged.
+
+Conditions before a production release review:
+
+1. Run the installer, relay unit, Nginx reload and health timer on a **booted**
+   Ubuntu 22.04 and 24.04 host. Phase 8 used the development host for relay,
+   Nginx and banner checks; the earlier Ubuntu timer/reboot evidence remains
+   valid but does not cover these new units.
+2. Run `deizzen xray verify` and one proxy lifecycle on that booted host with a
+   systemd Xray unit. The real engine evidence is on the development host.
+3. Drive one real HTTP Custom/HTTP Injector client through the relay and mark
+   the client matrix rows from evidence, not documentation.
+4. Decide the certificate lifecycle: keep ACME external, or implement and test
+   issuance/renewal.
+5. Decide backup confidentiality: encrypt with `gpg`/`age` outside DEIZZEN, or
+   add an in-product encryption format and key-management design.
+6. For any host where byte-exact quotas are a contractual promise, replace
+   sample-time enforcement with a tested shaping mechanism; otherwise state the
+   sample-time guarantee in the customer terms.

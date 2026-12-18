@@ -48,11 +48,19 @@ from .commands import (
     logout,
     migrate,
     migration_status,
+    nginx_apply,
+    nginx_remove,
+    nginx_status_text,
     port_report,
     prompt_password,
     read_password_from_stdin,
     recent_audit,
     recent_operations,
+    relay_install,
+    relay_remove,
+    relay_restart,
+    relay_set_port,
+    relay_status_text,
     remove_admin,
     renew_proxy_account,
     renew_ssh_account,
@@ -70,7 +78,13 @@ from .commands import (
     set_connection_limit,
     suspend_proxy_account,
     suspend_ssh_account,
+    tls_status_text,
     verify_backup,
+    welcome_clear,
+    welcome_disable,
+    welcome_preview,
+    welcome_set,
+    welcome_status_text,
     xray_setup,
     xray_status_text,
     xray_verify,
@@ -236,6 +250,53 @@ def build_parser() -> argparse.ArgumentParser:
 
     ports = subparsers.add_parser("ports", help="report listening ports without changing them")
     ports.add_argument("action", choices=["check"], nargs="?", default="check")
+
+    relay_parser = subparsers.add_parser(
+        "relay", help="inspect, install or remove the SSH-WebSocket relay"
+    )
+    relay_subparsers = relay_parser.add_subparsers(dest="action", required=True)
+    relay_subparsers.add_parser("status", help="show the relay unit and listening socket")
+    relay_subparsers.add_parser(
+        "install", help="write, enable and start the DEIZZEN-owned relay unit"
+    )
+    relay_subparsers.add_parser("restart", help="restart the relay and verify its listener")
+    relay_remove_parser = relay_subparsers.add_parser(
+        "remove", help="stop and remove the relay unit, keeping accounts and usage"
+    )
+    relay_remove_parser.add_argument("--yes", action="store_true", help="do not ask")
+    relay_port_parser = relay_subparsers.add_parser(
+        "set-port", help="change the public SSH-WS port with rollback"
+    )
+    relay_port_parser.add_argument("port", type=int)
+
+    welcome = subparsers.add_parser("welcome", help="manage the static SSH login banner")
+    welcome_subparsers = welcome.add_subparsers(dest="action", required=True)
+    welcome_subparsers.add_parser("status", help="show the configured and effective banner")
+    welcome_preview_parser = welcome_subparsers.add_parser(
+        "preview", help="render the saved message, or one supplied here"
+    )
+    _add_welcome_text_arguments(welcome_preview_parser)
+    welcome_set_parser = welcome_subparsers.add_parser(
+        "set", help="validate the banner, apply it to sshd and save the message"
+    )
+    _add_welcome_text_arguments(welcome_set_parser, required=True)
+    welcome_subparsers.add_parser("disable", help="remove the managed banner, keeping the message")
+    welcome_clear_parser = welcome_subparsers.add_parser(
+        "clear", help="remove the managed banner and forget the saved message"
+    )
+    welcome_clear_parser.add_argument("--yes", action="store_true", help="do not ask")
+
+    nginx = subparsers.add_parser("nginx", help="manage the optional Nginx TLS front end")
+    nginx_subparsers = nginx.add_subparsers(dest="action", required=True)
+    nginx_subparsers.add_parser("status", help="show the managed site, service and TLS state")
+    nginx_subparsers.add_parser(
+        "apply", help="write, validate, include-check and reload the managed site"
+    )
+    nginx_subparsers.add_parser("remove", help="remove the managed site and reload Nginx")
+
+    tls = subparsers.add_parser("tls", help="inspect the configured TLS certificate")
+    tls_subparsers = tls.add_subparsers(dest="action", required=True)
+    tls_subparsers.add_parser("status", help="show dates, key match and chain state")
 
     traffic_usage = subparsers.add_parser(
         "usage", help="per-account bandwidth usage, sampling and quotas"
@@ -627,6 +688,107 @@ def _dispatch_backup(args: argparse.Namespace, context: AppContext) -> int:
     return EXIT_ERROR
 
 
+def _add_welcome_text_arguments(parser: argparse.ArgumentParser, *, required: bool = False) -> None:
+    group = parser.add_mutually_exclusive_group(required=required)
+    group.add_argument("--text", help="welcome text; use {server} and {domain} placeholders")
+    group.add_argument(
+        "--file",
+        type=Path,
+        help="read the welcome text from a file (use '-' for standard input)",
+    )
+
+
+def _welcome_text(args: argparse.Namespace) -> str | None:
+    text = getattr(args, "text", None)
+    if text is not None:
+        return str(text)
+    source = getattr(args, "file", None)
+    if source is None:
+        return None
+    if str(source) == "-":
+        return sys.stdin.read()
+    try:
+        return Path(source).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValidationError(f"cannot read {source}: {exc}") from exc
+
+
+def _dispatch_nginx(args: argparse.Namespace, context: AppContext) -> int:
+    if args.action == "status":
+        print(nginx_status_text(context))
+        return EXIT_OK
+    if args.action == "apply":
+        print(nginx_apply(context))
+        print(nginx_status_text(context))
+        return EXIT_OK
+    if args.action == "remove":
+        print(nginx_remove(context))
+        return EXIT_OK
+    raise ValidationError(f"unknown nginx action {args.action!r}")
+
+
+def _dispatch_welcome(args: argparse.Namespace, context: AppContext) -> int:
+    if args.action == "status":
+        print(welcome_status_text(context))
+        return EXIT_OK
+    if args.action == "preview":
+        print(welcome_preview(context, _welcome_text(args)))
+        return EXIT_OK
+    if args.action == "set":
+        text = _welcome_text(args)
+        if text is None:  # pragma: no cover - argparse requires one
+            raise ValidationError("pass --text or --file")
+        print(welcome_set(context, text))
+        return EXIT_OK
+    if args.action == "disable":
+        print(welcome_disable(context))
+        return EXIT_OK
+    if args.action == "clear":
+        if not context.dry_run and not args.yes:
+            try:
+                answer = input("Remove the managed SSH banner and clear the saved message? [y/N] ")
+            except EOFError:
+                print("deizzen: no confirmation available; re-run with --yes", file=sys.stderr)
+                return EXIT_ERROR
+            if answer.strip().lower() not in {"y", "yes"}:
+                print("cancelled")
+                return EXIT_ERROR
+        print(welcome_clear(context))
+        return EXIT_OK
+    raise ValidationError(f"unknown welcome action {args.action!r}")
+
+
+def _dispatch_relay(args: argparse.Namespace, context: AppContext) -> int:
+    if args.action == "status":
+        print(relay_status_text(context))
+        return EXIT_OK
+    if args.action == "install":
+        print(relay_install(context))
+        return EXIT_OK
+    if args.action == "restart":
+        print(relay_restart(context))
+        return EXIT_OK
+    if args.action == "set-port":
+        print(relay_set_port(context, str(args.port)))
+        return EXIT_OK
+    if args.action == "remove":
+        if not context.dry_run and not args.yes:
+            try:
+                answer = input(
+                    "Stop and remove the DEIZZEN SSH-WebSocket relay? Accounts and "
+                    "usage records are kept. [y/N] "
+                )
+            except EOFError:
+                print("deizzen: no confirmation available; re-run with --yes", file=sys.stderr)
+                return EXIT_ERROR
+            if answer.strip().lower() not in {"y", "yes"}:
+                print("cancelled")
+                return EXIT_ERROR
+        print(relay_remove(context))
+        return EXIT_OK
+    raise ValidationError(f"unknown relay action {args.action!r}")
+
+
 def _dispatch(
     parser: argparse.ArgumentParser, args: argparse.Namespace, context: AppContext
 ) -> int:
@@ -650,6 +812,19 @@ def _dispatch(
         )
         print(report)
         return EXIT_FAILED_CHECKS if failed else EXIT_OK
+
+    if args.command == "relay":
+        return _dispatch_relay(args, context)
+
+    if args.command == "welcome":
+        return _dispatch_welcome(args, context)
+
+    if args.command == "nginx":
+        return _dispatch_nginx(args, context)
+
+    if args.command == "tls":
+        print(tls_status_text(context))
+        return EXIT_OK
 
     if args.command == "sessions":
         from .screens import sessions_screen

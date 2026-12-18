@@ -6,6 +6,7 @@ drift apart into two different implementations of the same action.
 
 from __future__ import annotations
 
+import contextlib
 import getpass
 import os
 import sys
@@ -14,7 +15,7 @@ from datetime import date, datetime, timedelta
 from functools import partial
 from pathlib import Path
 
-from . import auth, console, migrations, protocols, quotas, scheduler, usage
+from . import auth, console, migrations, nginx, protocols, quotas, relay, scheduler, usage, welcome
 from .accounts import XrayAccountMapRepository
 from .audit import AuditLog, OperationLog
 from .auth import Admin, AuthError, Permission, Role
@@ -1831,6 +1832,113 @@ def backup_entry(context: AppContext, selector: str | None = None) -> BackupEntr
     return manager.entry(manager.resolve(selector))
 
 
+def welcome_manager(context: AppContext) -> welcome.WelcomeManager:
+    return welcome.WelcomeManager(
+        context.config,
+        context.runner,
+        dry_run=context.dry_run,
+    )
+
+
+def welcome_status_text(context: AppContext) -> str:
+    status = welcome_manager(context).status()
+    lines = ["SSH WELCOME BANNER"]
+    configured = "yes" if status.configured else "no (set one with 'deizzen welcome set')"
+    lines.append(f"Configured : {configured}")
+    lines.append(f"Drop-in    : {status.drop_in_present and 'present' or 'absent'}")
+    lines.append(f"Banner file: {status.banner_present and 'present' or 'absent'}")
+    lines.append(f"Effective  : {status.effective_banner or 'not reported'}")
+    if status.active:
+        lines.append("State      : ACTIVE for SSH logins")
+    elif status.detail:
+        lines.append(f"State      : UNKNOWN ({status.detail})")
+    else:
+        lines.append("State      : INACTIVE")
+    lines.append(
+        "Scope      : SSH logins only. VLESS, VMess and Trojan clients do not display "
+        "an SSH banner."
+    )
+    return "\n".join(lines)
+
+
+def welcome_preview(context: AppContext, message: str | None = None) -> str:
+    rendered = welcome_manager(context).preview(message)
+    return (
+        "SSH WELCOME PREVIEW (shown by sshd before authentication)\n"
+        + rendered
+        + "\n\nThis is the static SSH banner. Proxy clients do not display it."
+    )
+
+
+def welcome_set(context: AppContext, message: str, path: Path | None = None) -> str:
+    """Apply a validated banner first, then save the message."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    manager = welcome_manager(context)
+    previous = context.config.welcome_message
+    change = manager.apply(message)
+    if context.dry_run:
+        return change.summary()
+    try:
+        write_setting(context.config, "welcome_message", message.strip("\n"), path=path)
+        context.config = replace(context.config, welcome_message=message.strip("\n") or None)
+    except Exception:
+        # Do not leave the host showing a message the configuration does not
+        # record. Removing the managed files is the safe rollback.
+        with contextlib.suppress(DeizzenError):
+            manager.disable()
+        raise
+    with context.database.session() as connection:
+        AuditLog(connection, context.config.environment).record(
+            actor=context.actor,
+            action="welcome.apply",
+            target=str(manager.paths.banner),
+            outcome="success",
+            detail=f"previous message {'present' if previous else 'absent'}",
+            when=context.now,
+        )
+    return change.summary() + "\nSaved the message in deizzen.yaml."
+
+
+def welcome_disable(context: AppContext) -> str:
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    change = welcome_manager(context).disable()
+    if not context.dry_run:
+        with context.database.session() as connection:
+            AuditLog(connection, context.config.environment).record(
+                actor=context.actor,
+                action="welcome.disable",
+                target=str(welcome_manager(context).paths.drop_in),
+                outcome="success",
+                detail="managed SSH banner removed; saved message kept",
+                when=context.now,
+            )
+    return change.summary()
+
+
+def welcome_clear(context: AppContext, path: Path | None = None) -> str:
+    """Remove the banner and forget the saved message."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    manager = welcome_manager(context)
+    change = manager.disable()
+    if context.dry_run:
+        return change.summary() + " DRY RUN: the saved message would also be cleared."
+    write_setting(context.config, "welcome_message", None, path=path)
+    context.config = replace(context.config, welcome_message=None)
+    with context.database.session() as connection:
+        AuditLog(connection, context.config.environment).record(
+            actor=context.actor,
+            action="welcome.clear",
+            target=str(manager.paths.drop_in),
+            outcome="success",
+            detail="managed SSH banner removed and saved message cleared",
+            when=context.now,
+        )
+    return change.summary() + "\nCleared the saved welcome message."
+
+
 def domain_set(context: AppContext, domain: str, path: Path | None = None) -> str:
     """Save a new primary domain and compare it with the host address.
 
@@ -1875,6 +1983,285 @@ def domain_check(context: AppContext) -> str:
     expected = [address.value] if address.available and address.value else []
     result = check_domain(domain, expected)
     return result.summary()
+
+
+def nginx_manager(context: AppContext) -> nginx.NginxManager:
+    return nginx.NginxManager(context.config, context.runner, dry_run=context.dry_run)
+
+
+def nginx_status_text(context: AppContext) -> str:
+    status = nginx_manager(context).status()
+    lines = ["NGINX TLS FRONT END"]
+    if not status.configured or status.settings is None:
+        lines.append(f"State       : NOT CONFIGURED ({status.detail})")
+        lines.append(
+            "Set nginx_enabled, ssh_ws_port, ssh_ws_relay_port and a primary domain, "
+            "then run 'deizzen nginx apply'."
+        )
+        return "\n".join(lines)
+    settings = status.settings
+    lines.extend(
+        [
+            f"State       : {status.state_label}",
+            f"Site        : {settings.site}",
+            f"Enabled     : {'yes' if status.enabled_present else 'no'}",
+            f"Public port : {settings.public_port}{' (TLS)' if settings.tls else ' (plain HTTP)'}",
+            f"Relay       : {settings.relay_host}:{settings.relay_port}{settings.path}",
+            f"Server name : {settings.domain}",
+            f"Config test : {'accepted' if status.config_valid else 'rejected'}",
+            f"Included    : {'yes' if status.included else 'no'}",
+        ]
+    )
+    if status.service is not None:
+        lines.append(f"Service     : {status.service.state.value}")
+    if status.detail:
+        lines.append(f"Detail      : {status.detail}")
+    if settings.tls:
+        tls = status.tls or nginx.check_tls(settings.cert, settings.key, context.runner)
+        lines.extend(["", *tls.summary().splitlines()])
+    else:
+        lines.append("TLS         : not configured; traffic is plain HTTP")
+    return "\n".join(lines)
+
+
+def nginx_apply(context: AppContext) -> str:
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    manager = nginx_manager(context)
+    change = manager.apply()
+    if not context.dry_run:
+        with context.database.session() as connection:
+            AuditLog(connection, context.config.environment).record(
+                actor=context.actor,
+                action="nginx.apply",
+                target=str(manager.settings().site),
+                outcome="success",
+                detail=f"public {manager.settings().public_port} -> relay "
+                f"{manager.settings().relay_host}:{manager.settings().relay_port}",
+                when=context.now,
+            )
+    return change.summary()
+
+
+def nginx_remove(context: AppContext) -> str:
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    manager = nginx_manager(context)
+    change = manager.remove()
+    if not context.dry_run:
+        with context.database.session() as connection:
+            AuditLog(connection, context.config.environment).record(
+                actor=context.actor,
+                action="nginx.remove",
+                target=str(manager.settings().site),
+                outcome="success",
+                detail="managed site and symlink removed; no other site was changed",
+                when=context.now,
+            )
+    return change.summary()
+
+
+def tls_status_text(context: AppContext) -> str:
+    cert = context.config.nginx_tls_cert
+    key = context.config.nginx_tls_key
+    if cert is None or key is None:
+        return (
+            "No Nginx TLS certificate is configured.\n"
+            "Set nginx_tls_cert and nginx_tls_key in deizzen.yaml. DEIZZEN does not "
+            "issue certificates; use an ACME client (for example certbot) first."
+        )
+    reading = nginx.check_tls(cert, key, context.runner)
+    return reading.summary() + (
+        "\nDEIZZEN reports certificate state and deploys the paths through the managed "
+        "Nginx site. Issuance and renewal remain the ACME client's job."
+    )
+
+
+def relay_manager(context: AppContext) -> relay.RelayManager:
+    """The relay manager for this installation, with the configured ports."""
+    return relay.RelayManager(
+        context.config,
+        context.runner,
+        dry_run=context.dry_run,
+        unit_dir=context.config.paths.systemd_dir,
+        python=relay.relay_python(),
+    )
+
+
+def relay_status_text(context: AppContext) -> str:
+    """Real unit and listener state, without touching either."""
+    status = relay_manager(context).status()
+    lines = ["SSH-WEBSOCKET RELAY"]
+    if not status.configured or status.settings is None:
+        lines.append(f"State       : NOT CONFIGURED ({status.detail})")
+        lines.append(
+            "Configure ssh_ws_port and ssh_ws_listener_port, then run 'deizzen relay install'."
+        )
+        return "\n".join(lines)
+    settings = status.settings
+    lines.extend(
+        [
+            f"State       : {status.state_label}",
+            f"Unit        : {relay.UNIT}",
+            f"Listen      : {settings.bind}:{settings.port}{settings.path}",
+            f"Target      : {settings.target}",
+            f"Public port : {context.config.ssh_ws_port}",
+        ]
+    )
+    if status.service is not None:
+        lines.append(f"Service     : {status.service.state.value} ({status.service.detail})")
+    if status.listening is not None:
+        lines.append(f"Socket      : {status.listening.summary()}")
+    if not status.running:
+        lines.append(
+            "The relay is not active. SSH-WS payloads are reference text until it is running."
+        )
+    return "\n".join(lines)
+
+
+def relay_install(context: AppContext) -> str:
+    """Install or update the relay unit after validating its settings."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    manager = relay_manager(context)
+    change = manager.install()
+    if not context.dry_run:
+        with context.database.session() as connection:
+            AuditLog(connection, context.config.environment).record(
+                actor=context.actor,
+                action="relay.install",
+                target=relay.UNIT,
+                outcome="success",
+                detail=manager.settings().label(),
+                when=context.now,
+            )
+    return change.summary()
+
+
+def relay_restart(context: AppContext) -> str:
+    """Restart the relay and prove its listener came back."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    manager = relay_manager(context)
+    change = manager.restart()
+    if not context.dry_run:
+        with context.database.session() as connection:
+            AuditLog(connection, context.config.environment).record(
+                actor=context.actor,
+                action="relay.restart",
+                target=relay.UNIT,
+                outcome="success",
+                detail=manager.settings().label(),
+                when=context.now,
+            )
+    return change.summary()
+
+
+def relay_set_port(context: AppContext, value: str) -> str:
+    """Change the public SSH-WS port with a configuration and unit rollback."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("the relay port must be a number between 1 and 65535") from exc
+    if not 1 <= port <= 65535:
+        raise ValidationError("the relay port must be between 1 and 65535")
+    config = context.config
+    if config.nginx_enabled:
+        raise ValidationError(
+            "Nginx owns the public port while nginx_enabled is true; change ssh_ws_port "
+            "and nginx's listen port together, then run 'deizzen nginx apply'"
+        )
+    if config.ssh_ws_port is None:
+        raise ValidationError("no SSH-WebSocket port is configured")
+    old_port = config.ssh_ws_port
+    old_relay = config.ssh_ws_relay_port
+    if port == old_port:
+        return f"The relay already uses port {port}; nothing changed."
+    if old_relay is not None and old_relay != old_port:
+        raise ValidationError(
+            f"the relay listens on ssh_ws_relay_port {old_relay}, not the public port "
+            f"{old_port}; change ssh_ws_relay_port in deizzen.yaml and reinstall the relay "
+            "before changing the public port"
+        )
+    if check_ports([port])[0].in_use:
+        raise ValidationError(
+            f"port {port} is already listening; stop the service that owns it or choose "
+            "another port"
+        )
+    new_relay = old_relay
+    if old_relay is None or old_relay == old_port:
+        new_relay = port
+    proposed = replace(config, ssh_ws_port=port, ssh_ws_relay_port=new_relay)
+    relay.RelaySettings.from_config(proposed)
+    if context.dry_run:
+        return (
+            f"DRY RUN: would change ssh_ws_port from {old_port} to {port}, rewrite the "
+            "relay unit and restart deizzen-ssh-ws.service; no file or service was changed."
+        )
+    manager = relay.RelayManager(
+        proposed,
+        context.runner,
+        unit_dir=config.paths.systemd_dir,
+        python=relay.relay_python(),
+    )
+    change = manager.install()
+    # Persist only after the unit has started and its listener was seen.
+    wrote_public = False
+    try:
+        write_setting(config, "ssh_ws_port", port)
+        wrote_public = True
+        if new_relay != old_relay:
+            write_setting(config, "ssh_ws_relay_port", new_relay)
+    except Exception:
+        # A half-written pair would leave the public port and the relay port
+        # disagreeing, so restore both settings before the old unit is rebuilt.
+        with contextlib.suppress(Exception):
+            if wrote_public:
+                write_setting(config, "ssh_ws_port", old_port)
+            if new_relay != old_relay:
+                write_setting(config, "ssh_ws_relay_port", old_relay)
+        previous = relay.RelayManager(
+            config,
+            context.runner,
+            unit_dir=config.paths.systemd_dir,
+            python=relay.relay_python(),
+        )
+        with contextlib.suppress(Exception):
+            previous.install()
+        raise
+    who = context.actor
+    with context.database.session() as connection:
+        AuditLog(connection, config.environment).record(
+            actor=who,
+            action="relay.set_port",
+            target=str(port),
+            outcome="success",
+            detail=f"public SSH-WS port changed from {old_port} to {port}",
+            when=context.now,
+        )
+    context.config = Config.load(config.paths.config_file)
+    return change.summary() + f"\nRelay public port changed from {old_port} to {port}."
+
+
+def relay_remove(context: AppContext) -> str:
+    """Stop and remove only the DEIZZEN-owned relay unit."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    manager = relay_manager(context)
+    change = manager.remove()
+    if not context.dry_run:
+        with context.database.session() as connection:
+            AuditLog(connection, context.config.environment).record(
+                actor=context.actor,
+                action="relay.remove",
+                target=relay.UNIT,
+                outcome="success",
+                detail="unit stopped and removed; accounts and usage records were kept",
+                when=context.now,
+            )
+    return change.summary()
 
 
 def port_report(context: AppContext) -> str:

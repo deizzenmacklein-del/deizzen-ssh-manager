@@ -7,6 +7,7 @@ leave the operator believing the system is in dry-run mode when it is not.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -36,6 +37,18 @@ ALLOWED_KEYS = frozenset(
         "ssh_port",
         "ssh_ws_port",
         "ssh_ws_listener_port",
+        "ssh_ws_relay_port",
+        "ssh_ws_bind",
+        "ssh_ws_path",
+        "welcome_message",
+        "nginx_enabled",
+        "nginx_binary",
+        "nginx_config",
+        "nginx_site_dir",
+        "nginx_enabled_dir",
+        "nginx_site_name",
+        "nginx_tls_cert",
+        "nginx_tls_key",
         "timezone",
         "environment",
         "dry_run",
@@ -83,6 +96,25 @@ class Config:
     #: Local sshd port the relay forwards to. Only a connection accepted on this
     #: dedicated port can be told apart from a direct SSH login.
     ssh_ws_listener_port: int | None = None
+    #: Relay process port. When Nginx terminates TLS it differs from the public
+    #: ``ssh_ws_port`` and the relay binds loopback only.
+    ssh_ws_relay_port: int | None = None
+    ssh_ws_bind: str = "0.0.0.0"
+    ssh_ws_path: str = "/"
+    #: Static SSH login banner. Empty means "not configured"; a configured
+    #: message is applied to sshd only by an explicit `deizzen welcome set`.
+    welcome_message: str | None = None
+    #: Optional Nginx TLS/reverse-proxy front end for the SSH-WS relay. When it
+    #: is enabled the relay must bind loopback, so port 80/443 is not a second
+    #: unmanaged public entrance.
+    nginx_enabled: bool = False
+    nginx_binary: Path = Path("/usr/sbin/nginx")
+    nginx_config: Path = Path("/etc/nginx/nginx.conf")
+    nginx_site_dir: Path = Path("/etc/nginx/sites-available")
+    nginx_enabled_dir: Path = Path("/etc/nginx/sites-enabled")
+    nginx_site_name: str = "deizzen-orbit.conf"
+    nginx_tls_cert: Path | None = None
+    nginx_tls_key: Path | None = None
     timezone: str = DEFAULT_TIMEZONE
     environment: str = "lab"
     dry_run: bool = False
@@ -136,8 +168,54 @@ class Config:
                 "ssh_ws_listener_port must differ from ssh_port; a shared listener "
                 "cannot separate WebSocket logins from direct SSH"
             )
+        if self.ssh_ws_relay_port is not None:
+            if self.ssh_ws_port is None:
+                raise ConfigError("ssh_ws_relay_port requires ssh_ws_port")
+            if self.ssh_ws_relay_port == self.ssh_ws_listener_port:
+                raise ConfigError(
+                    "ssh_ws_relay_port must differ from ssh_ws_listener_port; the relay "
+                    "cannot forward to itself"
+                )
+        try:
+            ipaddress.ip_address(self.ssh_ws_bind)
+        except ValueError as exc:
+            raise ConfigError(
+                "ssh_ws_bind must be an IP address such as 0.0.0.0 or 127.0.0.1"
+            ) from exc
+        if not self.ssh_ws_path.startswith("/") or any(
+            char.isspace() or char in "?#" for char in self.ssh_ws_path
+        ):
+            raise ConfigError("ssh_ws_path must start with '/' and contain no spaces, '?' or '#'")
+        if len(self.ssh_ws_path) > 128:
+            raise ConfigError("ssh_ws_path must be at most 128 characters")
         if (self.xray_tls_cert is None) != (self.xray_tls_key is None):
             raise ConfigError("xray_tls_cert and xray_tls_key must be set together")
+        if (self.nginx_tls_cert is None) != (self.nginx_tls_key is None):
+            raise ConfigError("nginx_tls_cert and nginx_tls_key must be set together")
+        if not self.nginx_site_name.endswith(".conf") or "/" in self.nginx_site_name:
+            raise ConfigError("nginx_site_name must be a .conf file name without a path")
+        if any(char.isspace() for char in self.nginx_site_name):
+            raise ConfigError("nginx_site_name must not contain spaces")
+        if self.nginx_enabled:
+            if (
+                self.ssh_ws_port is None
+                or self.ssh_ws_relay_port is None
+                or self.ssh_ws_listener_port is None
+            ):
+                raise ConfigError(
+                    "nginx_enabled requires ssh_ws_port, ssh_ws_relay_port and "
+                    "ssh_ws_listener_port: Nginx serves the public port and the relay "
+                    "forwards to a dedicated sshd listener"
+                )
+            if self.ssh_ws_bind not in {"127.0.0.1", "::1"}:
+                raise ConfigError("when nginx_enabled is true, ssh_ws_bind must be loopback")
+            if self.ssh_ws_port == self.ssh_ws_relay_port:
+                raise ConfigError("nginx_enabled requires different public and relay ports")
+            if self.ssh_ws_port == 443 and self.nginx_tls_cert is None:
+                raise ConfigError(
+                    "port 443 needs nginx_tls_cert and nginx_tls_key; use port 80 for "
+                    "plain HTTP or configure a certificate"
+                )
         if self.sampling_interval_seconds not in SUPPORTED_INTERVALS:
             raise ConfigError(
                 "sampling_interval_seconds must be one of "
@@ -210,6 +288,22 @@ class Config:
             ssh_ws_listener_port=_optional_port(
                 raw.get("ssh_ws_listener_port"), "ssh_ws_listener_port"
             ),
+            ssh_ws_relay_port=_optional_port(raw.get("ssh_ws_relay_port"), "ssh_ws_relay_port"),
+            ssh_ws_bind=_bind_address(raw.get("ssh_ws_bind")),
+            ssh_ws_path=_relay_path(raw.get("ssh_ws_path")),
+            welcome_message=_welcome_message(raw.get("welcome_message")),
+            nginx_enabled=_boolean(raw.get("nginx_enabled"), "nginx_enabled", False),
+            nginx_binary=_optional_path(raw.get("nginx_binary"), "nginx_binary")
+            or Path("/usr/sbin/nginx"),
+            nginx_config=_optional_path(raw.get("nginx_config"), "nginx_config")
+            or Path("/etc/nginx/nginx.conf"),
+            nginx_site_dir=_optional_path(raw.get("nginx_site_dir"), "nginx_site_dir")
+            or Path("/etc/nginx/sites-available"),
+            nginx_enabled_dir=_optional_path(raw.get("nginx_enabled_dir"), "nginx_enabled_dir")
+            or Path("/etc/nginx/sites-enabled"),
+            nginx_site_name=_nginx_site_name(raw.get("nginx_site_name")),
+            nginx_tls_cert=_optional_path(raw.get("nginx_tls_cert"), "nginx_tls_cert"),
+            nginx_tls_key=_optional_path(raw.get("nginx_tls_key"), "nginx_tls_key"),
             timezone=_timezone(raw.get("timezone")),
             environment=_environment(raw.get("environment")),
             dry_run=_boolean(raw.get("dry_run"), "dry_run"),
@@ -278,6 +372,18 @@ class Config:
             "ssh_port": self.ssh_port,
             "ssh_ws_port": self.ssh_ws_port,
             "ssh_ws_listener_port": self.ssh_ws_listener_port,
+            "ssh_ws_relay_port": self.ssh_ws_relay_port,
+            "ssh_ws_bind": self.ssh_ws_bind,
+            "ssh_ws_path": self.ssh_ws_path,
+            "welcome_message": self.welcome_message,
+            "nginx_enabled": self.nginx_enabled,
+            "nginx_binary": str(self.nginx_binary),
+            "nginx_config": str(self.nginx_config),
+            "nginx_site_dir": str(self.nginx_site_dir),
+            "nginx_enabled_dir": str(self.nginx_enabled_dir),
+            "nginx_site_name": self.nginx_site_name,
+            "nginx_tls_cert": str(self.nginx_tls_cert) if self.nginx_tls_cert else None,
+            "nginx_tls_key": str(self.nginx_tls_key) if self.nginx_tls_key else None,
             "timezone": self.timezone,
             "environment": self.environment,
             "dry_run": self.dry_run,
@@ -326,6 +432,58 @@ def _optional_port(value: Any, key: str) -> int | None:
         raise ConfigError(f"{key} must be an integer port number")
     if not 1 <= value <= 65535:
         raise ConfigError(f"{key} must be between 1 and 65535")
+    return value
+
+
+def _bind_address(value: Any) -> str:
+    if value in (None, ""):
+        return "0.0.0.0"
+    if not isinstance(value, str):
+        raise ConfigError("ssh_ws_bind must be an IP address")
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError as exc:
+        raise ConfigError("ssh_ws_bind must be an IP address such as 0.0.0.0 or 127.0.0.1") from exc
+
+
+def _relay_path(value: Any) -> str:
+    if value in (None, ""):
+        return "/"
+    if (
+        not isinstance(value, str)
+        or not value.startswith("/")
+        or any(char.isspace() or char in "?#" for char in value)
+        or len(value) > 128
+    ):
+        raise ConfigError("ssh_ws_path must start with '/' and contain no spaces, '?' or '#'")
+    return value
+
+
+def _welcome_message(value: Any) -> str | None:
+    if value in (None, ""):
+        return None
+    if not isinstance(value, str):
+        raise ConfigError("welcome_message must be text")
+    if len(value) > 4096:
+        raise ConfigError("welcome_message must be at most 4096 characters")
+    if "\x00" in value:
+        raise ConfigError("welcome_message must not contain a NUL character")
+    for character in value:
+        if character not in "\n\t" and ord(character) < 32:
+            raise ConfigError("welcome_message must not contain control characters")
+    return value
+
+
+def _nginx_site_name(value: Any) -> str:
+    if value in (None, ""):
+        return "deizzen-orbit.conf"
+    if (
+        not isinstance(value, str)
+        or not value.endswith(".conf")
+        or "/" in value
+        or any(char.isspace() for char in value)
+    ):
+        raise ConfigError("nginx_site_name must be a .conf file name without a path")
     return value
 
 

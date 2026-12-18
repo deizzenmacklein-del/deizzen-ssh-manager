@@ -61,3 +61,29 @@ Limits of the session model:
 `admin.password`, `admin.role`, `admin.disable`, `admin.enable` and
 `admin.remove` are written to `audit_events` and the JSON audit log. Password
 values are never included. Failed logins record only the attempted name.
+
+## Phase 8 security review
+
+The four roles, backend permission checks, scrypt hashes and eight-hour
+root-only session files were re-read in Phase 8. The review confirmed:
+
+* no command accepts a password on argv; login and password changes use a
+  prompt or `--password-stdin`;
+* a session contains a random token and expiry, not a password or hash;
+* a disabled administrator and an expired session are refused on the next
+  command, because the session and admin row are re-read;
+* the last enabled owner cannot be demoted, disabled or removed;
+* all mutating commands call `require_privileges`, and that calls the backend
+  permission check before the host command runs.
+
+Open items, not implemented in this phase:
+
+* **MFA.** A TOTP second factor would be a new feature. It would need a
+  protected provisioning key per administrator, a recovery-code policy and a
+  documented reset procedure. It is not claimed here.
+* **Login rate limiting.** The interactive menu allows three attempts per
+  process; a new process starts a new count. There is no lockout window or
+  failed-attempt counter table yet.
+* **Sudoers split.** The application and its timers still run as root because
+  account, socket and protocol changes need it. A narrower privileged helper is
+  a separate design change (ORB-012's documented limit).

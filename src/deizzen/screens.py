@@ -31,10 +31,12 @@ from .commands import (
     migration_status,
     port_report,
     proxy_sessions,
+    relay_status_text,
     resolved_ssh_port,
     scan_sessions,
     traffic_summary,
     usage_overview,
+    welcome_status_text,
 )
 from .console import PLAIN, Theme
 from .diagnostics import CheckStatus, check_timezone, read_host_timezone
@@ -620,8 +622,9 @@ def protocol_config_screen(
                 _width(width),
                 notes=[
                     stream.dim(
-                        "Changing the SSH or relay port is not implemented: a mistaken "
-                        "change can lock the administrator out of the server."
+                        "The relay port can be changed from its own menu with rollback. "
+                        "Changing sshd's port is not implemented: a mistaken change can "
+                        "lock the administrator out of the server."
                     )
                 ],
             )
@@ -630,28 +633,40 @@ def protocol_config_screen(
     return "\n\n".join(blocks)
 
 
+def relay_screen(context: AppContext, theme: Theme | None = None, width: int | None = None) -> str:
+    """Relay state as a rectangular panel, using the same facts as the CLI."""
+    lines = relay_status_text(context).splitlines()
+    return "\n".join(
+        console.boxed(
+            "SSH-WEBSOCKET RELAY",
+            lines,
+            _theme(theme),
+            _width(width),
+            notes=[
+                _theme(theme).dim(
+                    "The relay forwards WebSocket frames to one dedicated local sshd "
+                    "listener. It is not a general proxy."
+                )
+            ],
+        )
+    )
+
+
 def welcome_screen(
     context: AppContext, theme: Theme | None = None, width: int | None = None
 ) -> str:
-    """What this host prints at login, as far as DEIZZEN can see."""
+    """Configured and effective SSH banner, plus the files DEIZZEN does not touch."""
     stream = _theme(theme)
     return "\n".join(
         console.boxed(
             "WELCOME MESSAGE MANAGEMENT",
             [
-                "Status   : not configured by DEIZZEN",
-                f"Files    : {_files_present(MOTD_FILES)}",
-                "",
-                stream.yellow(
-                    "Editing and applying a welcome message is not implemented in this "
-                    "release (tracked as ORB-008)."
-                ),
+                *welcome_status_text(context).splitlines(),
+                f"Other files: {_files_present(MOTD_FILES)}",
                 "",
                 stream.dim(
-                    "DEIZZEN has not modified /etc/motd, /etc/issue or sshd_config. When "
-                    "this arrives, a login banner and a proxy protocol message will be "
-                    "separate mechanisms: a client that ignores the SSH banner cannot be "
-                    "made to show one."
+                    "DEIZZEN manages one marked sshd drop-in and its banner file. It "
+                    "does not rewrite /etc/motd, /etc/issue or unrelated sshd settings."
                 ),
             ],
             stream,

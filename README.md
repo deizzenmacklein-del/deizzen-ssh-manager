@@ -7,11 +7,12 @@ simultaneous login limits through PAM, measures each account's bandwidth, and
 enforces bandwidth quotas.
 
 The project is built in phases and this document only describes what exists.
-**Phase 7 adds a verified installer, database/config/credential backups with a
-tested restore path, local administrator roles with backend authorization, a
-scheduled health run, DNS and port checks, and an `xray verify` operation.** The
-SSH-WebSocket relay, Nginx/TLS management and welcome messages are still **not
-implemented**.
+**Phase 8 adds the SSH-WebSocket relay, a managed Nginx/TLS front end, the SSH
+welcome banner and a relay port change with rollback.** Phase 7 had already added
+the installer, checksummed backups with restore, local administrator roles with
+backend authorization, a scheduled health run, DNS and port checks and
+`xray verify`. ACME certificate issuance/renewal and encrypted or off-host
+backups are still not implemented.
 [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) classifies every
 requirement of the master specification, and
 [`docs/OUTSTANDING_REQUIREMENTS.md`](docs/OUTSTANDING_REQUIREMENTS.md) tracks the
@@ -42,7 +43,8 @@ open work by ID so it cannot disappear between phases.
 * The creation receipt contains the full account and connection details, a
   copy-ready HTTP Custom connection field, the Nginx `CONNECT` payload and the
   HTTP Custom WebSocket payload. Payloads are built from the configured domain
-  and the actual ports; they are marked reference-only until the relay runs.
+  and the actual ports; the relay now exists, but no third-party HTTP Custom app
+  was driven, so those rows stay reference-only in the compatibility matrix.
 * Each account carries a traffic quota (unlimited with `0`) and a simultaneous
   login limit enforced by PAM `maxlogins`.
 
@@ -97,6 +99,39 @@ open work by ID so it cannot disappear between phases.
 * [`docs/BANDWIDTH_ACCOUNTING.md`](docs/BANDWIDTH_ACCOUNTING.md) documents the
   sources, attribution, restart handling and known limits.
 
+**SSH-WebSocket relay**
+
+* `deizzen relay install` writes and enables `deizzen-ssh-ws.service`. The
+  process runs as a dynamic system user with only `CAP_NET_BIND_SERVICE`, not
+  root; it accepts one configured path, requires a real WebSocket handshake and
+  forwards binary frames only to the dedicated loopback sshd listener.
+* Every other HTTP request is rejected before sshd is contacted. The relay is
+  not a general proxy: the target comes from configuration, never from the
+  client, and there is no CONNECT, DNS lookup or redirect.
+* `relay status`, `restart`, `set-port` and `remove` are in the CLI and the
+  More Actions relay submenu. `set-port` checks the new port, rewrites and
+  restarts the unit, verifies the listener, then saves the setting; a failure
+  restores the old configuration and unit.
+* A real OpenSSH login through the relay succeeded. SSH and SSH-WS bytes stay in
+  separate ledger rows and both count against the same account quota.
+
+**Nginx, TLS and welcome banner**
+
+* `deizzen nginx apply` writes one marked site, validates the whole
+  configuration with `nginx -t`, proves the site is included with `nginx -T`
+  and only then reloads. Only the configured WebSocket path is proxied; every
+  other path returns 404. A failed check restores the previous site and symlink.
+* `deizzen tls status` reads certificate dates, subject, issuer, key match and
+  chain with `openssl`. An expired certificate or a certificate/key mismatch is
+  refused before it can be deployed. DEIZZEN does not issue or renew
+  certificates; use an ACME client and point `nginx_tls_cert`/`nginx_tls_key` at
+  the files.
+* `deizzen welcome set/preview/disable/clear` manages a static SSH login banner.
+  It writes one marked `sshd_config.d` drop-in, validates with `sshd -t`, proves
+  the effective banner with `sshd -T`, reloads SSH when present and rolls back
+  on failure. Proxy protocol clients do not display an SSH banner, and the
+  screen says so.
+
 **Backups, administrators and installation**
 
 * `deizzen backup create` writes one `0600` archive containing a consistent
@@ -107,8 +142,11 @@ open work by ID so it cannot disappear between phases.
 * `deizzen backup restore` verifies first, takes an automatic safety archive,
   keeps the replaced files for rollback, restores the database atomically and
   migrates it. It refuses a backup from a newer schema, a path-traversal member
-  and a configuration that would point at a different database. It does not
-  recreate Linux users or Xray clients, and says so.
+  and a configuration that would point at a different database. It reports
+  active SSH accounts whose Linux user is missing, but it does not recreate
+  Linux users (their passwords are not stored) or Xray clients automatically.
+  The archive is not encrypted by DEIZZEN; encrypt it or put it on protected
+  storage before copying it off the host.
 * Administrators are local rows with a salted scrypt hash and one of four roles:
   owner, admin, operator or viewer. `deizzen login` writes a short-lived
   root-only session file; every mutating command checks the role in the backend,
@@ -174,6 +212,12 @@ open work by ID so it cannot disappear between phases.
 * Root privileges for account, login-limit, Xray configuration and timer changes.
 * systemd for automatic sampling and expiry timers. The manual commands work
   without it; the timer units are only installed by `deizzen schedule install`.
+* For the SSH-WebSocket relay: a dedicated local sshd listener
+  (`ssh_ws_listener_port`, bound to loopback) and a free public relay port.
+  `deizzen relay install` does not change sshd; the listener must already exist.
+* For the Nginx front end: Nginx installed and its `sites-enabled` directory
+  included by `nginx.conf`; a certificate/key pair for port 443. DEIZZEN does
+  not install Nginx or issue certificates.
 * For proxy protocols: an Xray binary and an existing configuration. DEIZZEN
   does **not** install Xray, enable a service, or open a firewall port. The
   engine must have a loopback API inbound with `StatsService` and
@@ -183,14 +227,14 @@ open work by ID so it cannot disappear between phases.
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest` (797 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.12 (Ubuntu 22.04.5), 3.12.3 (Ubuntu 24.04.5) and 3.12.16 (development host) |
+| Tests, lint, format, strict typing | `pytest` (840 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.22 and 3.12.16; the 797-test Phase 7 suite also passed on Ubuntu 22.04.5 (3.10.12) and 24.04.5 (3.12.3). Phase 8's relay, Nginx and banner tests ran on 3.10.22/3.12.16 |
 | Installer | Ran end to end on official Ubuntu 22.04.5 and 24.04.5 root filesystems: preflight passed, venv built, the package installed, the launcher and config were written, schema 8 was created, `deizzen diagnose` ran, and a second `--upgrade` kept the configuration and database. The trees had no PID 1, so timers were not started |
 | Administrator roles | On those Ubuntu trees: the first owner bootstrapped the model, `login` created a `0600` session, `backup create` was refused without a session, a viewer was refused `backup:create` while account reads still worked, and the audit rows were written |
 | Backup and restore | Created, listed, verified and restored on the Ubuntu trees and in the test suite; the restore kept accounts, settings and audit history, wrote a safety archive, migrated schema 8 and reported the files it replaced |
 | Health run | `deizzen health` and the generated `deizzen-health.timer` are covered by tests and unit text; the timer itself has not fired on a booted host yet (ORB-019) |
 | Real Linux account lifecycle | create, renew, suspend, activate, password change, connection limit, expiry revocation (twice, second run a no-op), delete with home directory, verified with `getent`, `chage --list` and `getent shadow` on Amazon Linux 2023, and again inside a real Ubuntu 22.04.5 root filesystem |
-| Ubuntu 22.04 LTS | 22.04.5 official base image and a booted QEMU guest: full 797-test suite green on Python 3.10.12, `diagnose` reports OS/Python/database/PAM/commands `ok`, account lifecycle run, real SSH login stopped by a limit, systemd collector fired and the timers survived a real reboot |
-| Ubuntu 24.04 LTS | 24.04.5 official base image and a booted QEMU guest: full 797-test suite green on Python 3.12.3, same `diagnose` result, real SSH login stopped by a limit, systemd collector fired and the timers survived a real reboot |
+| Ubuntu 22.04 LTS | 22.04.5 official base image and a booted QEMU guest: the 797-test suite at the time was green on Python 3.10.12, `diagnose` reports OS/Python/database/PAM/commands `ok`, account lifecycle run, real SSH login stopped by a limit, systemd collector fired and the timers survived a real reboot |
+| Ubuntu 24.04 LTS | 24.04.5 official base image and a booted QEMU guest: the 797-test suite at the time was green on Python 3.12.3, same `diagnose` result, real SSH login stopped by a limit, systemd collector fired and the timers survived a real reboot |
 | Booted-host limits | the guests were QEMU systems with systemd PID 1, not a production VPS, and no Xray engine was installed in them; Xray unit behaviour on a booted host remains ORB-001 |
 | PAM `maxlogins` enforcement | proven with real `sshd` logins: limit 1 refused the second session (`There were too many logins for '<user>'`, exit 254), limit 2 refused the third, removal let it through - on Amazon Linux 2023, Ubuntu 22.04.5 and Ubuntu 24.04.5 |
 | Real Xray engine | Xray 26.11.9 on this development host: setup, config validation, backup, add/remove user through the API, inbound-user verification, and a full create/suspend/activate/renew/delete lifecycle for all three protocols |
@@ -198,17 +242,21 @@ open work by ID so it cannot disappear between phases.
 | Real proxy traffic | Xray clients through VLESS, VMess and Trojan transferred a known HTTPS page; StatsService reported each identity separately (`~5.4 KiB` down and `~0.9 KiB` up per connection) and the ledger stored exactly those deltas; a replay added nothing |
 | Xray restart | Restarted Xray 26.11.9 between samples: the first sample stored 6.2 KiB, the second 6.1 KiB, and the account grew from 6.2 to 12.3 KiB with no negative delta or replayed bytes |
 | Proxy quota enforcement | Removing the VLESS client made the next VLESS connection fail; a VMess client on the same engine still connected. An established VLESS session is now closed by targeted `ss -K` when its address is unique to that identity; a shared address is skipped and reported |
-| Real HTTP Custom client | **not tested**: the field shape is documented by independent guides, but no Android client was driven and no SSH-WebSocket relay exists yet (ORB-007) |
-| SSH-WS bandwidth separately | **implemented, not verified through a relay**: a real sshd on a second listener produced separate direct (`1,421,349 B`) and WebSocket (`2,835,321 B`) rows, a replay added zero, and both count against the same account. The relay that would create the WebSocket side is still absent (ORB-002, ORB-007) |
+| Real HTTP Custom client | **not tested**: the relay now accepts a WebSocket upgrade and a real OpenSSH client logged in through it, but no Android HTTP Custom/HTTP Injector app was driven (ORB-007) |
+| SSH-WS relay and split accounting | **verified with real software**: a real relay forwarded a real OpenSSH login to a dedicated sshd listener. One account made a 1 MiB direct transfer and a 2 MiB WebSocket transfer; the ledger stored `ssh 3201/1052065` and `ssh-ws 3237/2101793` bytes. A quota lock through the relay ended the session and refused the next login (ORB-002) |
+| Nginx and TLS | **Nginx verified; TLS deployment verified, ACME not implemented**: real Nginx accepted the site, `nginx -T` showed it included, `/` returned 404, `/orbit` returned 101, and an SSH login passed through Nginx -> relay -> sshd. A self-signed TLS run on 9443 returned 101 and passed SSH through TLS. `openssl` read dates and key match; an expired/mismatched pair is refused (ORB-014/ORB-015) |
+| Welcome banner | **verified on a real sshd**: `welcome set` wrote the marked drop-in, `sshd -t`/`-T` accepted it, the message appeared on a real SSH login, and `welcome disable` returned `banner none` (ORB-008) |
 | Automatic sampling and reboot | **verified on booted hosts**: on Ubuntu 22.04.5 (systemd 249.11) and 24.04.5 (255.4), both timers activated, the collector fired, a missed run was caught up, a missing `ss` produced a recorded failure and recovery, disable/re-enable and interval changes worked, removal kept the database, and a real reboot preserved the ledger, quota/expiry state and timers with no double counting (ORB-004, ORB-005) |
 | Third-party proxy clients | **not tested**: an Xray client is a real protocol client, but no Android/desktop VPN application was driven |
 | Proxy sessions and forced disconnect | **implemented and exercised on a real engine**: session counts and source addresses from the online map, targeted disconnect of one identity; shared addresses are refused. A per-account simultaneous-connection limit remains unsupported (ORB-013) |
 
 DEIZZEN has therefore proven Linux account automation, PAM limits, measured SSH
 bandwidth, a real Xray lifecycle with measured proxy bandwidth and targeted
-session termination, and systemd timers and reboot recovery on booted Ubuntu
-22.04.5 and 24.04.5 guests. It has not proven Xray under a booted systemd unit,
-a real SSH-WebSocket relay test, or third-party phone clients.
+session termination, systemd timers and reboot recovery on booted Ubuntu
+22.04.5 and 24.04.5 guests, a real SSH-WebSocket relay with separated accounting,
+a real Nginx path/reject test, and a real SSH welcome banner. It has not proven
+Xray under a booted systemd unit, a third-party HTTP Custom/Android client, ACME
+issuance, or a booted Ubuntu Nginx health timer in this phase.
 Test one real client before handing accounts to customers;
 `docs/CLIENT_COMPATIBILITY.md` states exactly which format is verified and which
 is not, and `docs/VERIFICATION.md` records the commands used and how to repeat
@@ -246,13 +294,41 @@ sudo deizzen domain set panel.example.com
 ```
 
 The domain is then reused automatically on every receipt. The SSH port is read
-from `sshd_config` rather than assumed to be 22. `ssh_ws_port` is the public relay
-port; the relay itself is not implemented, so the generated payloads are marked
-reference-only and cannot connect yet. `ssh_ws_listener_port` names the dedicated
-local sshd port the relay must forward to; when it is set, DEIZZEN separates
-SSH-WebSocket bytes from direct SSH bytes in the daily ledger. Setting it alone
-does not create a relay. Bind that listener to loopback only, otherwise it is a
-second public SSH entrance that bypasses the relay's controls.
+from `sshd_config` rather than assumed to be 22.
+
+For the SSH-WebSocket relay, configure a dedicated local sshd listener and the
+public relay port:
+
+```yaml
+ssh_ws_port: 80              # public port shown on receipts
+ssh_ws_listener_port: 10022  # dedicated local sshd listener (bind loopback)
+ssh_ws_bind: 0.0.0.0         # use 127.0.0.1 behind Nginx
+ssh_ws_path: /               # path used by HTTP Custom
+# ssh_ws_relay_port: 10080   # relay port when Nginx owns the public port
+```
+
+`deizzen relay install` writes and starts `deizzen-ssh-ws.service`; it does not
+change sshd. When the listener is set, DEIZZEN separates SSH-WebSocket bytes
+from direct SSH bytes in the daily ledger. Bind the sshd listener to loopback
+only, otherwise it is a second public SSH entrance that bypasses the relay's
+controls.
+
+The optional Nginx TLS front end uses:
+
+```yaml
+nginx_enabled: true
+primary_domain: panel.example.com
+ssh_ws_port: 443
+ssh_ws_relay_port: 10080
+ssh_ws_bind: 127.0.0.1
+nginx_tls_cert: /etc/deizzen/tls/fullchain.pem
+nginx_tls_key: /etc/deizzen/tls/privkey.pem
+```
+
+`nginx_enabled` requires the relay on loopback with a different relay port, so
+the public port is not a second unmanaged entrance. `deizzen nginx apply`
+validates and includes the site before reloading; `deizzen tls status` reports
+the certificate state. DEIZZEN does not issue or renew certificates.
 
 Xray settings are optional until you manage a proxy protocol:
 
@@ -321,6 +397,20 @@ sudo deizzen whoami
 sudo deizzen admin list
 sudo deizzen domain check
 sudo deizzen ports check
+sudo deizzen relay status
+sudo deizzen relay install
+sudo deizzen relay set-port 8080
+sudo deizzen relay restart
+sudo deizzen relay remove --yes
+sudo deizzen nginx status
+sudo deizzen nginx apply
+sudo deizzen nginx remove
+sudo deizzen tls status
+sudo deizzen welcome status
+sudo deizzen welcome set --text "DEIZZEN ORBIT\nServer: {server}\nDomain: {domain}"
+sudo deizzen welcome preview
+sudo deizzen welcome disable
+sudo deizzen welcome clear --yes
 sudo deizzen diagnose
 sudo deizzen db migrate
 ```
@@ -413,6 +503,15 @@ and a `COLLECTION PROBLEMS` panel lists whatever that run could not read.
 * Timer installs are idempotent and roll back the previous unit files if systemd
   rejects a step. Removal stops and deletes only DEIZZEN's six units; account
   records, usage history and secrets stay.
+* The relay validates the WebSocket handshake before opening sshd, accepts only
+  the configured path, has no client-supplied target and runs as a dynamic user
+  with only `CAP_NET_BIND_SERVICE`.
+* Nginx changes are validated by `nginx -t`, proven included by `nginx -T` and
+  rolled back if either check or the reload fails. Only the configured path is
+  proxied; every other path is a 404.
+* Welcome-banner changes are validated by `sshd -t`, proven effective by
+  `sshd -T`, and restored if validation fails. Proxy clients are not claimed to
+  display the banner.
 * A backup is verified before a restore, the live files are copied to a rollback
   directory first, a safety archive is written, and a failed restore puts the
   previous files back.

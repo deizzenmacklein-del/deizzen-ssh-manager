@@ -45,8 +45,16 @@ from .commands import (
     list_backups,
     login,
     login_status,
+    nginx_apply,
+    nginx_remove,
+    nginx_status_text,
     prompt_password,
     proxy_connection_info,
+    relay_install,
+    relay_remove,
+    relay_restart,
+    relay_set_port,
+    relay_status_text,
     remove_admin,
     renew_proxy_account,
     renew_ssh_account,
@@ -64,7 +72,13 @@ from .commands import (
     set_connection_limit,
     suspend_proxy_account,
     suspend_ssh_account,
+    tls_status_text,
     verify_backup,
+    welcome_clear,
+    welcome_disable,
+    welcome_preview,
+    welcome_set,
+    welcome_status_text,
 )
 from .errors import DeizzenError
 from .models import Account, AccountStatus, Protocol
@@ -148,7 +162,7 @@ class InteractiveMenu:
     def more_actions(self) -> dict[str, Callable[[], object]]:
         return {
             "more.domain": self.change_domain,
-            "more.welcome": self.show_welcome,
+            "more.welcome": self.welcome_menu,
             "more.server": self.show_server,
             "more.protocols": self.show_protocol_config,
             "more.maintenance": self.maintenance_menu,
@@ -158,6 +172,8 @@ class InteractiveMenu:
             "diagnostics": self.show_diagnostics,
             "version": self.show_version,
             "more.admin": self.admin_menu,
+            "more.relay": self.relay_menu,
+            "more.nginx": self.nginx_menu,
         }
 
     def admin_actions(self) -> dict[str, Callable[[], object]]:
@@ -174,6 +190,110 @@ class InteractiveMenu:
 
     def admin_menu(self) -> None:
         self._submenu("ADMINISTRATORS & PERMISSIONS", navigation.ADMIN_MENU, self.admin_actions())
+
+    def welcome_actions(self) -> dict[str, Callable[[], object]]:
+        return {
+            "welcome.status": self.show_welcome_status,
+            "welcome.set": self.set_welcome,
+            "welcome.preview": self.preview_welcome,
+            "welcome.disable": self.disable_welcome,
+            "welcome.clear": self.clear_welcome,
+        }
+
+    def welcome_menu(self) -> None:
+        self._submenu("WELCOME MESSAGE", navigation.WELCOME_MENU, self.welcome_actions())
+
+    def show_welcome_status(self) -> None:
+        self.say(welcome_status_text(self.context))
+
+    def set_welcome(self) -> None:
+        self.say(welcome_status_text(self.context))
+        text = _ask("New welcome text (blank to keep the saved message): ")
+        if not text:
+            self.say("unchanged")
+            return
+        self.say("The text is validated with 'sshd -t' and applied to the running service.")
+        if _ask("Apply this welcome message? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(welcome_set(self.context, text))
+
+    def preview_welcome(self) -> None:
+        try:
+            self.say(welcome_preview(self.context))
+        except DeizzenError as exc:
+            self.error(exc)
+
+    def disable_welcome(self) -> None:
+        answer = _ask("Remove the managed SSH banner? The saved message is kept. [y/N]: ")
+        if answer.lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(welcome_disable(self.context))
+
+    def clear_welcome(self) -> None:
+        if _ask("Remove the banner and clear the saved message? [y/N]: ").lower() not in {
+            "y",
+            "yes",
+        }:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(welcome_clear(self.context))
+
+    def relay_actions(self) -> dict[str, Callable[[], object]]:
+        return {
+            "relay.status": self.show_relay,
+            "relay.install": self.install_relay,
+            "relay.restart": self.restart_relay,
+            "relay.port": self.change_relay_port,
+            "relay.remove": self.remove_relay,
+        }
+
+    def relay_menu(self) -> None:
+        self._submenu("SSH-WEBSOCKET RELAY", navigation.RELAY_MENU, self.relay_actions())
+
+    def show_relay(self) -> None:
+        self.say(relay_status_text(self.context))
+
+    def nginx_actions(self) -> dict[str, Callable[[], object]]:
+        return {
+            "nginx.status": self.show_nginx,
+            "nginx.apply": self.apply_nginx,
+            "nginx.remove": self.remove_nginx,
+            "nginx.tls": self.show_tls,
+        }
+
+    def nginx_menu(self) -> None:
+        self._submenu("NGINX & TLS", navigation.NGINX_MENU, self.nginx_actions())
+
+    def show_nginx(self) -> None:
+        self.say(nginx_status_text(self.context))
+
+    def apply_nginx(self) -> None:
+        self.say(nginx_status_text(self.context))
+        if _ask("Apply the managed Nginx site now? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(nginx_apply(self.context))
+        self.say(nginx_status_text(self.context))
+
+    def remove_nginx(self) -> None:
+        self.say(
+            "This removes only the DEIZZEN-managed site and symlink, then reloads "
+            "Nginx. Other sites are not changed."
+        )
+        if _ask("Remove the managed Nginx site? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(nginx_remove(self.context))
+
+    def show_tls(self) -> None:
+        self.say(tls_status_text(self.context))
 
     def ssh_actions(self) -> dict[str, Callable[[], object]]:
         return {
@@ -521,8 +641,45 @@ class InteractiveMenu:
         result = restore_backup(self.context, selector)
         self.say(result if isinstance(result, str) else result.summary())
 
-    def show_welcome(self) -> None:
-        self.say(screens.welcome_screen(self.context, self.theme, self.width))
+    def install_relay(self) -> None:
+        self.context.refresh_time()
+        self.say(relay_install(self.context))
+        self.say(screens.relay_screen(self.context, self.theme, self.width))
+
+    def restart_relay(self) -> None:
+        self.context.refresh_time()
+        self.say(relay_restart(self.context))
+        self.say(screens.relay_screen(self.context, self.theme, self.width))
+
+    def change_relay_port(self) -> None:
+        self.say(relay_status_text(self.context))
+        port = _ask("New public SSH-WS port: ")
+        if not port:
+            self.say("unchanged")
+            return
+        self.say(
+            "The relay unit is rewritten, restarted and its listener is verified. "
+            "If anything fails, the previous unit and configuration are restored."
+        )
+        if _ask("Change the relay port? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(relay_set_port(self.context, port))
+        self.say(relay_status_text(self.context))
+
+    def remove_relay(self) -> None:
+        self.say(
+            "This stops and removes the DEIZZEN relay unit. Accounts, usage and the "
+            "database are not changed; SSH-WS payloads will not connect until it is "
+            "installed again."
+        )
+        if _ask("Remove the relay unit? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(relay_remove(self.context))
+        self.say(screens.relay_screen(self.context, self.theme, self.width))
 
     def show_protocol_config(self) -> None:
         self.say(screens.protocol_config_screen(self.context, self.theme, self.width))

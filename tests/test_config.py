@@ -122,6 +122,18 @@ def test_to_mapping_hides_nothing_secret_and_lists_settings(tmp_path: Path) -> N
         "ssh_port",
         "ssh_ws_port",
         "ssh_ws_listener_port",
+        "ssh_ws_relay_port",
+        "ssh_ws_bind",
+        "ssh_ws_path",
+        "welcome_message",
+        "nginx_enabled",
+        "nginx_binary",
+        "nginx_config",
+        "nginx_site_dir",
+        "nginx_enabled_dir",
+        "nginx_site_name",
+        "nginx_tls_cert",
+        "nginx_tls_key",
         "timezone",
         "environment",
         "dry_run",
@@ -268,3 +280,64 @@ def test_systemd_unit_directory_can_be_redirected(tmp_path: Path) -> None:
     systemd = tmp_path / "systemd"
     config = Config.load(path, environ={"DEIZZEN_SYSTEMD_DIR": str(systemd)})
     assert config.paths.systemd_dir == systemd
+
+
+# --------------------------------------------------------------------------- #
+# Phase 8: relay, Nginx and welcome banner settings
+# --------------------------------------------------------------------------- #
+
+
+def test_relay_settings_are_loaded(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path / "deizzen.yaml",
+        "ssh_ws_port: 443\n"
+        "ssh_ws_listener_port: 10022\n"
+        "ssh_ws_relay_port: 10080\n"
+        "ssh_ws_bind: 127.0.0.1\n"
+        "ssh_ws_path: /orbit\n",
+    )
+    config = Config.load(path, environ={})
+    assert config.ssh_ws_relay_port == 10080
+    assert config.ssh_ws_bind == "127.0.0.1"
+    assert config.ssh_ws_path == "/orbit"
+
+
+@pytest.mark.parametrize("value", ["not-an-ip", "localhost", "999.1.1.1"])
+def test_relay_bind_must_be_an_ip(tmp_path: Path, value: str) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", f"ssh_ws_bind: {value}\n")
+    with pytest.raises(ConfigError, match="ssh_ws_bind"):
+        Config.load(path, environ={})
+
+
+def test_nginx_requires_a_relay_port_and_loopback_bind(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path / "deizzen.yaml",
+        "nginx_enabled: true\nssh_ws_port: 80\nssh_ws_listener_port: 10022\n",
+    )
+    with pytest.raises(ConfigError, match="ssh_ws_relay_port"):
+        Config.load(path, environ={})
+    path = write_config(
+        tmp_path / "deizzen.yaml",
+        "nginx_enabled: true\nssh_ws_port: 80\nssh_ws_relay_port: 10080\n"
+        "ssh_ws_listener_port: 10022\nssh_ws_bind: 0.0.0.0\n",
+    )
+    with pytest.raises(ConfigError, match="loopback"):
+        Config.load(path, environ={})
+
+
+def test_nginx_443_requires_a_certificate(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path / "deizzen.yaml",
+        "nginx_enabled: true\nssh_ws_port: 443\nssh_ws_relay_port: 10080\n"
+        "ssh_ws_listener_port: 10022\nssh_ws_bind: 127.0.0.1\n",
+    )
+    with pytest.raises(ConfigError, match="nginx_tls_cert"):
+        Config.load(path, environ={})
+
+
+def test_welcome_message_is_loaded_and_rejects_control_characters(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", "welcome_message: |\n  hello {server}\n")
+    assert Config.load(path, environ={}).welcome_message == "hello {server}\n"
+    path = write_config(tmp_path / "deizzen.yaml", 'welcome_message: "bad \\u0000 text"\n')
+    with pytest.raises(ConfigError, match="welcome_message"):
+        Config.load(path, environ={})

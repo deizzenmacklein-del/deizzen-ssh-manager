@@ -254,8 +254,11 @@ sessions ran at the same time: one on 2222 and one on 10022, both for `qa-ws`.
 | `usage show qa-ws` | `SSH direct today 1.4 MiB`, `SSH-WS today 2.7 MiB` |
 | No dedicated listener | the same login is attributed to `ssh` and the screen states that the split is unavailable (ORB-002) |
 
-The relay itself is still absent, so this proves the accounting classification
-when a dedicated listener exists, not an HTTP Custom connection through a relay.
+Phase 8 repeated this through the real relay: a 1 MiB direct session and a 2 MiB
+session through `deizzen-ssh-ws.service` stored `ssh 3201/1052065` and
+`ssh-ws 3237/2101793` bytes for one account, with no duplicate bytes. This is
+the live relay path for ORB-002. The remaining client gap is HTTP Custom itself,
+not the relay.
 
 ### Targeted Xray session termination
 
@@ -331,7 +334,7 @@ targeted termination. The remaining work is tracked by ID in
 | ID | Item | Current state |
 | --- | --- | --- |
 | ORB-001 | Trojan, VLESS and VMess accounting | Implemented and exercised on a real Xray engine: per-user counters, restart handling, quota revocation and targeted session termination. Not verified on a booted Ubuntu host or with third-party clients; shared addresses are not disconnected |
-| ORB-002 | SSH-WS separated from direct SSH | Implemented in the accounting layer for a dedicated `ssh_ws_listener_port`, with a real two-listener test; the relay that would create the WebSocket side is still absent, so the live relay path is unverified |
+| ORB-002 | SSH-WS separated from direct SSH | Implemented and verified end to end: a real relay forwards to the dedicated `ssh_ws_listener_port`, direct 1 MiB and WebSocket 2 MiB produced separate rows, and neither counted the public framing twice |
 | ORB-003 | Exact quota cutoff | Enforcement is at sample time, not at the byte limit. A controlled 1-second, ~1 MiB/s run measured 1,057,114 bytes of overshoot; the guarantee is still the first sample at or above the quota |
 | ORB-004 | Automatic sampling | Implemented and verified on booted Ubuntu 22.04.5/24.04.5: timer firing, `Persistent` catch-up, failure recovery, disable/re-enable, interval change and removal |
 | ORB-005 | Reboot recovery | Implemented and verified with real reboots on both booted Ubuntu releases: ledger, baselines, quota/expiry state and timers survived; no double counting |

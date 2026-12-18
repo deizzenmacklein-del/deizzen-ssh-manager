@@ -69,10 +69,11 @@ Do not include passwords, keys or host details in a public report.
   sshd PAM session stack and that the session records it counts in
   (`/run/utmp`) exist. If either is missing, the operation fails instead of
   writing a limit no service will read.
-* Services DEIZZEN manages in this phase are read through systemd. DEIZZEN can
-  restart Xray after a validated setup, and it can enable, disable, restart or
-  remove only its own collector/expiry timers. It does not start, stop or
-  restart unrelated units.
+* DEIZZEN can restart Xray after a validated setup, enable, disable, restart or
+  remove only its own collector/expiry timers, and install/restart/remove only
+  its own `deizzen-ssh-ws` relay unit. Nginx is reloaded only after the managed
+  site has passed `nginx -t` and `nginx -T`; no unrelated site is rewritten. It
+  does not start, stop or restart unrelated units.
 * The six scheduled units are generated from validated settings and written to
   fixed names under `/etc/systemd/system` (override: `DEIZZEN_SYSTEMD_DIR`) with
   mode 0644. Their service environment pins the config, state, log and secrets
@@ -92,6 +93,20 @@ Do not include passwords, keys or host details in a public report.
   database safety copy on upgrade, and refuses a second non-upgrade install when
   a database exists. `--install-packages` is opt-in and installs only core
   distribution tools.
+* The relay is installed as `deizzen-ssh-ws.service` with `DynamicUser=yes`,
+  `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`, `NoNewPrivileges=yes` and
+  `ProtectSystem=strict`, so it has no root filesystem or credential access. It
+  accepts one configured path and forwards only to the configured loopback sshd
+  port; it never accepts a client-supplied destination, a CONNECT method or a
+  DNS name.
+* The Nginx site is one marked file plus one symlink. `nginx -t` validates the
+  whole configuration, `nginx -T` proves the file is included, and only the
+  configured WebSocket path is proxied. Every other path returns 404. A failed
+  test or reload restores the previous site and symlink.
+* Welcome-banner changes are confined to one marked `sshd_config.d` drop-in and
+  one banner file. `sshd -t` accepts the configuration before a reload, `sshd -T`
+  proves the effective banner, and a failed check restores the previous files.
+  The message is public text; no credential is written into it.
 
 ## Administrator authorization
 
@@ -156,7 +171,8 @@ guessing.
   so the directory must be protected or the archive encrypted before it leaves
   the host. A restore verifies every checksum, keeps a safety archive and a
   rollback copy, and refuses a newer schema or a configuration that points at a
-  different database.
+  different database. It cannot recreate a Linux password; it reports active
+  accounts whose user is missing instead of fabricating one.
 
 ## Login limits
 
@@ -224,45 +240,54 @@ not erase the record of what happened.
 
 ## Known gaps
 
-These are real and must be closed before the affected feature is advertised:
+These are real and must be closed or accepted before the affected feature is
+advertised as fully verified:
 
 1. **Xray on a booted Ubuntu host is unverified.** Systemd timers, SSH usage,
    quota/expiry state and reboot recovery were proven on booted Ubuntu 22.04.5
    and 24.04.5 QEMU guests with systemd PID 1. Those guests had no Xray engine,
    so the Xray systemd unit, engine restart recovery and proxy sampling under
    systemd still need a disposable booted Ubuntu host (ORB-001/ORB-006).
-2. **No authentication.** The interface is a local terminal command wrapped in
-   `sudo`. There is no administrator login, role or permission model, so anyone
-   able to run `deizzen` with `sudo` can manage accounts. Access control is
-   whoever can become root.
+2. **No third-party client is tested.** Proxy share links and the SSH quick field
+   are documented in `docs/CLIENT_COMPATIBILITY.md`; an Xray client verified the
+   protocol and counters, and an OpenSSH client verified the SSH-WebSocket relay,
+   but no Android/desktop HTTP Custom/HTTP Injector application was driven.
 3. **Password state is not re-read.** Lock and unlock are commanded and the
    account shell is verified, but `/etc/shadow` is not inspected, so a hash that
    failed to change would not be detected by DEIZZEN.
-4. **The installer does not exist yet.** Directory permissions, the service
-   account and the `sudoers` rule are documented, not enforced by tooling.
-5. **No rate limiting or lockout protection** for repeated failed commands; this
-   becomes relevant when the interface stops being a local CLI.
-6. **Quotas are sampled, not shaped.** Per-account usage is measured from the
+4. **No rate limiting or lockout protection** for repeated failed administrator
+   logins across processes. The interactive menu allows three attempts in one
+   process; a new process starts a new count.
+5. **Quotas are sampled, not shaped.** Per-account usage is measured from the
    kernel's connection counters at sampling time, so enforcement stops an account
    only when the sweep sees the overshoot. There is no per-packet rate limiter and
    no byte-exact ceiling; `docs/BANDWIDTH_ACCOUNTING.md` states the accuracy.
-   Per-account measurement exists for SSH and for Xray protocols. A proxy
-   identity's established TCP sessions are now closed when its address is unique;
-   a shared address, a UDP/QUIC session or a hidden engine client remains a
-   documented gap.
-7. **Live PAM enforcement was proven in Ubuntu userspaces and on Amazon Linux
+   A proxy identity's established TCP sessions are closed when its address is
+   unique; a shared address, a UDP/QUIC session or a hidden engine client remains
+   a documented gap.
+6. **Live PAM enforcement was proven in Ubuntu userspaces and on Amazon Linux
    2023, not in the booted timer guests.** The booted Ubuntu 22.04.5/24.04.5
    guests accepted real SSH logins, but no stored `maxlogins` limit was exercised
    there. Re-check with `deizzen limits` after installation.
-8. **No third-party client is tested.** Proxy share links and the SSH quick field
-   are documented in `docs/CLIENT_COMPATIBILITY.md`; an Xray client verified the
-   protocol and counters, but no Android/desktop VPN application was driven. The
-   SSH-WebSocket relay does not exist yet.
-9. **Xray is not installed by DEIZZEN.** The administrator must install it,
-   create the service and run `deizzen xray setup`. The API must stay on
-   loopback; the configuration rejects anything else.
-10. **Status screens are not operations.** Screens for features that are not
-   implemented (welcome message, backup, updates) state that plainly and show
-   only facts they can verify. They never change anything.
-11. **The audit log is not tamper-evident.** It is append-only by convention, not
+7. **The relay and Nginx were exercised without a live systemd unit.** A real
+   relay process, real sshd and real Nginx passed the Phase 8 tests, but the
+   generated units were not started by systemd on a booted Ubuntu host. Verify
+   `systemctl status deizzen-ssh-ws` and `systemctl status nginx` after install.
+8. **No ACME issuance or renewal.** `deizzen tls status` reads and validates a
+   supplied certificate; it does not obtain or renew one. The administrator must
+   run certbot (or another ACME client) and point the configuration at the
+   resulting files.
+9. **Backups are not encrypted or copied off-host by DEIZZEN.** The archive and
+   sidecar are 0600 in a 0700 directory, but they are plain `tar.gz`. Encrypt the
+   archive or place the directory on protected storage before copying it. A
+   restore does not recreate Linux users (their passwords are not stored) or Xray
+   clients automatically; it reports missing Linux users and leaves the operator
+   to recreate them deliberately.
+10. **A safe SSH port change is not implemented.** The relay port can be changed
+    with a unit/config rollback; changing sshd's port still requires a recovery
+    session and a disposable host, so DEIZZEN refuses to pretend it is safe.
+11. **Administrator MFA is not implemented.** The role model, scrypt password
+    hashes, eight-hour root-only sessions and backend authorization are in place;
+    a second factor would be a new feature, not a completed one.
+12. **The audit log is not tamper-evident.** It is append-only by convention, not
     cryptographically chained.

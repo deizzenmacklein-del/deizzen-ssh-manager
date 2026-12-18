@@ -87,6 +87,20 @@ Automatic timers are **not** installed by this command. Add them explicitly:
 sudo deizzen schedule install
 ```
 
-DEIZZEN does not create an Xray unit, an Nginx site or a TLS certificate. Those
-remain explicit administrator actions and are tracked in
-[`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md).
+DEIZZEN does not create an Xray unit or obtain a TLS certificate. After the
+installer, these are explicit administrator actions:
+
+```bash
+sudo deizzen relay install       # optional SSH-WebSocket unit
+sudo deizzen nginx apply         # optional Nginx front end, requires nginx
+sudo deizzen welcome set --text "..."   # optional SSH login banner
+```
+
+`deizzen relay install` writes and starts `deizzen-ssh-ws.service`; it does not
+create the dedicated sshd listener, which must be configured separately and
+bound to loopback. `deizzen nginx apply` validates the generated site with
+`nginx -t` and `nginx -T` before reloading and never edits another site.
+`deizzen welcome set` validates the banner with `sshd -t` and `sshd -T`. None of
+these commands installs a package or obtains a certificate; use the distribution
+package manager and an ACME client for that. The remaining open work is tracked
+in [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md).
