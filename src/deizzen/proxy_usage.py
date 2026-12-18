@@ -5,7 +5,9 @@ The source is the engine's own StatsService, reached through the official
 engine started, so the collector stores the last reading per identity and adds
 only the increase. The engine start time comes from ``statssys``; a changed
 engine identity means a restart reset every counter, and the next reading is
-counted from zero instead of being discarded as a negative delta.
+counted from zero instead of being discarded as a negative delta. Because the
+start epoch is derived from a one-second uptime value and the local clock, a
+one-second drift is treated as the same engine rather than as a restart.
 
 Only identities present in ``xray_account_map`` are stored. A client that the
 administrator configured by hand is not an ORBIT account and never receives an
@@ -29,6 +31,26 @@ from .validation import format_bytes
 from .xray import PROXY_PROTOCOLS, XrayBackend
 
 log = get_logger("proxy_usage")
+
+#: ``statssys`` reports uptime in whole seconds, and the start epoch is derived
+#: by subtracting it from the local clock. The two readings can straddle a
+#: second boundary without an engine restart, which would otherwise recount the
+#: whole cumulative counter as new traffic. A restart normally moves the epoch
+#: by more than this; if one happens inside the window, a counter reset is still
+#: caught by the backwards-counter check.
+ENGINE_ID_DRIFT_SECONDS = 2
+
+
+def _same_engine(previous: str, current: str) -> bool:
+    """Whether two derived start epochs describe the same engine process."""
+    if not previous or not current or previous == current:
+        # An unavailable identity is not evidence of a restart. The backwards
+        # counter check still catches a reset that is visible in the counters.
+        return True
+    try:
+        return abs(int(previous) - int(current)) <= ENGINE_ID_DRIFT_SECONDS
+    except (TypeError, ValueError):
+        return False
 
 
 @dataclass(frozen=True)
@@ -166,7 +188,7 @@ def record_xray_sample(
             continue
         seen += 1
         previous = counters_repo.get(mapped.protocol, mapped.email)
-        if previous is None or (engine_id and previous.engine_id != engine_id):
+        if previous is None or not _same_engine(previous.engine_id, engine_id):
             delta_down, delta_up = down, up
         else:
             delta_down = down - previous.down_bytes

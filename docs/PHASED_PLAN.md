@@ -316,7 +316,7 @@ removed to make the phase look complete.
 
 **Verdict: CONDITIONALLY READY — specific limitations remain.**
 
-The release is coherent and internally consistent: 861 tests pass on Python
+The release is coherent and internally consistent: 864 tests pass on Python
 3.10.22 and 3.12.16, lint/format/strict typing are clean, and the release-gate
 run exercised the real relay, Nginx, Xray under systemd, health timer, SSH port
 change and reboot matrix on booted Ubuntu 22.04.5 and 24.04.3. The Phase 7

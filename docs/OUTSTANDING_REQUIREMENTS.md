@@ -135,8 +135,11 @@ matches each `user>>><email>>>traffic>>>uplink/downlink` counter to exactly one
 ORBIT account, and stores the cumulative baseline in `xray_counters`. A repeated
 sample adds zero; a counter that goes backwards is counted from zero; a changed
 engine identity from `statssys` uptime makes the next counter count in full even
-after an Xray restart. The result is written to `usage_daily` and the account
-quota counters with the protocol dimension intact. Quotas use the same
+after an Xray restart. A start-epoch drift of up to two seconds is treated as
+the same engine, because `Uptime` has whole-second resolution; recounting the
+whole counter on a clock tick would inflate usage without traffic. The result
+is written to `usage_daily` and the account quota counters with the protocol
+dimension intact. Quotas use the same
 NORMAL/WARNING/EXHAUSTED/UNKNOWN code; an exhausted proxy account is removed from
 the running engine and the configuration, and the next connection is refused.
 

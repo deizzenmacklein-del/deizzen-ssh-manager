@@ -49,7 +49,10 @@ user>>><email>>>traffic>>>downlink
 `xray_counters` stores the last cumulative value per `(protocol, email)` and the
 engine identity derived from `statssys` `Uptime`. The next sample adds only the
 increase. A counter that went backwards, or an engine identity that changed
-because Xray restarted, is counted from zero. An engine client that has no
+because Xray restarted, is counted from zero. The start epoch is derived from a
+whole-second uptime and the local clock, so a drift of up to two seconds is
+treated as the same engine; that avoids recounting the full counter when a
+sample lands on the other side of a clock tick. An engine client that has no
 `xray_account_map` row is counted as unmapped and never charged to an account.
 The source is only marked measured after a successful sample; before that the
 protocol is `UNKNOWN`, not zero. The same StatsService online map
@@ -148,8 +151,10 @@ The rules that keep totals honest:
    confused with the old connection.
 7. **An Xray restart is a new engine identity.** The uptime from `statssys`
    changes, so the next counter is counted in full even if it is already larger
-   than the old baseline. This is what prevents a restart from silently
-   under-counting or double-counting.
+   than the old baseline. Because uptime has one-second resolution, a start
+   epoch within two seconds is treated as the same engine rather than as a
+   restart; a restart inside that window is still caught by the backwards
+   counter rule.
 
 Restarting DEIZZEN changes nothing: the ledger is SQLite on disk. A reboot does
 not lose history either; it only means open connections are gone. This was

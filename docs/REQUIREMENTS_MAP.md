@@ -246,8 +246,8 @@ as ORB-008 and ORB-009.
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 → 431 → 563 → 616 → 660 → 724 → 734 (Phase 6) → 797 (Phase 7) → 840 (Phase 8) → 861 (release gate); every previous assertion kept except ones whose specified behaviour changed (six timers instead of four, schema 8) |
-| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | 861-test suite on 3.10.22 and 3.12.16 (development host); the 797-test Phase 7 suite also passed on 3.10.12 (Ubuntu 22.04.5) and 3.12.3 (Ubuntu 24.04.3). The release-gate relay/Nginx/Xray/port checks ran on both booted guests, not the full suite inside them |
+| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 → 431 → 563 → 616 → 660 → 724 → 734 (Phase 6) → 797 (Phase 7) → 840 (Phase 8) → 861 (release gate) → 864 after the proxy-accounting drift fix; every previous assertion kept except ones whose specified behaviour changed (six timers instead of four, schema 8) |
+| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | 864-test suite on 3.10.22 and 3.12.16 (development host; 861 at the release gate); the 797-test Phase 7 suite also passed on 3.10.12 (Ubuntu 22.04.5) and 3.12.3 (Ubuntu 24.04.3). The release-gate relay/Nginx/Xray/port checks ran on both booted guests, not the full suite inside them |
 | Lint, format, strict typing | `IMPLEMENTED AND VERIFIED` | `ruff check`, `ruff format --check`, `mypy --strict` |
 | SSH lifecycle on a real host | `IMPLEMENTED AND VERIFIED` | See the verification record |
 | Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` through the release gate: the suite, lint, format and strict typing passed in both official base images; booted QEMU guests with systemd 249/255 ran the collector/expiry/health timers, `Persistent` catch-up, failure recovery, relay, Nginx, Xray under systemd, a safe SSH port change and real reboots with no double count |

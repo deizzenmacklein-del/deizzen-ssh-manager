@@ -88,7 +88,8 @@ open work by ID so it cannot disappear between phases.
   official `xray api statsquery` command on loopback. The counters are
   cumulative; the database stores the last reading per identity and adds only
   the increase. The engine uptime comes from `statssys`, so an engine restart is
-  detected even when the new counter has already passed the old baseline.
+  detected even when the new counter has already passed the old baseline; a
+  one-second clock-boundary drift is not mistaken for a restart.
 * The SSH daily ledger keeps direct SSH and SSH-WebSocket bytes in separate rows
   when the relay forwards to a dedicated local sshd listener
   (`ssh_ws_listener_port`). Both rows belong to the same account and the same
@@ -236,7 +237,7 @@ open work by ID so it cannot disappear between phases.
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest` (861 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.22 and 3.12.16; the 797-test Phase 7 suite also passed on Ubuntu 22.04.5 (3.10.12) and 24.04.3 (3.12.3). Release-gate relay, Nginx, Xray, timer and port checks ran on both booted guests, not the full suite inside them |
+| Tests, lint, format, strict typing | `pytest` (864 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.22 and 3.12.16; the 797-test Phase 7 suite also passed on Ubuntu 22.04.5 (3.10.12) and 24.04.3 (3.12.3). Release-gate relay, Nginx, Xray, timer and port checks ran on both booted guests, not the full suite inside them |
 | Installer | Ran end to end on official Ubuntu 22.04.5 and 24.04.5 root filesystems: preflight passed, venv built, the package installed, the launcher and config were written, schema 8 was created, `deizzen diagnose` ran, and a second `--upgrade` kept the configuration and database. The trees had no PID 1, so timers were not started |
 | Administrator roles | On those Ubuntu trees: the first owner bootstrapped the model, `login` created a `0600` session, `backup create` was refused without a session, a viewer was refused `backup:create` while account reads still worked, and the audit rows were written |
 | Backup and restore | Created, listed, verified and restored on the Ubuntu trees and in the test suite; the restore kept accounts, settings and audit history, wrote a safety archive, migrated schema 8 and reported the files it replaced |

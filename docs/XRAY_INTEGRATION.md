@@ -155,7 +155,9 @@ xray api statssys   --server 127.0.0.1:10085
 3. adds only the increase to `accounts.used_*` and `usage_daily`;
 4. counts from zero when the counter went backwards or the engine identity
    changed. This handles an engine restart even when the new counter has already
-   passed the old baseline;
+   passed the old baseline. The identity is derived from a whole-second uptime,
+   so a start-epoch drift of up to two seconds is treated as the same engine; a
+   restart inside the window is still caught by the backwards-counter rule;
 5. uses the existing `usage_samples` primary key so a replayed sample adds
    nothing.
 

@@ -12,7 +12,7 @@ only "verified" when the check ran and its result was seen.
 | A stored limit is enforced by PAM at login | second `ssh` session refused with `There were too many logins for '<user>'` (exit status 254); limit 2 refused the third session; removing the limit let the next session through | Amazon Linux 2023, Ubuntu 22.04.5, Ubuntu 24.04.5 |
 | The password on the receipt is the real one | the printed password authenticated a real `ssh` login | all three hosts |
 | Detection follows the distribution's PAM chain | Ubuntu ships `session required pam_limits.so` in `/etc/pam.d/sshd`; the Red Hat family reaches it through `session include password-auth`; both are detected, a non-session include is not | unit tests plus the three hosts |
-| Ubuntu 22.04 and 24.04 compatibility | 861-test suite on Python 3.10.22/3.12.16; the 797-test Phase 7 suite also passed on the distro Pythons. `deizzen diagnose`, account lifecycle, PAM enforcement, systemd 249/255 validation, and booted systemd runs with relay, Nginx, Xray, timers, port change and reboots | Ubuntu base images and booted QEMU guests, 22.04.5/24.04.3; the booted guests ran scripted operational checks, not the full suite |
+| Ubuntu 22.04 and 24.04 compatibility | 864-test suite on Python 3.10.22/3.12.16 (861 at the release gate); the 797-test Phase 7 suite also passed on the distro Pythons. `deizzen diagnose`, account lifecycle, PAM enforcement, systemd 249/255 validation, and booted systemd runs with relay, Nginx, Xray, timers, port change and reboots | Ubuntu base images and booted QEMU guests, 22.04.5/24.04.3; the booted guests ran scripted operational checks, not the full suite |
 | No password reaches a log, the database or a command line | `grep` over `application.log` and `audit.log` after a full lifecycle | development host |
 | Per-account bandwidth is measured, not estimated | a real 4 MiB transfer attributed to the right account to the byte (`bytes_acked:5681942` stored as `5681942`), a second sample adding `0 B`, unrelated connections excluded | Ubuntu 22.04.5 with a real `sshd` and client |
 | An exhausted SSH quota really stops the account | quota 1 MiB -> `1 suspended`; `/usr/sbin/nologin`, locked password, both open sessions terminated, next login `Permission denied` (exit 5); raise quota + `activate` restored login | Ubuntu 22.04.5 |
@@ -143,6 +143,17 @@ managed block inserted before `Match` (a `Port` after `Match` would never take
 effect); and an unreadable sshd file (including one with non-UTF-8 bytes) or an
 unwritable backup directory is reported as a normal command error instead of a
 traceback. `tests/test_ssh_port.py` covers these paths.
+
+A release-gate follow-up found a proxy-accounting hazard: `xray api statssys`
+reports `Uptime` in whole seconds, and deriving the engine start epoch from
+`time.time() - Uptime` flipped the value by one second between polls of a real
+Xray 26.11.9 process (`1797574431` / `1797574432`) even though the engine had not
+restarted. The collector treated each flip as a new engine and would count the
+whole cumulative counter again, inflating usage without traffic. It now treats
+up to two seconds of start-epoch drift as the same engine; a restart that moves
+the epoch further, or whose counters go backwards, still counts from zero.
+`tests/test_proxy_usage.py` covers the drift, the real restart and an empty
+identity that appears on a later sample.
 
 ### Still not verified
 
@@ -796,7 +807,9 @@ pytest
 ```
 
 Result on 2026-12-18: lint, format and strict typing clean; `pytest` 861 passed
-on Python 3.12.16 and on Python 3.10.22. The 797-test Phase 7 suite had passed on
+on Python 3.12.16 and on Python 3.10.22. The post-gate proxy-accounting drift fix
+adds three regression tests; the current suite is 864 and passes on both
+development Pythons. The 797-test Phase 7 suite had passed on
 Python 3.10.12 and 3.12.3 in the Ubuntu 22.04.5/24.04.3 userspaces. The
 release-gate section above then ran the scripted operational matrix inside the
 booted guests.
