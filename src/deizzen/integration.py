@@ -425,6 +425,20 @@ def certificate_candidates(
     return tuple(unique)
 
 
+def _inspect_candidate(cert: Path, key: Path) -> tuple[bool, str]:
+    """Whether a pair is present, or why it could not be inspected.
+
+    ``Path.is_file`` raises ``PermissionError`` when a parent directory cannot
+    be traversed, which is the normal state of ``/root/.acme.sh`` for an
+    unprivileged process. Discovery is read-only: an inaccessible location must
+    be reported as unavailable, never abort the whole inventory.
+    """
+    try:
+        return cert.is_file() and key.is_file(), ""
+    except OSError as exc:
+        return False, f"cannot inspect the pair: {exc}"
+
+
 def discover_certificates(
     config: Config,
     runner: CommandRunner,
@@ -434,7 +448,14 @@ def discover_certificates(
     """Find and validate existing certificate pairs for the configured domain."""
     found: list[CertificateOption] = []
     for source, cert, key in certificate_candidates(config, filesystem=filesystem):
-        if not cert.is_file() or not key.is_file():
+        present, detail = _inspect_candidate(cert, key)
+        if not present:
+            if detail:
+                found.append(
+                    CertificateOption(
+                        source, cert, key, TlsReading(cert, key, False, detail=detail)
+                    )
+                )
             continue
         found.append(CertificateOption(source, cert, key, check_tls(cert, key, runner)))
     return tuple(found)

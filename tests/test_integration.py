@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from deizzen import integration
 from deizzen.config import Config
 from deizzen.run import Command, CommandResult
@@ -162,6 +164,32 @@ def test_certificate_candidates_cover_letsencrypt_and_acmesh(
     rendered = "\n".join(str(cert) for _source, cert, _key in paths)
     assert "letsencrypt/live/panel.example.com" in rendered
     assert "acme.sh" in rendered
+
+
+def test_an_inaccessible_certificate_location_is_reported_not_fatal(
+    config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Unreadable:
+        def __init__(self, path: Path) -> None:
+            self.path = path
+
+        def is_file(self) -> bool:
+            raise PermissionError(13, "Permission denied", str(self.path))
+
+        def __str__(self) -> str:
+            return str(self.path)
+
+    cert = Unreadable(Path("/root/.acme.sh/panel.example.com_ecc/fullchain.cer"))
+    key = Unreadable(Path("/root/.acme.sh/panel.example.com_ecc/panel.example.com.key"))
+    monkeypatch.setattr(
+        integration,
+        "certificate_candidates",
+        lambda config, **_kwargs: (("acme.sh (ecc)", cert, key),),
+    )
+    options = integration.discover_certificates(config, FakeHost())
+    assert len(options) == 1
+    assert options[0].usable is False
+    assert "Permission denied" in options[0].summary()
 
 
 def test_read_listeners_falls_back_without_claiming_owners() -> None:

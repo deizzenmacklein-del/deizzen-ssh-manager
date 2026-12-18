@@ -54,10 +54,14 @@ def make_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> commands.Ap
         + "\n",
         encoding="utf-8",
     )
+    sshd_config = tmp_path / "ssh" / "sshd_config"
+    sshd_config.parent.mkdir()
+    sshd_config.write_text("# managed by tests\n", encoding="utf-8")
     paths = Paths(
         config_file=config_file,
         state_dir=tmp_path / "state",
         log_dir=tmp_path / "log",
+        sshd_config=sshd_config,
         secrets_dir=tmp_path / "secrets",
         systemd_dir=tmp_path / "systemd",
     )
@@ -81,6 +85,7 @@ def make_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> commands.Ap
         runner=NoopRunner(),
         actor="installer",
         now=NOW,
+        host_root=tmp_path,
         fixed_time=True,
     )
 

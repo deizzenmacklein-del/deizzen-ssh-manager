@@ -121,6 +121,9 @@ class AppContext:
     lookup: LookupFn = passwd_lookup
     #: Where process identities are read from; a test seam, ``/proc`` in production.
     proc_root: Path = PROC_ROOT
+    #: Root of the host filesystem used by read-only inventory commands; a test
+    #: seam, ``/`` in production.
+    host_root: Path = Path("/")
     dry_run_override: bool = False
     #: True when the caller supplied a fixed clock, which tests do and the menu
     #: does not: the interactive dashboard must show the real time.
@@ -144,6 +147,7 @@ class AppContext:
         clock: datetime | None = None,
         lookup: LookupFn = passwd_lookup,
         proc_root: Path = PROC_ROOT,
+        host_root: Path = Path("/"),
     ) -> AppContext:
         config = Config.load(config_path)
         effective_runner: CommandRunner = runner or SubprocessRunner()
@@ -155,6 +159,7 @@ class AppContext:
             now=clock or utcnow(),
             lookup=lookup,
             proc_root=proc_root,
+            host_root=host_root,
             dry_run_override=dry_run,
             fixed_time=clock is not None,
         )
@@ -1635,6 +1640,7 @@ def integration_plan_text(context: AppContext) -> str:
     plan = build_plan(
         context.config,
         context.runner,
+        filesystem=context.host_root,
         now=format_local(context.now, context.config.tz),
     )
     return plan.render()
@@ -1642,7 +1648,7 @@ def integration_plan_text(context: AppContext) -> str:
 
 def certificate_discovery_text(context: AppContext) -> str:
     """List certificate locations found for the configured domain."""
-    options = discover_certificates(context.config, context.runner)
+    options = discover_certificates(context.config, context.runner, filesystem=context.host_root)
     lines = ["DEIZZEN ORBIT certificate discovery"]
     if context.config.primary_domain is None:
         lines.append("No primary domain is configured; set one before looking for a certificate.")

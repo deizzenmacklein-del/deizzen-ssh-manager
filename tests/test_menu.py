@@ -40,10 +40,14 @@ def context(
     (pam_dir / "sshd").write_text("session required pam_limits.so\n", encoding="utf-8")
     utmp_file = tmp_path / "utmp"
     utmp_file.touch()
+    sshd_config = tmp_path / "ssh" / "sshd_config"
+    sshd_config.parent.mkdir()
+    sshd_config.write_text("# managed by tests\n", encoding="utf-8")
     paths = Paths(
         config_file=config_file,
         state_dir=tmp_path / "state",
         log_dir=tmp_path / "log",
+        sshd_config=sshd_config,
         limits_file=tmp_path / "limits.d" / "deizzen.conf",
         pam_dir=pam_dir,
         utmp_file=utmp_file,
@@ -64,6 +68,7 @@ def context(
         actor="tester",
         now=NOW,
         lookup=fake_host.lookup,
+        host_root=tmp_path,
         fixed_time=True,
     )
 

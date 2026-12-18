@@ -192,7 +192,11 @@ def _configure_tls(
     if options.certificate is not None and options.key is not None:
         return _publish_and_configure(context, collector, options.certificate, options.key)
     discovered = [
-        option for option in discover_certificates(context.config, context.runner) if option.usable
+        option
+        for option in discover_certificates(
+            context.config, context.runner, filesystem=context.host_root
+        )
+        if option.usable
     ]
     if discovered:
         option = discovered[0]

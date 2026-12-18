@@ -279,13 +279,18 @@ def utmp_file(state_dir: Path) -> Path:
 
 @pytest.fixture
 def paths(state_dir: Path, utmp_file: Path) -> Paths:
+    ssh_dir = state_dir / "ssh"
+    ssh_dir.mkdir(parents=True, exist_ok=True)
+    sshd_config = ssh_dir / "sshd_config"
+    sshd_config.write_text("# managed by tests\n", encoding="utf-8")
     return Paths(
         config_file=state_dir / "deizzen.yaml",
         state_dir=state_dir,
         log_dir=state_dir / "log",
         utmp_file=utmp_file,
-        # Keep the credential store and units inside the test directory: a test
-        # must never read or write the real /etc/deizzen/secrets.
+        # Keep host files inside the test directory: a test must never read or
+        # write /etc/ssh, /etc/deizzen/secrets or the real systemd units.
+        sshd_config=sshd_config,
         secrets_dir=state_dir / "secrets",
         systemd_dir=state_dir / "systemd",
     )

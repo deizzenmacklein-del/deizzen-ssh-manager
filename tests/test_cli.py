@@ -40,12 +40,16 @@ def installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: FakeHost
     pam_dir.mkdir()
     (pam_dir / "sshd").write_text("session required pam_limits.so\n", encoding="utf-8")
     (pam_dir / "utmp").touch()
+    sshd_config = state / "ssh" / "sshd_config"
+    sshd_config.parent.mkdir()
+    sshd_config.write_text("# managed by tests\n", encoding="utf-8")
     config.write_text(
         "primary_domain: panel.example.com\n"
         "ssh_port: 22\n"
         "ssh_ws_port: 80\n"
         "timezone: UTC\n"
         "environment: lab\n"
+        f"sshd_config_path: {sshd_config}\n"
         f"limits_file: {state / 'limits.d' / 'deizzen.conf'}\n"
         f"pam_dir: {pam_dir}\n"
         f"utmp_file: {pam_dir / 'utmp'}\n",
@@ -60,7 +64,13 @@ def installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: FakeHost
     original_build = AppContext.build
 
     def build_with_fake_host(**kwargs: object) -> AppContext:
-        return original_build(runner=host, lookup=host.lookup, actor="tester", **kwargs)  # type: ignore[arg-type]
+        return original_build(
+            runner=host,
+            lookup=host.lookup,
+            actor="tester",
+            host_root=tmp_path,
+            **kwargs,  # type: ignore[arg-type]
+        )
 
     monkeypatch.setattr(AppContext, "build", staticmethod(build_with_fake_host))
     monkeypatch.setattr("os.geteuid", lambda: 0, raising=False)
