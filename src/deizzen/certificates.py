@@ -1,9 +1,11 @@
 """Point the managed Nginx site and Xray inbounds at an existing certificate.
 
-DEIZZEN does not issue or renew certificates. This module makes the safe part of
-the hand-off explicit: validate the supplied files with OpenSSL, save the paths,
-and update only the managed Xray inbounds that already exist. Nginx is deployed
-by the existing ``nginx apply`` operation after the paths are saved.
+This module handles an existing certificate pair. Issuance and renewal through
+the host's certbot live in :mod:`deizzen.acme`; both paths end in the same
+validation here. It makes the safe part of the hand-off explicit: validate the
+supplied files with OpenSSL, save the paths, and update only the managed Xray
+inbounds that already exist. Nginx is deployed by the existing ``nginx apply``
+operation after the paths are saved.
 
 A certificate that cannot be read, does not match its key, or has expired is
 refused before any file is written. Existing inbounds are staged and validated

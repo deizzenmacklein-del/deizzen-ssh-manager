@@ -35,6 +35,11 @@ Do not include passwords, keys or host details in a public report.
   (`scrypt$N$r$p$salt$hash`). `deizzen admin add`/`admin passwd` read the value
   from a prompt or standard input, never from argv. A login session file contains
   a random token, the administrator name and an expiry, never the password.
+* A generated client configuration contains the proxy secret. The viewer role is
+  denied `secret:read`; only owner, admin and operator can display, export or
+  reconfigure a credential. `deizzen client-config --output` creates the file
+  with mode 0600, refuses to follow a symlink, refuses to overwrite without
+  `--force`, and writes an audit row containing the path but not the secret.
 
 ## Command execution
 
@@ -304,10 +309,13 @@ advertised as fully verified:
    and Xray units were started by systemd on booted Ubuntu and survived reboot;
    an SSH login through Nginx -> relay -> sshd worked. The guests had no network
    card, so provider firewall rules, NAT and a public DNS change were not tested.
-8. **No ACME issuance or renewal.** `deizzen tls status` reads and validates a
-   supplied certificate; it does not obtain or renew one. The administrator must
-   run certbot (or another ACME client) and point the configuration at the
-   resulting files.
+8. **ACME is a certbot wrapper, and no live CA run was performed.** `deizzen tls
+   issue` uses certbot's HTTP-01 webroot challenge; `deizzen tls renew` renews
+   one named certificate. Both require the distribution `certbot` and a webroot
+   already served on port 80, and both validate the pair before deployment. A
+   staging certificate is never deployed. DEIZZEN does not install certbot,
+   implement ACME itself, or change firewall/DNS records; a missing client or an
+   unreachable challenge fails without touching the current configuration.
 9. **Backups are not encrypted or copied off-host by DEIZZEN.** The archive and
    sidecar are 0600 in a 0700 directory, but they are plain `tar.gz`. Encrypt the
    archive or place the directory on protected storage before copying it. A

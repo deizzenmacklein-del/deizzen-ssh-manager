@@ -47,8 +47,12 @@ installs Xray, Nginx, a relay or a certificate tool.
 | `/var/log/deizzen` | application and audit logs | 0750 |
 | `/usr/local/bin/deizzen` | generated launcher | 0755 |
 
-An existing configuration is never overwritten. `--force-config` is the only way
-to rewrite it, and it is not needed for an upgrade.
+The installer asks for the primary domain when `--domain` is not supplied, and
+validates it before writing. The completion report prints the effective domain,
+or says `not configured` with the command to set it later. The value is used by
+every SSH/proxy receipt and payload. An existing configuration is never
+overwritten; an upgrade keeps its domain. `--force-config` is the only way to
+rewrite it, and it is not needed for an upgrade.
 
 ## Upgrade
 
@@ -87,7 +91,7 @@ Automatic timers are **not** installed by this command. Add them explicitly:
 sudo deizzen schedule install
 ```
 
-DEIZZEN does not install Nginx or obtain a TLS certificate. After the installer,
+DEIZZEN does not install Nginx or a certificate client. After the installer,
 these are explicit administrator actions:
 
 ```bash
@@ -98,6 +102,8 @@ sudo deizzen ssh-port ws-add 10022 --yes   # relay-facing sshd listener
 sudo deizzen relay set-port 8080 # optional SSH-WebSocket unit and public port
 sudo deizzen nginx apply         # optional Nginx front end, requires nginx
 sudo deizzen welcome set --text "..."   # optional SSH login banner
+sudo deizzen tls issue --email admin@example.com --webroot /var/www/html  # certbot
+sudo deizzen client-config <user> --protocol trojan --output /secure/user.json
 sudo deizzen ssh-port status     # inspect the SSH listener
 sudo deizzen ssh-port set 2200 --yes    # guarded port change; open 2200 first
 ```
@@ -109,9 +115,10 @@ creates `deizzen-xray.service`; `deizzen xray setup <protocol>` adds the inbound
 refuses to start when that target is not listening.
 `deizzen nginx apply` validates the generated site with `nginx -t` and `nginx -T`
 before reloading and never edits another site. `deizzen welcome set` validates
-the banner with `sshd -t` and `sshd -T`. None of these commands installs Nginx or
-obtains a certificate; use the distribution package manager and an ACME client
-for that. The coexistence workflow is in
+the banner with `sshd -t` and `sshd -T`. None of these commands installs Nginx. For a certificate, install the
+distribution `certbot` package and use `deizzen tls issue`/`tls renew` with an
+existing webroot, or point the configuration at a pair another ACME client
+maintains. The coexistence workflow is in
 [`PRODUCTION_SETUP.md`](PRODUCTION_SETUP.md).
 
 `deizzen ssh-port set <port> --yes` keeps a timestamped backup of the active

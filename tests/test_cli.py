@@ -766,3 +766,29 @@ def test_provision_tls_rejects_a_half_supplied_pair(
     assert code == 1
     assert out == ""
     assert "--cert and --key" in err
+
+
+def test_tls_issue_reports_a_missing_certbot_without_writing(
+    capsys: pytest.CaptureFixture[str], installation: Path
+) -> None:
+    code, out, err = run(
+        capsys, "tls", "issue", "--email", "admin@example.com", "--webroot", str(installation)
+    )
+    assert code == 1
+    assert "certbot is not installed" in err or "certbot is not installed" in out
+
+
+def test_client_config_requires_a_known_proxy_account(
+    capsys: pytest.CaptureFixture[str], installation: Path
+) -> None:
+    code, out, err = run(
+        capsys,
+        "client-config",
+        "missing",
+        "--protocol",
+        "vless",
+        "--output",
+        str(installation / "missing.json"),
+    )
+    assert code == 1
+    assert "missing" in (out + err).lower()

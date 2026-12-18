@@ -25,7 +25,7 @@ backend. The menu is only a front end; a viewer cannot bypass it with the CLI.
 | `owner` | everything, including managing administrators |
 | `admin` | SSH and proxy accounts, quotas, settings, maintenance, backup and restore, diagnostics |
 | `operator` | SSH/proxy account changes, quotas, manual sampling, backup creation, diagnostics |
-| `viewer` | read-only account and dashboard access, diagnostics |
+| `viewer` | read-only account and dashboard access, diagnostics; cannot read a password, UUID or client configuration |
 
 Creating, demoting, disabling or removing an administrator requires `owner`. The
 last enabled owner cannot be demoted, disabled or removed.
@@ -74,7 +74,8 @@ root-only session files were re-read in Phase 8. The review confirmed:
   command, because the session and admin row are re-read;
 * the last enabled owner cannot be demoted, disabled or removed;
 * all mutating commands call `require_privileges`, and that calls the backend
-  permission check before the host command runs.
+  permission check before the host command runs. A generated client file contains
+the proxy secret, so it is a `secret:read` operation and is refused to a viewer.
 
 Open items, not implemented in this phase:
 

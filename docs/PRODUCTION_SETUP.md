@@ -124,7 +124,8 @@ The debug API stays on `127.0.0.1:10085`. Do not expose it publicly.
 
 ## 4. TLS certificate hand-off
 
-DEIZZEN does not issue or renew certificates. Find what the host already has:
+DEIZZEN can wrap the host's `certbot` for issuance/renewal, or deploy a pair an
+existing ACME client already maintains. Find what the host already has first:
 
 ```bash
 sudo deizzen provision tls
@@ -141,12 +142,34 @@ sudo deizzen provision tls --cert /etc/letsencrypt/live/sni.example.com/fullchai
 
 This refuses an unreadable, mismatched or expired pair. It updates the Nginx
 and/or Xray paths and rewrites the TLS settings of existing managed Xray
-inbounds; it does not issue a certificate. Deploy the Nginx side separately:
+inbounds. Deploy the Nginx side separately:
 
 ```bash
 sudo deizzen nginx status
 sudo deizzen nginx apply
 ```
+
+If the host has certbot and an existing webroot served on port 80, DEIZZEN can
+request the certificate itself:
+
+```bash
+# Review the plan first; the real request needs a public, resolving domain.
+sudo deizzen tls issue --email admin@example.com --webroot /var/www/html --staging
+sudo deizzen tls issue --email admin@example.com --webroot /var/www/html
+sudo deizzen tls renew
+```
+
+`--staging` uses an isolated `/etc/letsencrypt-staging` config/archive and
+deliberately does not deploy the untrusted certificate. A real issue/renew
+validates the new pair (existence, key match,
+expiry, chain) before saving paths or updating managed Xray inbounds. Certbot
+must already be installed, the webroot must be the one the existing web server
+serves on port 80, and DNS/firewall access must be correct. DEIZZEN does not
+install certbot, take over port 80, or change DNS or firewall rules. If the web
+server owns 80/443, use its webroot and keep it running; do not stop
+OpenLiteSpeed or CyberPanel.
+
+The older manual hand-off remains supported.
 
 The managed Xray unit runs as `deizzen-xray` with `ProtectHome=yes`. The private
 key must be readable by that group (typically `chgrp deizzen-xray <key>` and

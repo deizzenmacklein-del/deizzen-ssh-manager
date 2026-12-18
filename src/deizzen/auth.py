@@ -79,6 +79,9 @@ class Role(str, Enum):
 class Permission(str, Enum):
     ACCOUNT_READ = "account:read"
     ACCOUNT_WRITE = "account:write"
+    #: Reading or exporting a credential. A viewer can inspect account records
+    #: but must not be able to retrieve a password or client secret.
+    SECRET_READ = "secret:read"
     PROXY_WRITE = "proxy:write"
     QUOTA_WRITE = "quota:write"
     MAINTENANCE_RUN = "maintenance:run"
@@ -96,6 +99,7 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
         {
             Permission.ACCOUNT_READ,
             Permission.ACCOUNT_WRITE,
+            Permission.SECRET_READ,
             Permission.PROXY_WRITE,
             Permission.QUOTA_WRITE,
             Permission.MAINTENANCE_RUN,
@@ -107,6 +111,7 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
         {
             Permission.ACCOUNT_READ,
             Permission.ACCOUNT_WRITE,
+            Permission.SECRET_READ,
             Permission.PROXY_WRITE,
             Permission.QUOTA_WRITE,
             Permission.MAINTENANCE_RUN,

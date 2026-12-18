@@ -165,6 +165,8 @@ def test_install_writes_config_venv_launcher_and_migrates(tmp_path: Path) -> Non
         report=good_preflight(),
     )
     assert report.schema == migrations.latest_version()
+    assert report.domain == "panel.example.com"
+    assert "domain  : panel.example.com" in report.render()
     assert paths.config_file.is_file()
     assert paths.launcher.is_file()
     assert os.access(paths.launcher, os.X_OK)
@@ -195,7 +197,27 @@ def test_existing_config_is_preserved_on_upgrade(tmp_path: Path) -> None:
     )
     assert paths.config_file.read_text(encoding="utf-8") == before
     assert paths.config_file in report.preserved
+    assert report.domain == "old.example.com"
+    assert "domain  : old.example.com" in report.render()
     assert report.safety_copy is not None and report.safety_copy.is_file()
+
+
+def test_dry_run_reports_the_domain_it_would_preserve(tmp_path: Path) -> None:
+    paths = temp_paths(tmp_path)
+    runner = FakeInstallRunner()
+    installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, domain="old.example.com"),
+        runner=runner,
+        report=good_preflight(),
+    )
+    report = installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, upgrade=True, dry_run=True),
+        runner=runner,
+        report=good_preflight(),
+    )
+    assert report.dry_run is True
+    assert report.domain == "old.example.com"
+    assert "domain  : old.example.com" in report.render()
 
 
 def test_upgrade_without_configuration_is_refused(tmp_path: Path) -> None:

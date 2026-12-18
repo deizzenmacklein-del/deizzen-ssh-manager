@@ -26,6 +26,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
+import yaml
+
 from . import __version__, migrations
 from .database import Database
 from .errors import DeizzenError, ValidationError
@@ -140,6 +142,7 @@ class InstallOptions:
 class InstallReport:
     version: str
     paths: InstallPaths
+    domain: str | None = None
     created: tuple[Path, ...] = ()
     preserved: tuple[Path, ...] = ()
     commands: tuple[str, ...] = ()
@@ -156,6 +159,7 @@ class InstallReport:
             f"  data    : {self.paths.state_dir}",
             f"  launcher: {self.paths.launcher}",
             f"  schema  : {self.schema}",
+            "  domain  : " + (self.domain or "not configured (use 'deizzen domain set <name>')"),
         ]
         if self.dry_run:
             lines.append("DRY RUN: no file was written and no database was changed.")
@@ -467,6 +471,17 @@ exec {_shell_quote(paths.app_dir / "venv" / "bin" / "python")} -m deizzen "$@"
 """
 
 
+def _config_domain(path: Path) -> str | None:
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    value = data.get("primary_domain")
+    return str(value) if value else None
+
+
 def _config_has_domain(path: Path) -> bool:
     """Read the one setting the installer needs without importing PyYAML."""
     try:
@@ -533,9 +548,13 @@ def install(
     if existing_config and not options.upgrade and database.path.exists():
         raise InstallError("an installation already exists; re-run with --upgrade to keep its data")
     if options.dry_run:
+        report_domain = domain
+        if existing_config and not options.force_config:
+            report_domain = _config_domain(paths.config_file) or domain
         return InstallReport(
             version=__version__,
             paths=paths,
+            domain=report_domain,
             warnings=tuple(check.detail for check in preflight.warnings),
             dry_run=True,
         )
@@ -559,8 +578,10 @@ def install(
         elif directory == paths.secrets_dir:
             os.chmod(directory, 0o700)
 
+    effective_domain = domain
     if existing_config and not options.force_config:
         preserved.append(paths.config_file)
+        effective_domain = _config_domain(paths.config_file) or domain
         warnings.append("existing configuration was preserved")
         if domain:
             warnings.append(
@@ -641,6 +662,7 @@ def install(
     return InstallReport(
         version=__version__,
         paths=paths,
+        domain=effective_domain,
         created=tuple(created),
         preserved=tuple(preserved),
         commands=tuple(commands),

@@ -18,10 +18,12 @@ from pathlib import Path
 
 from . import auth, console, migrations, nginx, protocols, quotas, relay, scheduler, usage, welcome
 from .accounts import XrayAccountMapRepository
+from .acme import issue_certificate, renew_certificate
 from .audit import AuditLog, OperationLog
 from .auth import Admin, AuthError, Permission, Role
 from .backup import BackupEntry, BackupManager, BackupResult, RestoreResult, Verification
 from .certificates import CertificateChange, apply_certificate
+from .clientconfig import DEFAULT_SOCKS_PORT, render_client_config
 from .config import Config
 from .config_writer import write_setting, write_settings
 from .dashboard import DashboardData, DatabaseInfo, render_dashboard
@@ -726,6 +728,7 @@ def list_proxy_accounts(
 
 def proxy_connection_info(context: AppContext, protocol: Protocol, username: str) -> str:
     """Show the client fields and share link for an existing proxy account."""
+    context.require_permission(Permission.SECRET_READ)
     context.migrate()
     service = context.proxy_service()
     account = service.get_account(username, protocol)
@@ -739,6 +742,83 @@ def proxy_connection_info(context: AppContext, protocol: Protocol, username: str
         context.config.tz,
         context.now,
         heading=f"{protocol.label} CONNECTION INFORMATION - {account.username.upper()}",
+    )
+
+
+def export_proxy_config(
+    context: AppContext,
+    protocol: Protocol,
+    username: str,
+    output: Path | None = None,
+    *,
+    force: bool = False,
+    socks_port: int = DEFAULT_SOCKS_PORT,
+) -> str:
+    """Generate a client configuration and optionally save it as a 0600 file.
+
+    The returned text is sensitive: it contains the credential. Printing it is
+    an explicit administrator action, not a side effect of listing accounts.
+    """
+    context.require_permission(Permission.SECRET_READ)
+    context.migrate()
+    service = context.proxy_service()
+    account = service.get_account(username, protocol)
+    credential = service.credential(account)
+    inbound = context.engine().inbound(protocol)
+    host = context.config.receipt_host
+    if not host:
+        raise ValidationError(
+            "no primary domain is configured; set one with 'deizzen domain set <domain>' "
+            "before exporting a client configuration"
+        )
+    text = render_client_config(protocol, credential, inbound, host, account.username, socks_port)
+    header = [
+        f"{protocol.label} CLIENT CONFIGURATION - {account.username.upper()}",
+        f"Server: {host}",
+        f"Port: {inbound.port}",
+        f"Transport: {inbound.network}",
+        f"Security: {inbound.security}",
+    ]
+    if inbound.path:
+        header.append(f"Path: {inbound.path}")
+    if output is None:
+        return "\n".join([*header, "", text])
+
+    target = Path(output).expanduser()
+    if target.exists() and not force:
+        raise ValidationError(f"{target} already exists; pass --force to replace it")
+    if target.is_symlink():
+        raise ValidationError(f"{target} is a symbolic link; choose a regular file")
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(target, flags, 0o600)
+    except OSError as exc:
+        raise ValidationError(f"cannot write {target}: {exc}") from exc
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    finally:
+        with contextlib.suppress(OSError):
+            os.chmod(target, 0o600)
+    with context.database.session() as connection:
+        AuditLog(connection, context.config.environment).record(
+            actor=context.actor,
+            action="proxy.config_export",
+            target=f"{protocol.value}:{account.username}",
+            outcome="success",
+            detail=f"wrote {target}",
+            when=context.now,
+        )
+    return "\n".join(
+        [
+            *header,
+            "",
+            f"Configuration file: {target} (mode 0600)",
+            f"Local SOCKS listener: 127.0.0.1:{socks_port}",
+            "The file contains the account secret. Move it through a secure channel and "
+            "delete it when it is no longer needed.",
+        ]
     )
 
 
@@ -1567,7 +1647,7 @@ def certificate_discovery_text(context: AppContext) -> str:
         lines.append("No certificate/key pair was found in the known locations.")
         lines.append(
             "Point nginx_tls_cert/nginx_tls_key and xray_tls_cert/xray_tls_key at an "
-            "existing pair, or issue one with an ACME client. DEIZZEN does not issue certificates."
+            "existing pair, or issue one with 'deizzen tls issue'."
         )
         return "\n".join(lines)
     for option in options:
@@ -2408,19 +2488,83 @@ def nginx_remove(context: AppContext) -> str:
     return change.summary()
 
 
+def tls_issue(
+    context: AppContext,
+    *,
+    domain: str | None = None,
+    email: str = "",
+    webroot: Path | None = None,
+    services: str = "both",
+    staging: bool = False,
+) -> str:
+    """Issue one ACME certificate through the host's certbot installation."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    result = issue_certificate(
+        context.config,
+        context.runner,
+        domain=domain,
+        email=email,
+        webroot=webroot,
+        services=services,
+        staging=staging,
+        dry_run=context.dry_run,
+    )
+    if not context.dry_run:
+        with context.database.session() as connection:
+            AuditLog(connection, context.config.environment).record(
+                actor=context.actor,
+                action="tls.issue",
+                target=result.domain,
+                outcome="success",
+                detail=f"certificate={result.cert}; services={services}",
+                when=context.now,
+            )
+    return result.render()
+
+
+def tls_renew(
+    context: AppContext,
+    *,
+    domain: str | None = None,
+    services: str = "both",
+) -> str:
+    """Renew one ACME certificate and deploy it through the validated path."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    result = renew_certificate(
+        context.config,
+        context.runner,
+        domain=domain,
+        services=services,
+        dry_run=context.dry_run,
+    )
+    if not context.dry_run:
+        with context.database.session() as connection:
+            AuditLog(connection, context.config.environment).record(
+                actor=context.actor,
+                action="tls.renew",
+                target=result.domain,
+                outcome="success",
+                detail=f"certificate={result.cert}; services={services}",
+                when=context.now,
+            )
+    return result.render()
+
+
 def tls_status_text(context: AppContext) -> str:
     cert = context.config.nginx_tls_cert
     key = context.config.nginx_tls_key
     if cert is None or key is None:
         return (
             "No Nginx TLS certificate is configured.\n"
-            "Set nginx_tls_cert and nginx_tls_key in deizzen.yaml. DEIZZEN does not "
-            "issue certificates; use an ACME client (for example certbot) first."
+            "Issue one with 'deizzen tls issue --email <address> --webroot <dir>' (certbot "
+            "must be installed), or set nginx_tls_cert and nginx_tls_key for an existing pair."
         )
     reading = nginx.check_tls(cert, key, context.runner)
     return reading.summary() + (
         "\nDEIZZEN reports certificate state and deploys the paths through the managed "
-        "Nginx site. Issuance and renewal remain the ACME client's job."
+        "Nginx site. Renew with 'deizzen tls renew' or your existing ACME automation."
     )
 
 

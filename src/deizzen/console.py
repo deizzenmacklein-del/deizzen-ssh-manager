@@ -16,6 +16,7 @@ import os
 import re
 import sys
 import textwrap
+import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TextIO
@@ -39,8 +40,20 @@ MIN_WIDTH = 40
 MAX_WIDTH = 100
 
 BAR_WIDTH = 18
-BAR_FILLED = "="
-BAR_EMPTY = "-"
+BAR_FILLED = "█"
+BAR_EMPTY = "░"
+
+#: Box drawing characters for the ORBIT panels. They are single width on the
+#: terminals DEIZZEN supports; the ASCII frame is deliberately not used because
+#: the console is a product surface, not a log dump.
+FRAME_TOP_LEFT = "┌"
+FRAME_TOP_RIGHT = "┐"
+FRAME_BOTTOM_LEFT = "└"
+FRAME_BOTTOM_RIGHT = "┘"
+FRAME_HORIZONTAL = "─"
+FRAME_VERTICAL = "│"
+FRAME_LEFT_TEE = "├"
+FRAME_RIGHT_TEE = "┤"
 
 
 @dataclass(frozen=True)
@@ -108,9 +121,32 @@ def stream_theme(stream: TextIO | None = None) -> Theme:
     return Theme(enabled=colour_enabled(stream))
 
 
+def _character_width(character: str) -> int:
+    """Terminal columns used by one character.
+
+    East Asian wide characters and emoji occupy two cells. Counting them as one
+    would make a coloured panel visibly ragged on a phone terminal.
+    """
+    if not character:
+        return 0
+    if unicodedata.combining(character):
+        return 0
+    code = ord(character)
+    if unicodedata.east_asian_width(character) in {"W", "F"}:
+        return 2
+    if 0x1F000 <= code <= 0x1FAFF:
+        return 2
+    return 1
+
+
+def display_width(text: str) -> int:
+    """Columns a plain string occupies, independent of any styling."""
+    return sum(_character_width(character) for character in text)
+
+
 def visible_len(text: str) -> int:
-    """Length of ``text`` once ANSI escape sequences are removed."""
-    return len(_ANSI_RE.sub("", text))
+    """Display width of ``text`` once ANSI escape sequences are removed."""
+    return display_width(_ANSI_RE.sub("", text))
 
 
 def strip_ansi(text: str) -> str:
@@ -134,18 +170,29 @@ def terminal_width(stream: TextIO | None = None, default: int = DEFAULT_WIDTH) -
 
 
 def pad(text: str, width: int) -> str:
-    """Pad ``text`` to ``width`` visible characters, counting ``\x1b`` sequences."""
+    """Pad ``text`` to ``width`` terminal columns, counting ANSI sequences."""
     gap = width - visible_len(text)
     return text + " " * gap if gap > 0 else text
 
 
 def fit(text: str, width: int) -> str:
-    """Pad or cut ``text`` so it occupies exactly ``width`` visible characters."""
+    """Pad or cut ``text`` so it occupies exactly ``width`` terminal columns.
+
+    Cutting walks whole characters so an ANSI sequence or a wide glyph is never
+    split in the middle.
+    """
     if visible_len(text) <= width:
         return pad(text, width)
-    while text and visible_len(text) > width - 1:
-        text = text[:-1]
-    return text + " "
+    plain = strip_ansi(text)
+    kept: list[str] = []
+    used = 0
+    for character in plain:
+        cell = _character_width(character)
+        if used + cell > max(width - 1, 0):
+            break
+        kept.append(character)
+        used += cell
+    return "".join(kept) + " " * max(0, width - used)
 
 
 def wrap(text: str, width: int) -> list[str]:
@@ -154,12 +201,16 @@ def wrap(text: str, width: int) -> list[str]:
 
 
 def usage_bar(ratio: float | None, width: int = BAR_WIDTH) -> str:
-    """ASCII progress bar; safe in any terminal and any font."""
+    """A measured usage track that reads clearly at 0%, mid and 100%.
+
+    Filled cells are solid blocks; the remainder is a light track. No padding
+    brackets are used, so the bar lines up with the value beside it.
+    """
     if ratio is None:
-        return "[" + BAR_EMPTY * width + "]"
+        return BAR_EMPTY * width
     clamped = max(0.0, min(1.0, ratio))
     filled = int(round(clamped * width))
-    return "[" + BAR_FILLED * filled + BAR_EMPTY * (width - filled) + "]"
+    return BAR_FILLED * filled + BAR_EMPTY * (width - filled)
 
 
 def bar_colour(theme: Theme, ratio: float | None) -> str:
@@ -177,12 +228,26 @@ def coloured_bar(theme: Theme, ratio: float | None, width: int = BAR_WIDTH) -> s
     return theme.paint(usage_bar(ratio, width), bar_colour(theme, ratio))
 
 
-def _border(width: int) -> str:
-    return "+" + "-" * (width - 2) + "+"
+def _rule(width: int, left: str, right: str) -> str:
+    return left + FRAME_HORIZONTAL * max(width - 2, 0) + right
+
+
+def _top(width: int) -> str:
+    return _rule(width, FRAME_TOP_LEFT, FRAME_TOP_RIGHT)
+
+
+def _middle(width: int) -> str:
+    return _rule(width, FRAME_LEFT_TEE, FRAME_RIGHT_TEE)
+
+
+def _bottom(width: int) -> str:
+    return _rule(width, FRAME_BOTTOM_LEFT, FRAME_BOTTOM_RIGHT)
 
 
 def _frame(content: str, width: int, theme: Theme) -> str:
-    return theme.dim("|") + " " + fit(content, width - 4) + " " + theme.dim("|")
+    return (
+        theme.dim(FRAME_VERTICAL) + " " + fit(content, width - 4) + " " + theme.dim(FRAME_VERTICAL)
+    )
 
 
 def _wrap_value(value: str, width: int) -> list[str]:
@@ -217,18 +282,18 @@ def boxed(
     Long lines wrap instead of being cut, so a narrow terminal never hides part
     of a message.
     """
-    lines = [_border(width)]
+    lines = [_top(width)]
     if title:
-        lines.extend([_frame(theme.heading(title), width, theme), _border(width)])
+        lines.extend([_frame(theme.heading(title), width, theme), _middle(width)])
     if not content:
         lines.append(_frame(theme.dim("no data"), width, theme))
     for line in content:
         lines.extend(_frame(piece, width, theme) for piece in _wrap_value(line, width - 4))
     if notes:
-        lines.append(_border(width))
+        lines.append(_middle(width))
         for note in notes:
             lines.extend(_frame(piece, width, theme) for piece in _wrap_value(note, width - 4))
-    lines.append(_border(width))
+    lines.append(_bottom(width))
     return lines
 
 
@@ -283,18 +348,19 @@ def table(
         for index, cell in enumerate(cells):
             piece = fit(cell, widths[index])
             parts.append(theme.heading(piece) if header else piece)
-        return _frame("   ".join(parts), width, theme)
+        separator = " " + theme.dim(FRAME_VERTICAL) + " "
+        return _frame(separator.join(parts), width, theme)
 
-    lines = [_border(width)]
+    lines = [_top(width)]
     if title:
-        lines.extend([_frame(theme.heading(title), width, theme), _border(width)])
-    lines.extend([render(list(headers), header=True), _border(width)])
+        lines.extend([_frame(theme.heading(title), width, theme), _middle(width)])
+    lines.extend([render(list(headers), header=True), _middle(width)])
     lines.extend(render(row) for row in body)
     if notes:
-        lines.append(_border(width))
+        lines.append(_middle(width))
         for note in notes:
             lines.extend(_frame(piece, width, theme) for piece in _wrap_value(note, width - 4))
-    lines.append(_border(width))
+    lines.append(_bottom(width))
     return lines
 
 
@@ -309,7 +375,7 @@ def _vertical_table(
     """One framed block per row, so nothing is truncated and nothing is lost."""
     label_width = max((visible_len(header) for header in headers), default=0)
     content: list[str] = []
-    rule = theme.dim("-" * 20)
+    rule = theme.dim(FRAME_HORIZONTAL * 20)
     for position, row in enumerate(body):
         if position:
             content.extend(["", rule, ""])
@@ -361,14 +427,18 @@ def banner(
     right: str,
     theme: Theme = PLAIN,
     width: int = DEFAULT_WIDTH,
+    left: str = "",
 ) -> list[str]:
-    """The DEIZZEN ORBIT title bar: name on the left, state indicator on the right."""
+    """The DEIZZEN ORBIT title bar: clock, name, subtitle and live state."""
+    left_text = theme.dim(left) if left else ""
     left = theme.bold(theme.cyan(title))
+    if left_text:
+        left = f"{left_text}  {left}"
     centre = theme.green(subtitle)
-    right_text = theme.green(right) if right else ""
+    right_text = theme.green(f"● {right}") if right else ""
     budget = width - 4
     gap = budget - visible_len(left) - visible_len(centre) - visible_len(right_text)
-    lines = [_border(width)]
+    lines = [_top(width)]
     if gap < 2:
         lines.append(_frame(f"{left}  {centre}", width, theme))
         if right_text:
@@ -377,5 +447,5 @@ def banner(
         spacer_left = " " * (gap // 2)
         spacer_right = " " * (gap - gap // 2)
         lines.append(_frame(f"{left}{spacer_left}{centre}{spacer_right}{right_text}", width, theme))
-    lines.append(_border(width))
+    lines.append(_bottom(width))
     return lines

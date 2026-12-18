@@ -24,7 +24,7 @@ from .protocols import ProtocolStatus
 from .quotas import QuotaSummary
 from .sessions import SessionReading
 from .system_monitor import SystemSnapshot
-from .timeutil import format_local, human_duration
+from .timeutil import human_duration
 from .traffic import TrafficSummary
 from .usage import UsageOverview
 from .validation import format_bytes
@@ -226,7 +226,10 @@ def _protocol_rows(data: DashboardData, theme: Theme) -> list[list[str]]:
 
 
 def _protocol_notes(data: DashboardData) -> list[str]:
-    notes: list[str] = []
+    notes: list[str] = [
+        "Server traffic is measured from interface counters; account figures come from "
+        "SSH connections and the Xray StatsService and are never derived from the server total."
+    ]
     if any(status.spec.account_protocol is None for status in data.protocols):
         notes.append(
             "SSH-WS shares the SSH account list: it is a second transport for the "
@@ -270,7 +273,7 @@ def protocol_table(
     data: DashboardData, theme: Theme = PLAIN, width: int = console.DEFAULT_WIDTH
 ) -> list[str]:
     return console.table(
-        ["Protocol", "Status", "Accounts", "Port", "Online"],
+        ["Protocol", "Status", "Total Accounts", "Port", "Online"],
         _protocol_rows(data, theme),
         theme,
         width,
@@ -286,16 +289,6 @@ def menu_panel(theme: Theme = PLAIN, width: int = console.DEFAULT_WIDTH) -> list
     lines.append("")
     lines.append(theme.cyan(navigation.MORE_ACTIONS.render()))
     return console.boxed("MAIN MENU", lines, theme, width)
-
-
-def _status_bar(
-    data: DashboardData, config: Config, theme: Theme, width: int = console.DEFAULT_WIDTH
-) -> str:
-    parts = [format_local(data.now, config.tz), config.environment]
-    if config.dry_run:
-        parts.append("DRY RUN - no host change will be made")
-    parts.append(data.database.label())
-    return "\n".join(console.boxed("", [theme.dim("  |  ".join(parts))], theme, width))
 
 
 def _problems(data: DashboardData, config: Config) -> list[str]:
@@ -329,10 +322,19 @@ def render_dashboard(
     """Render the whole dashboard as text, ready to print."""
     blocks: list[str] = []
 
+    clock = data.now.astimezone(config.tz).strftime("%H:%M:%S")
     blocks.append(
-        "\n".join(console.banner("DEIZZEN ORBIT", "VPS MANAGEMENT CONSOLE", "Online", theme, width))
+        "\n".join(
+            console.banner(
+                "DEIZZEN ORBIT",
+                "VPS MANAGEMENT CONSOLE",
+                "Online",
+                theme,
+                width,
+                left=f"◷ {clock}",
+            )
+        )
     )
-    blocks.append(_status_bar(data, config, theme, width))
 
     blocks.append("\n".join(server_panel(data, config, theme, width)))
     blocks.append("\n".join(performance_panel(data, theme, width)))
@@ -353,20 +355,26 @@ def render_dashboard(
         )
 
     blocks.append("\n".join(menu_panel(theme, width)))
-    blocks.append(
-        "\n".join(
-            console.boxed("", [theme.dim("DEIZZEN ORBIT  |  powered by Deizzen")], theme, width)
-        )
+    status = "  |  ".join(
+        [
+            theme.dim(f"DB {data.database.label()}"),
+            theme.dim(f"TZ {config.timezone}"),
+            theme.dim(config.environment),
+        ]
     )
+    if config.dry_run:
+        status += "  |  " + theme.yellow("DRY RUN - no host change will be made")
     blocks.append(
         "\n".join(
-            console.wrap(
-                theme.dim(
-                    "Server traffic is measured from interface counters. Account figures "
-                    "come from SSH connection counters and the Xray StatsService, and are "
-                    "never derived from the server total. 'deizzen diagnose' runs the "
-                    "detailed checks."
-                ),
+            console.boxed(
+                "",
+                [
+                    theme.cyan("★ Powered by DEIZZEN")
+                    + "   |   "
+                    + theme.cyan("♛ Prepared by DEIZZEN"),
+                    status,
+                ],
+                theme,
                 width,
             )
         )

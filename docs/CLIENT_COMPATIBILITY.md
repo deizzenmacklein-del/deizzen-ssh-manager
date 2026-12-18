@@ -24,8 +24,11 @@ The SSH creation receipt (`receipt.build_ssh_receipt`) prints:
    `Upgrade: websocket[crlf]` + `Connection: Upgrade[crlf][crlf]`.
 
 The proxy receipt (`receipt.build_proxy_receipt`) prints the account details, a
-VLESS/Trojan URI or a VMess JSON link, and the individual client fields for the
-selected inbound.
+VLESS/Trojan URI or a VMess JSON link, the individual client fields for the
+selected inbound, and a complete Xray/v2ray client JSON document. The document
+has one local SOCKS inbound (`127.0.0.1:10808`) and one outbound built from the
+real inbound settings. `deizzen client-config <user> --protocol ... --output
+<path>` writes the same document as a root-only (0600) file.
 
 The domain comes from `primary_domain`, or from `payload_host` when the
 administrator configured a separate Host header. The ports come from the actual
@@ -40,7 +43,8 @@ credential is invented.
 | `host:port@username:password` | HTTP Custom (Android) | **Documented format, not tested by DEIZZEN** | Independent setup guides (listed below) describe this exact field for HTTP Custom's SSH screen. The values DEIZZEN puts in it (host, port, username, password) were confirmed against a real SSH login; the app's own parsing path was not exercised. |
 | WebSocket payload with `[crlf]` | HTTP Custom (Android) | **Relay-verified with OpenSSH, app not tested** | The relay accepts this upgrade on the configured path and forwards it to a dedicated sshd listener; a real OpenSSH client logged in through a WebSocket bridge, including through Nginx on booted Ubuntu and after reboot. HTTP Custom itself was not driven, so the app row stays unverified. |
 | `CONNECT host:port HTTP/1.1` + `Host: host:port` | Nginx / HTTP relay | **Relay-verified with OpenSSH** | The relay now accepts CONNECT, replies `200 Connection Established` and tunnels raw bytes to its configured loopback target. The client-supplied target is validated but never dialled, so the relay cannot become an open proxy. A real OpenSSH login passed through this tunnel to a real sshd; a third-party HTTP Custom/Injector app was still not driven. |
-| Importable `.hc` profile | HTTP Custom | **Not offered** | No profile format has been verified. DEIZZEN does not generate one. |
+| Importable `.hc` profile | HTTP Custom | **Not offered** | No HTTP Custom profile format has been verified. DEIZZEN generates Xray/v2ray JSON, not `.hc`. |
+| Xray/v2ray JSON client file | Xray/v2ray-compatible clients | **Generated and parser-validated, not imported by a third-party app** | Contains the real port, transport, TLS/SNI, path, UUID/password and a local SOCKS inbound. Unit tests parse the document, and Xray 26.11.9 `run -test` reported `Configuration OK` for one file per protocol (with deprecation warnings for Trojan/VMess and the WS `headers.host` form). No Android/desktop client was driven. |
 | Any format for HTTP Injector, Dark Tunnel or another client | Those clients | **Not verified** | No client was tested. No format is claimed for them. |
 | `vless://uuid@host:port?...` | Xray client | **Engine-verified** | A real Xray 26.11.9 client authenticated and fetched HTTPS through the generated inbound; the fields came from the actual engine configuration. No Android/desktop app was driven. |
 | `trojan://password@host:port?...` | Xray client | **Engine-verified** | Same engine client test; TLS certificate pinning was required for the test certificate. A standard client must trust the real certificate. |
@@ -58,7 +62,9 @@ client may need extra options; test it before handing it to a customer.
 
 A Trojan inbound without TLS is called out on the receipt because standard
 Trojan clients expect TLS. `deizzen xray setup trojan` refuses to create one
-without certificate paths.
+without certificate paths. The generated Trojan client file uses the protocol's
+`servers` block with the password, port, SNI, transport and path; a regression
+test asserts those fields and the receipt's embedded JSON.
 
 ## Sources for the HTTP Custom field
 

@@ -16,7 +16,8 @@ read-only coexistence plan, a checksum-verified Xray binary/unit installer, a
 certificate discovery and hand-off path, and the dedicated loopback sshd
 listener the relay needs. The release-gate run exercised the relay, Nginx, Xray,
 health timer, SSH port change and a real reboot on booted Ubuntu 22.04 and
-24.04. ACME certificate issuance/renewal and encrypted or off-host backups are
+24.04. This follow-up adds importable client configuration files and a certbot
+webroot wrapper for ACME issuance/renewal; encrypted or off-host backups are
 still not implemented.
 [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) classifies every
 requirement of the master specification, and
@@ -27,13 +28,17 @@ open work by ID so it cannot disappear between phases.
 
 **Console**
 
-* `deizzen status` (or `deizzen menu`) draws the DEIZZEN ORBIT dashboard: server
-  information, CPU/RAM/storage bars, network totals, a protocol and service
-  status table, and the main menu. Deep-navy console identity, cyan frames,
-  green values; colour is dropped automatically when the output is not a
-  terminal.
-* Twelve numbered main functions, `[L] MORE ACTIONS` for everything else, and
-  `B` to go back. No number is spent on navigation and no option is decorative.
+* `deizzen status` (or `deizzen menu`) draws the DEIZZEN ORBIT dashboard: a
+  clocked title bar, server information, CPU/RAM/storage usage tracks, network
+  totals, a protocol and service status table, the twelve-function main menu and
+  the footer. It uses the reference console's cyan Unicode frames, green live
+  values and solid-block usage bars; a wide emoji is counted as two terminal
+  columns so panels stay aligned. Colour is dropped automatically when the
+  output is not a terminal.
+* The same twelve numbered functions, `[L] MORE ACTIONS` with the existing
+  grouped entries and icons, and `B` to go back. No number is spent on
+  navigation; no menu was added, removed, renamed or reordered. `MORE ACTIONS`
+  is a full-screen view with a live clock, per-entry subtitles and a Back row.
 * Trojan, VLESS and VMess each have their own account menu with the same
   lifecycle operations as SSH.
 
@@ -96,9 +101,13 @@ open work by ID so it cannot disappear between phases.
   `email`, stored in `xray_account_map` and generated once. Renewal keeps it; a
   new account never reuses it.
 * Connection receipts contain the server, port, transport, security, SNI/host
-  and path from the actual inbound, plus a VLESS/Trojan share link or a VMess
-  JSON link. A later `SHOW CLIENT CONFIGURATION` reads the root-only credential
-  again instead of pretending it can be guessed.
+  and path from the actual inbound, a VLESS/Trojan share link or a VMess JSON
+  link, and a complete Xray/v2ray client JSON file. The file has a local SOCKS
+  inbound and the real outbound settings, so it can be imported or started
+  directly. A later `SHOW CLIENT CONFIGURATION` reads the root-only credential
+  again instead of pretending it can be guessed. `deizzen client-config alice
+  --protocol trojan --output /secure/trojan.json` writes the same document as a
+  `0600` file; it refuses to overwrite or follow a symlink.
 
 **Bandwidth**
 
@@ -163,8 +172,15 @@ open work by ID so it cannot disappear between phases.
   chain with `openssl`. `deizzen provision tls` finds the usual Let's Encrypt,
   acme.sh and DEIZZEN locations, or accepts an explicit pair, and refuses an
   expired or mismatched pair. With `--cert/--key` it saves both the Nginx and
-  Xray paths and updates existing managed Xray inbounds; it never issues or
-  renews a certificate. Use your ACME client for that.
+  Xray paths and updates existing managed Xray inbounds.
+* `deizzen tls issue --email <address> --webroot <dir>` drives the host's
+  `certbot` with the HTTP-01 webroot challenge; `deizzen tls renew` renews one
+  named certificate. A successful pair goes through the same key-match, expiry
+  and chain checks before deployment. `--staging` uses an isolated
+  `/etc/letsencrypt-staging` tree, deliberately issues an untrusted test
+  certificate and does not deploy it. DEIZZEN does not bundle an
+  ACME client: if `certbot` is absent, the command says so and changes nothing.
+  No live CA issuance was performed in this environment.
 * `deizzen welcome set/preview/disable/clear` manages a static SSH login banner.
   It writes one marked `sshd_config.d` drop-in, validates with `sshd -t`, proves
   the effective banner with `sshd -T`, reloads SSH when present and rolls back
@@ -263,12 +279,15 @@ open work by ID so it cannot disappear between phases.
   unit; `deizzen xray setup` adds the loopback API, `StatsService` and
   `HandlerService` explicitly. DEIZZEN never opens a firewall port and never
   installs Xray without that command.
+* For ACME issuance/renewal: the distribution `certbot` package and a webroot
+  that the existing web server already serves on port 80. DEIZZEN does not
+  install certbot or take over port 80.
 
 ## Verification status
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest` (954 tests, including the Nginx suite), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.22 and 3.12.16; the 797-test Phase 7 suite also passed on Ubuntu 22.04.5 (3.10.12) and 24.04.3 (3.12.3). Release-gate relay, Nginx, Xray, timer and port checks ran on both booted guests, not the full suite inside them. The new setup/Xray-install/certificate/WS-listener tests are simulated; the account-name and real-Xray repair checks ran on the disposable development host |
+| Tests, lint, format, strict typing | `pytest` (978 tests, including the Nginx suite), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.22 and 3.12.16; the 797-test Phase 7 suite also passed on Ubuntu 22.04.5 (3.10.12) and 24.04.3 (3.12.3). Release-gate relay, Nginx, Xray, timer and port checks ran on both booted guests, not the full suite inside them. The new setup/Xray-install/certificate/WS-listener/ACME tests are simulated; the account-name and real-Xray repair checks ran on the disposable development host. A generated client file per protocol was accepted by Xray 26.11.9 `run -test` (`Configuration OK`), but no third-party app imported it |
 | Installer | Ran end to end on official Ubuntu 22.04.5 and 24.04.5 root filesystems: preflight passed, venv built, the package installed, the launcher and config were written, schema 8 was created, `deizzen diagnose` ran, and a second `--upgrade` kept the configuration and database. The trees had no PID 1, so timers were not started |
 | Administrator roles | On those Ubuntu trees: the first owner bootstrapped the model, `login` created a `0600` session, `backup create` was refused without a session, a viewer was refused `backup:create` while account reads still worked, and the audit rows were written |
 | Backup and restore | Created, listed, verified and restored on the Ubuntu trees and in the test suite; the restore kept accounts, settings and audit history, wrote a safety archive, migrated schema 8 and reported the files it replaced |
@@ -285,7 +304,7 @@ open work by ID so it cannot disappear between phases.
 | Proxy quota enforcement | Removing the VLESS client made the next VLESS connection fail; a VMess client on the same engine still connected. An established VLESS session is now closed by targeted `ss -K` when its address is unique to that identity; a shared address is skipped and reported |
 | Real HTTP Custom client | **not tested**: the relay accepts a WebSocket upgrade and a real OpenSSH client logged in through it, including through Nginx on booted Ubuntu, but no Android HTTP Custom/HTTP Injector app was driven (ORB-007) |
 | SSH-WS relay and split accounting | **verified with real software**: a real relay forwarded a real OpenSSH login to a dedicated sshd listener. One account made a 1 MiB direct transfer and a 2 MiB WebSocket transfer; the ledger stored `ssh 3201/1052065` and `ssh-ws 3237/2101793` bytes. A quota lock through the relay ended the session and refused the next login (ORB-002) |
-| Nginx and TLS | **Nginx verified; TLS deployment verified, ACME not implemented**: real Nginx accepted the site, `nginx -T` showed it included, `/` returned 404, `/orbit` returned 101, and an SSH login passed through Nginx -> relay -> sshd. A self-signed TLS run on 9443 returned 101 and passed SSH through TLS. `openssl` read dates and key match; an expired/mismatched pair is refused (ORB-014/ORB-015) |
+| Nginx and TLS | **Nginx and TLS deployment verified; ACME implemented, no live CA run**: real Nginx accepted the site, `nginx -T` showed it included, `/` returned 404, `/orbit` returned 101, and an SSH login passed through Nginx -> relay -> sshd. A self-signed TLS run on 9443 returned 101 and passed SSH through TLS. `openssl` read dates and key match; an expired/mismatched pair is refused. `tls issue/renew` build the certbot webroot command, refuse a missing certbot, never deploy a staging certificate and validate the renewed pair; a public ACME run was not possible here (ORB-014/ORB-015) |
 | Welcome banner | **verified on a real sshd**: `welcome set` wrote the marked drop-in, `sshd -t`/`-T` accepted it, the message appeared on a real SSH login, and `welcome disable` returned `banner none` (ORB-008) |
 | Automatic sampling and reboot | **verified on booted hosts**: on Ubuntu 22.04.5 (systemd 249.11) and 24.04.3 (255.4), the collector, expiry and health timers activated, the collector and health timer fired, a missed run was caught up, a missing `ss` produced a recorded failure and recovery, disable/re-enable and interval changes worked, removal kept the database, and a real reboot preserved the ledger, quota/expiry state and timers with no double counting (ORB-004, ORB-005, ORB-019) |
 | Third-party proxy clients | **not tested**: an Xray client is a real protocol client, but no Android/desktop VPN application was driven |
@@ -297,9 +316,9 @@ session termination, systemd timers and reboot recovery on booted Ubuntu
 22.04.5 and 24.04.3 guests, a real SSH-WebSocket relay with separated accounting,
 a real Nginx front end with a live reload, Xray under systemd with restart
 continuity and quota suspension, a guarded SSH port change, and a real SSH
-welcome banner. It has not proven a third-party HTTP Custom/Android client, ACME
-issuance, encrypted/off-host backups, or reconstruction of Linux users after a
-disaster.
+welcome banner. It has not proven a third-party HTTP Custom/Android client, live ACME
+issuance against a public CA, encrypted/off-host backups, or reconstruction of
+Linux users after a disaster.
 Test one real client before handing accounts to customers;
 `docs/CLIENT_COMPATIBILITY.md` states exactly which format is verified and which
 is not, and `docs/VERIFICATION.md` records the commands used and how to repeat
@@ -376,7 +395,10 @@ nginx_tls_key: /etc/deizzen/tls/privkey.pem
 `nginx_enabled` requires the relay on loopback with a different relay port, so
 the public port is not a second unmanaged entrance. `deizzen nginx apply`
 validates and includes the site before reloading; `deizzen tls status` reports
-the certificate state. DEIZZEN does not issue or renew certificates.
+the certificate state. For a public certificate, install the distribution
+`certbot` package and run `deizzen tls issue --email <address> --webroot <dir>`
+or `deizzen tls renew`; DEIZZEN wraps certbot rather than bundling an ACME
+client.
 
 Xray settings are optional until you manage a proxy protocol:
 
@@ -428,6 +450,9 @@ sudo deizzen xray verify
 sudo deizzen xray setup vless             # add and activate without disconnecting clients
 sudo deizzen xray setup trojan --port 8443
 sudo deizzen usage                               # server traffic and every account
+sudo deizzen client-config alice --protocol trojan --output /secure/alice.json
+sudo deizzen tls issue --email admin@example.com --webroot /var/www/html
+sudo deizzen tls renew
 sudo deizzen usage sample                        # measure now, lock over-quota accounts
 sudo deizzen schedule status                    # timers, last runs and next run
 sudo deizzen schedule install                   # install DEIZZEN's systemd units

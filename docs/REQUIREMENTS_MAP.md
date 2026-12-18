@@ -33,7 +33,7 @@ row names the check that was run.
 | Ubuntu 22.04 / 24.04 LTS | **Tested** (22.04.5, 24.04.3 userspaces and booted QEMU guests): the 797-test suite at the time on the distro Python, `deizzen diagnose`, account lifecycle, live PAM-enforced login, real bandwidth measurement, live quota locks, systemd timers, `Persistent` catch-up, failure recovery, relay/Nginx/Xray under systemd, safe SSH port change and real reboots |
 | Xray proxy integration | **Tested** with Xray 26.11.9: setup for all three protocols, real Xray clients, distinct StatsService counters, replay, engine restart, quota revocation and the full lifecycle on the development host; systemd, 4 MiB VLESS transfers, restart continuity and quota suspension were repeated on booted Ubuntu 22.04.5/24.04.3. A third-party client was not driven |
 | Ubuntu 22.04 LTS specifically for bandwidth | **Tested**: the bandwidth and quota verification ran inside 22.04.5 with its own `iproute2` 5.15, whose `ss` output is the one the parser is tested against |
-| What is still not covered by the booted Ubuntu guests | Third-party VPN/HTTP Custom clients, ACME issuance/renewal, external firewall/NAT, encrypted/off-host backups and a clean-host disaster restore. The relay, Nginx, Xray unit, health timer and reboot did run |
+| What is still not covered by the booted Ubuntu guests | Third-party VPN/HTTP Custom clients, a live public-CA ACME issuance/renewal, external firewall/NAT, encrypted/off-host backups and a clean-host disaster restore. The relay, Nginx, Xray unit, health timer and reboot did run. The certbot wrapper and client-file generation are covered by simulated tests only |
 | Browser QA | Not applicable: the interface is a terminal application |
 
 The earlier discrepancy is resolved: the first lifecycle ran on the development
@@ -156,6 +156,7 @@ as ORB-008 and ORB-009.
 | Requirement | Status | Evidence |
 | --- | --- | --- |
 | Lifecycle management | `IMPLEMENTED BUT NOT FULLY VERIFIED` | Create, renew, suspend, activate, delete, list, detail, quota and usage; real Xray 26.11.9 lifecycle passed. A booted Ubuntu unit and third-party client remain (ORB-006) |
+| Client configuration files and share links | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `clientconfig.py` builds a complete Xray/v2ray JSON with a local SOCKS inbound, the real port, transport, TLS/SNI and path, and the actual UUID/password; `client-config --output` writes it 0600 and audits the path. JSON is parsed in tests; no third-party app was driven |
 | Administrator-chosen identifiers, UUIDs generated where required | `IMPLEMENTED AND VERIFIED` | VLESS/VMess generate a UUID; Trojan uses the administrator's password; the credential is stored root-only and never in SQLite |
 | Configuration validation and safe reload | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `xray run -test` validates the candidate, the previous file is kept as a backup, API changes are verified with `inbounduser`; `--restart` is explicit. Not run on a booted systemd host |
 
@@ -199,7 +200,7 @@ as ORB-008 and ORB-009.
 | Domain prompt during installation | `IMPLEMENTED AND VERIFIED` | `--domain` is validated by the installer and written once; an existing configuration is preserved. The installer warns when no domain was supplied |
 | Protocol installation, port-conflict checks | `PARTIALLY IMPLEMENTED` | `deizzen provision xray` installs a reviewed, checksum-verified Xray binary and hardened unit; `provision plan` reports OpenLiteSpeed/CyberPanel/X-UI/Nginx/Xray/relay listeners and conflicts without changing them. Nginx and the relay still need their explicit commands. `relay set-port`, `ssh-port set` and `ssh-port ws-add/ws-remove` use backup, validation, verification and rollback (ORB-016) |
 | Managed Xray binary and unit | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `xray_install.py`: SHA-256 match, one archive member, binary backup, API-only first configuration, dedicated service account, hardened unit, start rollback. Simulated tests only; the owner's VPS was not touched |
-| Certificate discovery and hand-off | `PARTIALLY IMPLEMENTED` | `provision tls` finds Let's Encrypt/acme.sh/DEIZZEN pairs, validates expiry/key match and updates managed Xray inbounds. No ACME issuance or renewal (ORB-015) |
+| Certificate discovery and hand-off | `PARTIALLY IMPLEMENTED` | `provision tls` finds Let's Encrypt/acme.sh/DEIZZEN pairs, validates expiry/key match and updates managed Xray inbounds. `tls issue`/`tls renew` wrap certbot's webroot challenge and validate before deployment; no live public-CA run was possible (ORB-015) |
 
 ## §13 Automated daily management
 
@@ -287,11 +288,11 @@ as ORB-008 and ORB-009.
 | 1 — Foundation and corrections | `IMPLEMENTED AND VERIFIED` |
 | 2 — SSH account experience | `IMPLEMENTED BUT NOT FULLY VERIFIED` — credentials, expiry, receipts, formats, paging and PAM limits are in place and a live blocked login is proven; a real client connection is still open (ORB-007) |
 | 3 — Measured bandwidth and quotas (owner numbering) | `IMPLEMENTED AND VERIFIED` for SSH; proxy accounting is ORB-001 and SSH-WS separation is ORB-002 |
-| 4 — Protocol integrations and proxy accounting | `PARTIALLY IMPLEMENTED` — ORB-001 and ORB-006 are implemented and exercised on a real Xray engine and under systemd on booted Ubuntu; a third-party client remains. ORB-007 and ORB-014 are implemented and exercised with real SSH/Nginx on booted Ubuntu; ORB-015 has inspection/deployment but no ACME issuance |
+| 4 — Protocol integrations and proxy accounting | `PARTIALLY IMPLEMENTED` — ORB-001 and ORB-006 are implemented and exercised on a real Xray engine and under systemd on booted Ubuntu; a third-party client remains. ORB-007 and ORB-014 are implemented and exercised with real SSH/Nginx on booted Ubuntu; ORB-015 has inspection/deployment plus a certbot wrapper, but no live public-CA run |
 | 5 — Connection experience and monitoring remainder | `PARTIALLY IMPLEMENTED` — ORB-002 accounting split and ORB-003 overshoot measurement are done, ORB-013 monitoring/disconnect is done, ORB-008 welcome banner is implemented and displayed on a real login; a third-party UI and per-account proxy limits remain |
 | 6 — Automation and administration | `PARTIALLY IMPLEMENTED` — ORB-004, ORB-005, ORB-010, ORB-012, ORB-016 and ORB-019 are verified; ORB-011 (backup/restore) is implemented but still lacks encryption/off-host copy and host reconstruction; ORB-017 and ORB-018 remain open |
 | 7 — Installer, backup, administrators and operational verification | `PARTIALLY IMPLEMENTED` — installer, backup restore, roles and a real Xray engine/restart are implemented. Booted systemd Xray, third-party clients, encrypted/off-host backups and safe SSH port changes remain |
-| 8 — Relay, Nginx/TLS and welcome banner | `IMPLEMENTED BUT NOT FULLY VERIFIED` — real relay login and split accounting, real Nginx path/404/reload on booted Ubuntu, TLS inspection/deployment and a real SSH banner; an existing SSH session survives a port change. A third-party HTTP Custom client, ACME issuance and an encrypted/off-host backup remain |
+| 8 — Relay, Nginx/TLS and welcome banner | `IMPLEMENTED BUT NOT FULLY VERIFIED` — real relay login and split accounting, real Nginx path/404/reload on booted Ubuntu, TLS inspection/deployment and a real SSH banner; an existing SSH session survives a port change. A third-party HTTP Custom client, a live public-CA ACME run and an encrypted/off-host backup remain |
 
 ## What Phase 8 delivered in this change
 

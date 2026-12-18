@@ -41,6 +41,7 @@ from .commands import (
     domain_check,
     domain_set,
     domain_show,
+    export_proxy_config,
     integration_plan_text,
     list_admins,
     list_backups,
@@ -88,6 +89,8 @@ from .commands import (
     ssh_ws_listener_status_text,
     suspend_proxy_account,
     suspend_ssh_account,
+    tls_issue,
+    tls_renew,
     tls_status_text,
     verify_backup,
     welcome_clear,
@@ -195,6 +198,20 @@ def build_parser() -> argparse.ArgumentParser:
     show = subparsers.add_parser("show", help="show one account in detail")
     show.add_argument("username")
     show.add_argument("--protocol", choices=["ssh", "trojan", "vless", "vmess"], default="ssh")
+
+    client_config = subparsers.add_parser(
+        "client-config", help="generate or save a proxy client configuration file"
+    )
+    client_config.add_argument("username")
+    client_config.add_argument("--protocol", choices=["trojan", "vless", "vmess"], required=True)
+    client_config.add_argument("--output", type=Path, help="write the JSON file to this path")
+    client_config.add_argument("--force", action="store_true", help="replace an existing file")
+    client_config.add_argument(
+        "--socks-port",
+        type=int,
+        default=10808,
+        help="local SOCKS port in the generated file (default: 10808)",
+    )
 
     renew = subparsers.add_parser("renew", help="extend an account expiry")
     renew.add_argument("username")
@@ -334,9 +351,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     nginx_subparsers.add_parser("remove", help="remove the managed site and reload Nginx")
 
-    tls = subparsers.add_parser("tls", help="inspect the configured TLS certificate")
+    tls = subparsers.add_parser("tls", help="inspect, issue or renew a TLS certificate")
     tls_subparsers = tls.add_subparsers(dest="action", required=True)
     tls_subparsers.add_parser("status", help="show dates, key match and chain state")
+    tls_issue_parser = tls_subparsers.add_parser(
+        "issue", help="request a certificate through certbot's webroot challenge"
+    )
+    tls_issue_parser.add_argument("--domain", help="defaults to the configured primary domain")
+    tls_issue_parser.add_argument("--email", required=True, help="ACME account email")
+    tls_issue_parser.add_argument("--webroot", type=Path, required=True, help="served webroot")
+    tls_issue_parser.add_argument("--services", choices=["both", "nginx", "xray"], default="both")
+    tls_issue_parser.add_argument(
+        "--staging", action="store_true", help="use the ACME staging directory for a test"
+    )
+    tls_renew_parser = tls_subparsers.add_parser(
+        "renew", help="renew one certificate through certbot and redeploy it"
+    )
+    tls_renew_parser.add_argument("--domain", help="defaults to the configured primary domain")
+    tls_renew_parser.add_argument("--services", choices=["both", "nginx", "xray"], default="both")
 
     traffic_usage = subparsers.add_parser(
         "usage", help="per-account bandwidth usage, sampling and quotas"
@@ -954,8 +986,25 @@ def _dispatch(
         return _dispatch_nginx(args, context)
 
     if args.command == "tls":
-        print(tls_status_text(context))
-        return EXIT_OK
+        if args.action == "status":
+            print(tls_status_text(context))
+            return EXIT_OK
+        if args.action == "issue":
+            print(
+                tls_issue(
+                    context,
+                    domain=args.domain,
+                    email=args.email,
+                    webroot=args.webroot,
+                    services=args.services,
+                    staging=args.staging,
+                )
+            )
+            return EXIT_OK
+        if args.action == "renew":
+            print(tls_renew(context, domain=args.domain, services=args.services))
+            return EXIT_OK
+        return EXIT_ERROR
 
     if args.command == "sessions":
         from .screens import sessions_screen
@@ -1036,6 +1085,19 @@ def _dispatch(
 
     if args.command == "show":
         print(account_detail(context, args.username, Protocol(args.protocol)))
+        return EXIT_OK
+
+    if args.command == "client-config":
+        print(
+            export_proxy_config(
+                context,
+                Protocol(args.protocol),
+                args.username,
+                args.output,
+                force=args.force,
+                socks_port=args.socks_port,
+            )
+        )
         return EXIT_OK
 
     if args.command == "renew":

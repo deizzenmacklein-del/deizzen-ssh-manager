@@ -58,20 +58,23 @@ def test_fit_never_returns_more_than_the_requested_width() -> None:
 
 
 def test_usage_bar_and_its_colours() -> None:
-    assert console.usage_bar(0.5, 4) == "[==--]"
+    assert console.usage_bar(0.5, 4) == "██░░"
+    assert console.usage_bar(0.0, 4) == "░░░░"
+    assert console.usage_bar(1.0, 4) == "████"
+    assert console.usage_bar(None, 4) == "░░░░"
     assert console.bar_colour(PLAIN, None) == "dim"
     assert console.bar_colour(PLAIN, 0.10) == "green"
     assert console.bar_colour(PLAIN, 0.80) == "yellow"
     assert console.bar_colour(PLAIN, 0.95) == "red"
-    assert strip_ansi(console.coloured_bar(Theme(enabled=True), 0.5, 4)) == "[==--]"
+    assert strip_ansi(console.coloured_bar(Theme(enabled=True), 0.5, 4)) == "██░░"
 
 
 def test_panel_draws_a_frame_and_aligns_the_labels() -> None:
     lines = console.panel("SYSTEM", [("OS", "Ubuntu 24.04"), ("Kernel", "6.8.0")], PLAIN, 40)
-    assert lines[0] == "+" + "-" * 38 + "+"
+    assert lines[0] == "┌" + "─" * 38 + "┐"
     assert all(len(line) == 40 for line in lines)
-    assert lines[1].startswith("| SYSTEM")
-    assert lines[3].startswith("| OS     : Ubuntu 24.04")
+    assert lines[1].startswith("│ SYSTEM")
+    assert lines[3].startswith("│ OS     : Ubuntu 24.04")
 
 
 def test_panel_wraps_a_long_value_instead_of_cutting_it() -> None:
@@ -117,7 +120,7 @@ def test_a_table_that_cannot_fit_falls_back_to_one_block_per_row() -> None:
 
 def test_a_table_that_fits_stays_horizontal() -> None:
     lines = console.table(["Protocol", "Status"], [["SSH", "ACTIVE"]], PLAIN, 40)
-    assert any("Protocol   Status" in line for line in lines)
+    assert any("Protocol │ Status" in line for line in lines)
 
 
 def test_table_notes_are_wrapped_not_truncated() -> None:
@@ -150,11 +153,22 @@ def test_columns_fall_back_to_one_column_when_an_entry_would_be_cut() -> None:
 
 def test_banner_keeps_the_state_indicator() -> None:
     lines = console.banner("DEIZZEN ORBIT", "VPS MANAGEMENT CONSOLE", "Online", PLAIN, 78)
-    assert lines[0] == lines[2]
+    assert lines[0].startswith("┌") and lines[-1].startswith("└")
     assert "DEIZZEN ORBIT" in lines[1]
     assert "Online" in lines[1]
     narrow = console.banner("DEIZZEN ORBIT", "VPS MANAGEMENT CONSOLE", "Online", PLAIN, 40)
     assert "Online" in strip_ansi(narrow[-2])
+
+
+def test_clock_and_emoji_keep_the_frame_aligned() -> None:
+    lines = console.banner(
+        "DEIZZEN ORBIT", "VPS MANAGEMENT CONSOLE", "Online", PLAIN, 60, left="◷ 21:45:32"
+    )
+    assert "21:45:32" in lines[1]
+    assert all(console.visible_len(line) == 60 for line in lines)
+    # A wide emoji is counted as two columns, not one.
+    assert console.visible_len("🌐") == 2
+    assert console.visible_len(console.fit("🌐 x", 5)) == 5
 
 
 def test_visible_length_ignores_escape_sequences() -> None:

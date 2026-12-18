@@ -98,7 +98,7 @@ from .models import Account, AccountStatus, Protocol
 from .protocols import ProtocolKey
 from .validation import validate_username
 
-PROMPT = "\n-> Select option: "
+PROMPT = "\n➜ Select option: "
 DEFAULT_WIDTH = console.DEFAULT_WIDTH
 
 
@@ -137,18 +137,62 @@ class InteractiveMenu:
     def show_menu(
         self, title: str, options: tuple[navigation.MenuOption, ...], count: int = 1
     ) -> None:
+        labels = []
+        for option in options:
+            label = option.render()
+            if option.action == "back":
+                label = label.replace("[B]", "[B] ←", 1)
+            labels.append(label)
         content = console.columns(
-            navigation.labels(options), theme=self.theme, width=self.width - 4, count=count
+            tuple(labels), theme=self.theme, width=self.width - 4, count=count
         )
         self.say("\n".join(console.boxed(title, content, self.theme, self.width)))
 
     def show_more_actions(self) -> None:
+        self.context.refresh_time()
+        clock = self.context.now.astimezone(self.context.config.tz).strftime("%H:%M:%S")
+        self.say(
+            "\n".join(
+                console.banner(
+                    "DEIZZEN ORBIT",
+                    "MORE ACTIONS",
+                    "Online",
+                    self.theme,
+                    self.width,
+                    left=f"◷ {clock}",
+                )
+            )
+        )
         lines: list[str] = []
+        icons = {
+            "more.domain": "🌐",
+            "more.welcome": "💬",
+            "more.server": "⚙",
+            "more.protocols": "🧩",
+            "more.maintenance": "📅",
+            "more.logs": "📜",
+            "more.database": "🗄",
+            "backup": "💾",
+            "diagnostics": "🩺",
+            "version": "ℹ",
+            "more.admin": "👤",
+            "more.relay": "🔌",
+            "more.nginx": "🛡",
+            "more.sshport": "🔑",
+            "more.integration": "🚀",
+            "back": "←",
+        }
         for option in navigation.MORE_ACTIONS_MENU:
-            lines.append(self.theme.cyan(option.render()))
+            icon = icons.get(option.action, "•")
+            prefix = f"[{int(option.key):02d}]" if option.numbered else f"[{option.key}]"
+            label = option.render().replace(prefix, f"{prefix} {icon}", 1)
+            lines.append(self.theme.cyan(label))
             if option.hint:
-                lines.append("      " + self.theme.dim(option.hint))
-        self.say("\n".join(console.boxed("MORE ACTIONS", lines, self.theme, self.width)))
+                for piece in console.wrap(option.hint, max(16, self.width - 12)):
+                    lines.append("      " + self.theme.dim(piece))
+            elif option.action == "back":
+                lines.append("      " + self.theme.dim("Return to dashboard"))
+        self.say("\n".join(console.boxed("", lines, self.theme, self.width)))
 
     def error(self, exc: DeizzenError) -> None:
         self.say(self.theme.red(f"error: {exc}"))

@@ -16,6 +16,7 @@ import pytest
 
 from deizzen import commands, navigation
 from deizzen.config import Config
+from deizzen.console import visible_len
 from deizzen.database import Database
 from deizzen.menu import InteractiveMenu
 from deizzen.models import Protocol
@@ -222,6 +223,17 @@ def test_more_actions_menu_opens_and_returns(
     assert code == 0
     assert out.count("MORE ACTIONS") >= 1
     assert "CHANGE SERVER DOMAIN" in out
+
+
+def test_more_actions_uses_the_reference_layout_without_overflow(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = drive(context, monkeypatch, ["L", "B", "12"])
+    assert code == 0
+    assert "🌐" in out
+    assert "[B] ← BACK TO MAIN MENU" in out
+    assert "Return to dashboard" in out
+    assert all(visible_len(line) <= 78 for line in out.splitlines())
 
 
 def test_automation_status_runs_from_more_actions(

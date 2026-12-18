@@ -12,7 +12,7 @@ only "verified" when the check ran and its result was seen.
 | A stored limit is enforced by PAM at login | second `ssh` session refused with `There were too many logins for '<user>'` (exit status 254); limit 2 refused the third session; removing the limit let the next session through | Amazon Linux 2023, Ubuntu 22.04.5, Ubuntu 24.04.5 |
 | The password on the receipt is the real one | the printed password authenticated a real `ssh` login | all three hosts |
 | Detection follows the distribution's PAM chain | Ubuntu ships `session required pam_limits.so` in `/etc/pam.d/sshd`; the Red Hat family reaches it through `session include password-auth`; both are detected, a non-session include is not | unit tests plus the three hosts |
-| Ubuntu 22.04 and 24.04 compatibility | 864-test suite on Python 3.10.22/3.12.16 (861 at the release gate); the 797-test Phase 7 suite also passed on the distro Pythons. `deizzen diagnose`, account lifecycle, PAM enforcement, systemd 249/255 validation, and booted systemd runs with relay, Nginx, Xray, timers, port change and reboots | Ubuntu base images and booted QEMU guests, 22.04.5/24.04.3; the booted guests ran scripted operational checks, not the full suite |
+| Ubuntu 22.04 and 24.04 compatibility | 978-test suite on Python 3.10.22/3.12.16 (864 at the previous release gate); the 797-test Phase 7 suite also passed on the distro Pythons. `deizzen diagnose`, account lifecycle, PAM enforcement, systemd 249/255 validation, and booted systemd runs with relay, Nginx, Xray, timers, port change and reboots | Ubuntu base images and booted QEMU guests, 22.04.5/24.04.3; the booted guests ran scripted operational checks, not the full suite |
 | No password reaches a log, the database or a command line | `grep` over `application.log` and `audit.log` after a full lifecycle | development host |
 | Per-account bandwidth is measured, not estimated | a real 4 MiB transfer attributed to the right account to the byte (`bytes_acked:5681942` stored as `5681942`), a second sample adding `0 B`, unrelated connections excluded | Ubuntu 22.04.5 with a real `sshd` and client |
 | An exhausted SSH quota really stops the account | quota 1 MiB -> `1 suspended`; `/usr/sbin/nologin`, locked password, both open sessions terminated, next login `Permission denied` (exit 5); raise quota + `activate` restored login | Ubuntu 22.04.5 |
@@ -955,16 +955,56 @@ accessed.
 
 ```bash
 PYTHONPATH=src python -m pytest -q
-# 954 passed on Python 3.10.22 and 3.12.16
+# 978 passed on Python 3.10.22 and 3.12.16
 
 PYTHONPATH=src python -m pytest -q --ignore=tests/test_nginx.py
-# 947 passed without an Nginx binary; the remaining seven tests exec it.
-# After installing nginx 1.30.7 in the sandbox, the complete suite passed.
+# 971 passed without an Nginx binary; the remaining seven tests exec it.
+# After installing nginx in the sandbox, the complete suite passed.
 
 ruff check .                  # clean
 ruff format --check .         # clean
 mypy --strict                 # clean
 ```
+
+## Client configuration and ACME follow-up (2026-12-18)
+
+This run covered the importable proxy client files, the certbot wrapper and the
+installer's domain summary. It did not repeat the booted Ubuntu matrix.
+
+```bash
+pytest -q tests/test_clientconfig.py tests/test_config_export.py tests/test_acme.py
+# 18 passed
+pytest -q
+# 978 passed on Python 3.10.22 and 3.12.16
+ruff check .                  # clean
+ruff format --check .         # clean
+mypy --strict                 # clean
+```
+
+* A Trojan client JSON contains `protocol: trojan`, the administrator's
+  password, the real port, SNI, WS path and host header; VLESS and VMess use
+  `vnext` with the generated UUID. All three parse as JSON and the receipt
+  embeds the same document.
+* `client-config --output` wrote a regular file with mode 0600, audited
+  `proxy.config_export` with the path (not the secret), refused an existing
+  file without `--force` and refused a symlink.
+* `tls issue` built the certbot webroot argv with the domain, email and webroot;
+  a missing certbot produced a clear error before any change; `--staging`
+  returned without calling the deployment path; `tls renew` used `--cert-name`
+  and validated the expected live pair before deployment.
+* The installer completion report printed `domain : panel.example.com`; an
+  upgrade that preserved the old configuration reported the preserved domain.
+* Terminal QA at 78 and 54 columns: the clocked title, five panels, protocol
+  table, two-column main menu, `[L] MORE ACTIONS` with icons/subtitles/Back and
+  the footer rendered without overflow; an invalid `99` was reported and the
+  menu continued; `B` returned to the dashboard.
+* Xray 26.11.9 `run -test` accepted one generated client file per protocol
+  (`trojan.json`, `vless.json`, `vmess.json`), reporting `Configuration OK`.
+  The warnings were Xray's deprecation notices for Trojan/VMess and the
+  `headers.host` WS form, not parse failures. See
+  `docs/CLIENT_COMPATIBILITY.md`.
+* **Not run:** a public CA issuance, a real HTTP-01 challenge, import of the
+  generated JSON into a third-party app, or a live import/connect test.
 
 ### Still unverified
 

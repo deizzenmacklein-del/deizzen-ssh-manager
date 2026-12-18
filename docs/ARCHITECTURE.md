@@ -107,10 +107,12 @@ result instead of a guessed value:
 | `integration.py` | Read-only host inventory: components, listener owners, port conflicts and certificate discovery |
 | `xray_install.py` | Checksum-verified Xray binary install, service account and hardened unit with rollback |
 | `certificates.py` | Validate an existing certificate pair, save its paths and update managed Xray inbounds |
+| `acme.py` | Drive the host's certbot webroot challenge for issuance/renewal, then use the validated certificate path |
 | `welcome.py` | Managed SSH banner file/drop-in, `sshd -t`/`-T` validation and reload |
 | `expiry.py` | Timezone-aware expiry sweep |
 | `scheduler.py` | Systemd unit generation, timer installation, the sampling `flock` and `maintenance_runs` history |
-| `receipt.py` | Account receipts, quick connection field and payloads |
+| `receipt.py` | Account receipts, quick connection field, payloads and embedded client JSON |
+| `clientconfig.py` | Importable Xray/v2ray JSON built from the real inbound and credential |
 | `system_monitor.py` | Host measurements with explicit "unavailable" results |
 | `services.py` | systemd unit inspection |
 | `diagnostics.py` | Read-only health checks |
