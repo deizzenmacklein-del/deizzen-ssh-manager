@@ -69,10 +69,10 @@ as ORB-008 and ORB-009.
 | Requirement | Status | Evidence / next step |
 | --- | --- | --- |
 | SSH management | `IMPLEMENTED AND VERIFIED` | Real Linux lifecycle on the sandbox host (table above) |
-| SSH-WS management | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `deizzen-ssh-ws.service` accepts one restricted WebSocket path and forwards to the dedicated sshd listener; a real OpenSSH login through the relay succeeded, including through Nginx on booted Ubuntu and after reboot. A third-party HTTP Custom/HTTP Injector client was not driven (ORB-007); the account lifecycle remains the SSH lifecycle because SSH-WS shares the Linux account |
+| SSH-WS management | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `deizzen-ssh-ws.service` accepts one restricted WebSocket path and the `CONNECT host:port` form, and forwards both to the dedicated sshd listener. A real OpenSSH login through the WebSocket relay succeeded, including through Nginx on booted Ubuntu and after reboot; a real OpenSSH login also passed through the CONNECT tunnel. A third-party HTTP Custom/HTTP Injector client was not driven (ORB-007); the account lifecycle remains the SSH lifecycle because SSH-WS shares the Linux account |
 | Trojan / VLESS / VMess management | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `proxy_provisioning.py` creates genuine Xray clients and manages their lifecycle; exercised against Xray 26.11.9 on the development host. A booted Ubuntu unit and a third-party client remain (ORB-006) |
 | Independent records per protocol | `IMPLEMENTED AND VERIFIED` | `accounts` is unique per `(protocol, username)`; `xray_account_map` maps one account to one engine identity; the same label can exist in different families |
-| Preferred default ports (22/80/443) | `IMPLEMENTED AND VERIFIED` | `protocols.port_for` + unit tests; SSH port is read from `sshd_config`, never assumed |
+| Preferred ports, with distinct proxy defaults | `IMPLEMENTED AND VERIFIED` | SSH port is read from `sshd_config`, never assumed; the proxy defaults are 8443/8444/8445 because three inbounds cannot share one socket, and `xray setup --port 443` moves one where 443 is free (`protocols.port_for`, `tests/test_protocols.py`) |
 | Detect listeners and avoid conflicts | `IMPLEMENTED AND VERIFIED` | `ports check` reports listeners, `xray setup` refuses a conflicting inbound, `relay set-port` checks and verifies the relay port, and `ssh-port set` backs up/validates/reloads/verifies with rollback. The SSH change 22 -> 2200 ran on booted Ubuntu 22.04/24.04 (ORB-016) |
 | Show a protocol as INACTIVE when not installed | `IMPLEMENTED AND VERIFIED` | `ProtocolStatus.state_label` distinguishes ACTIVE / INACTIVE / UNKNOWN; `tests/test_protocols.py` |
 | No automatic protocol installation | `IMPLEMENTED AND VERIFIED` | DEIZZEN runs no package manager at all |
@@ -124,7 +124,7 @@ as ORB-008 and ORB-009.
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Administrator chooses username and password | `IMPLEMENTED AND VERIFIED` | Prompt or `--password-stdin`; no generated password |
+| Administrator chooses username and password | `IMPLEMENTED AND VERIFIED` | Prompt or `--password-stdin`; no generated password. Names are case-sensitive and kept exactly as entered (`Home`, `HomeUser`, `homeuser` are distinct); the interactive form shows the account password once while typing and does not repeat it |
 | No application-specific password complexity rules | `IMPLEMENTED AND VERIFIED` | No length, repetition or username rule; only `:`, CR, LF, NUL and the 128 character ceiling are rejected. Weak choices produce a receipt warning (`tests/test_validation.py`) |
 | Expiry in days, date calculated | `IMPLEMENTED AND VERIFIED` | The menu and CLI accept days; `context.now` supplies the reference date, and the receipt prints both the period and the date |
 | Unlimited quota when 0 | `IMPLEMENTED AND VERIFIED` | `_quota_input` maps `0` to unlimited; `parse_quota` keeps "unlimited" explicit |
@@ -138,7 +138,7 @@ as ORB-008 and ORB-009.
 | --- | --- | --- |
 | Organised confirmation with account and connection blocks | `IMPLEMENTED AND VERIFIED` | `receipt.build_ssh_receipt` |
 | Quick connection string (`host:port@user:password`) | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `receipt.build_quick_connection`; the form is documented by published HTTP Custom guides, but no app connection was tested |
-| Nginx `CONNECT` payload | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `receipt.build_nginx_payload`; the relay and Nginx path now work with a real SSH client, but the `CONNECT` form itself and HTTP Custom were not tested |
+| Nginx `CONNECT` payload | `IMPLEMENTED AND VERIFIED` | `receipt.build_nginx_payload`; the relay now accepts CONNECT and tunnels raw bytes to the configured loopback target. A real OpenSSH login passed through it to a real sshd. HTTP Custom itself was not driven |
 | HTTP Custom payload with the configured domain | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `build_http_custom_payload`, built from `payload_host`/`primary_domain`; the relay path accepts it, but no HTTP Custom app was tested |
 | Separate SSH and SSH-WS ports | `IMPLEMENTED AND VERIFIED` | SSH port from `sshd_config`/config, relay port from `ssh_ws_port`; the receipt names the transport it used |
 | Compatibility matrix | `IMPLEMENTED AND VERIFIED` | `docs/CLIENT_COMPATIBILITY.md`; it marks every unverified row as such. The relay and real-client test are ORB-007 |
@@ -248,8 +248,8 @@ as ORB-008 and ORB-009.
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 → 431 → 563 → 616 → 660 → 724 → 734 (Phase 6) → 797 (Phase 7) → 840 (Phase 8) → 861 (release gate) → 864 after the proxy-accounting drift fix; every previous assertion kept except ones whose specified behaviour changed (six timers instead of four, schema 8) |
-| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | 921-test suite on 3.10.22 and 3.12.16 (development host; 861 at the release gate); the 797-test Phase 7 suite also passed on 3.10.12 (Ubuntu 22.04.5) and 3.12.3 (Ubuntu 24.04.3). The release-gate relay/Nginx/Xray/port checks ran on both booted guests, not the full suite inside them |
+| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 → 431 → 563 → 616 → 660 → 724 → 734 (Phase 6) → 797 (Phase 7) → 840 (Phase 8) → 861 (release gate) → 864 after the proxy-accounting drift fix → 954 after the production repair; every previous assertion kept except ones whose specified behaviour changed (six timers instead of four, schema 8) |
+| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | 954-test suite on 3.10.22 and 3.12.16 (development host; 861 at the release gate); the 797-test Phase 7 suite also passed on 3.10.12 (Ubuntu 22.04.5) and 3.12.3 (Ubuntu 24.04.3). The release-gate relay/Nginx/Xray/port checks ran on both booted guests, not the full suite inside them |
 | Lint, format, strict typing | `IMPLEMENTED AND VERIFIED` | `ruff check`, `ruff format --check`, `mypy --strict` |
 | SSH lifecycle on a real host | `IMPLEMENTED AND VERIFIED` | See the verification record |
 | Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` through the release gate: the suite, lint, format and strict typing passed in both official base images; booted QEMU guests with systemd 249/255 ran the collector/expiry/health timers, `Persistent` catch-up, failure recovery, relay, Nginx, Xray under systemd, a safe SSH port change and real reboots with no double count |

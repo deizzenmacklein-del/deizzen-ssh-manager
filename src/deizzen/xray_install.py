@@ -22,11 +22,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
 import tempfile
+import urllib.error
+import urllib.request
 import zipfile
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 from .config import Config
 from .errors import BackendError, ValidationError
@@ -38,6 +43,165 @@ SERVICE_GROUP = "deizzen-xray"
 UNIT_MARKER = "# Managed by DEIZZEN ORBIT"
 MAX_BINARY_BYTES = 256 * 1024 * 1024
 _UNIT_NAME = re.compile(r"^[A-Za-z0-9_.@:-]+\.service$")
+
+#: One reviewed release, pinned. Updating the engine means reviewing the new
+#: archive, its digest and the commands it runs, then changing this table.
+PINNED_RELEASE = "v26.11.9"
+RELEASE_BASE_URL = "https://github.com/XTLS/Xray-core/releases/download"
+MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
+_PINNED_ASSETS: dict[str, tuple[str, str]] = {
+    # platform.machine() -> (asset name, SHA-256 from the release .dgst file)
+    "x86_64": (
+        "Xray-linux-64.zip",
+        "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
+    ),
+    "amd64": (
+        "Xray-linux-64.zip",
+        "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
+    ),
+    "aarch64": (
+        "Xray-linux-arm64-v8a.zip",
+        "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be",
+    ),
+    "arm64": (
+        "Xray-linux-arm64-v8a.zip",
+        "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class ReleaseAsset:
+    """One reviewed release archive and the digest it must match."""
+
+    version: str
+    name: str
+    sha256: str
+    url: str
+
+    def render(self) -> str:
+        return f"{self.version} {self.name} sha256={self.sha256}"
+
+
+def release_asset(
+    version: str = "",
+    machine: str = "",
+    sha256: str = "",
+) -> ReleaseAsset:
+    """Resolve a release archive for this CPU, refusing an unverified download.
+
+    The pinned version carries reviewed digests. Any other version must be
+    accompanied by the administrator's own SHA-256; DEIZZEN will not download an
+    archive it cannot verify.
+    """
+    requested = (version or PINNED_RELEASE).strip()
+    if not re.fullmatch(r"v?[0-9]+(?:\.[0-9]+){1,3}", requested):
+        raise ValidationError(f"invalid Xray release version {requested!r}")
+    if not requested.startswith("v"):
+        requested = f"v{requested}"
+    architecture = (machine or platform.machine()).strip().lower()
+    pinned = _PINNED_ASSETS.get(architecture)
+    if pinned is None:
+        raise ValidationError(
+            f"no pinned Xray archive for CPU {architecture!r}; supported: "
+            + ", ".join(sorted(set(_PINNED_ASSETS)))
+            + ". Supply a reviewed archive with 'deizzen provision xray --archive ... --sha256 ...'"
+        )
+    name, pinned_digest = pinned
+    digest = _validate_digest(sha256) if sha256 else ""
+    if not digest:
+        if requested != PINNED_RELEASE:
+            raise ValidationError(
+                f"Xray {requested} is not the pinned release {PINNED_RELEASE}; supply its "
+                "SHA-256 with --sha256"
+            )
+        digest = pinned_digest
+    return ReleaseAsset(
+        version=requested,
+        name=name,
+        sha256=digest,
+        url=f"{RELEASE_BASE_URL}/{requested}/{name}",
+    )
+
+
+def download_release(
+    asset: ReleaseAsset,
+    directory: Path,
+    *,
+    opener: Callable[..., Any] | None = None,
+    timeout: float = 60.0,
+) -> Path:
+    """Download one release archive, enforcing its size and digest.
+
+    The file is written with mode 0600 inside ``directory`` and removed if the
+    digest does not match, so a partial or tampered download never reaches the
+    installer.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / asset.name
+    request = urllib.request.Request(
+        asset.url,
+        headers={"User-Agent": "deizzen-orbit/0.8", "Accept": "application/octet-stream"},
+    )
+    open_url = opener or urllib.request.urlopen
+    try:
+        with open_url(request, timeout=timeout) as response:
+            status = getattr(response, "status", 200)
+            try:
+                status_code = int(status) if status is not None else 200
+            except (TypeError, ValueError):
+                status_code = 200
+            if status_code != 200:
+                raise BackendError(f"the Xray release server returned HTTP {status}")
+            try:
+                length = int(response.headers.get("Content-Length"))
+            except (TypeError, ValueError):
+                length = None
+            if length is not None and length > MAX_ARCHIVE_BYTES:
+                raise ValidationError(
+                    f"the Xray archive is {length} bytes, above the {MAX_ARCHIVE_BYTES}-byte limit"
+                )
+            descriptor, temporary = tempfile.mkstemp(
+                dir=str(directory), prefix=".deizzen-xray-", suffix=".zip"
+            )
+            try:
+                with os.fdopen(descriptor, "wb") as handle:
+                    total = 0
+                    while True:
+                        block = response.read(1024 * 1024)
+                        if not block:
+                            break
+                        total += len(block)
+                        if total > MAX_ARCHIVE_BYTES:
+                            raise ValidationError(
+                                f"the Xray archive exceeded the {MAX_ARCHIVE_BYTES}-byte limit"
+                            )
+                        handle.write(block)
+                os.chmod(temporary, 0o600)
+                actual = _sha256(Path(temporary))
+                if actual != asset.sha256:
+                    raise ValidationError(
+                        f"the downloaded Xray archive SHA-256 is {actual}, not the expected "
+                        f"{asset.sha256}; the download was discarded"
+                    )
+                os.replace(temporary, target)
+                return target
+            except Exception:
+                Path(temporary).unlink(missing_ok=True)
+                raise
+    except (ValidationError, BackendError):
+        raise
+    except urllib.error.URLError as exc:
+        raise BackendError(
+            f"cannot download {asset.url}: {exc.reason if hasattr(exc, 'reason') else exc}. "
+            "Check outbound HTTPS access, or download the archive separately and use "
+            "'deizzen provision xray --archive ... --sha256 ...'"
+        ) from exc
+    except Exception as exc:
+        raise BackendError(
+            f"cannot download the Xray release: {exc}. Check the connection or use "
+            "'deizzen provision xray --archive ... --sha256 ...'"
+        ) from exc
 
 
 @dataclass(frozen=True)
@@ -547,6 +711,51 @@ def provision_xray(
         backup_unit=backup,
         backup_binary=backup_binary_path,
         dry_run=False,
+    )
+
+
+def provision_xray_release(
+    config: Config,
+    runner: CommandRunner,
+    *,
+    version: str = "",
+    sha256: str = "",
+    install_unit: bool = True,
+    force: bool = False,
+    dry_run: bool = False,
+    machine: str = "",
+    opener: Callable[..., Any] | None = None,
+) -> XrayInstallResult:
+    """Download one pinned release, verify it, then install it."""
+    asset = release_asset(version, machine=machine, sha256=sha256)
+    if dry_run:
+        return XrayInstallResult(
+            config.xray_binary,
+            config.xray_config,
+            unit_path(config) if install_unit else None,
+            "not checked",
+            warnings=(
+                f"dry run: would download {asset.url} and verify {asset.sha256}; "
+                "no file or unit was written",
+            ),
+            dry_run=True,
+        )
+    with tempfile.TemporaryDirectory(prefix="deizzen-xray-release-") as directory:
+        archive = download_release(asset, Path(directory), opener=opener)
+        result = provision_xray(
+            config,
+            runner,
+            archive=archive,
+            sha256=asset.sha256,
+            install_unit=install_unit,
+            force=force,
+            dry_run=False,
+        )
+    return replace(
+        result,
+        warnings=tuple(
+            dict.fromkeys((*result.warnings, f"downloaded {asset.url} and verified its SHA-256"))
+        ),
     )
 
 

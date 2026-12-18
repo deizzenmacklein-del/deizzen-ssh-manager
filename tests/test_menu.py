@@ -256,15 +256,15 @@ def test_version_information_runs_from_more_actions(
 def test_an_invalid_username_is_rejected_before_the_password_prompt(
     context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def must_not_prompt(username: str = "", confirm: bool = True) -> str:
+    def must_not_prompt(username: str = "", confirm: bool = True, visible: bool = False) -> str:
         raise AssertionError("the password must not be requested for an invalid username")
 
     monkeypatch.setattr("deizzen.menu.prompt_password", must_not_prompt)
-    code, out = drive(context, monkeypatch, ["1", "1", "ROOT", "B", "12"])
+    code, out = drive(context, monkeypatch, ["1", "1", "1alice", "B", "12"])
     assert code == 0
-    assert "must be lowercase" in out
+    assert "username must start" in out
 
-    code, out = drive(context, monkeypatch, ["1", "1", "root", "B", "12"])
+    code, out = drive(context, monkeypatch, ["1", "1", "ROOT", "B", "12"])
     assert code == 0
     assert "reserved by the operating system" in out
 
@@ -291,7 +291,10 @@ def test_menu_prints_no_colour_by_default(
 def test_create_ssh_account_asks_for_and_applies_a_connection_limit(
     context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("deizzen.menu.prompt_password", lambda username="", confirm=True: "secret1")
+    monkeypatch.setattr(
+        "deizzen.menu.prompt_password",
+        lambda username="", confirm=True, visible=False: "secret1",
+    )
     # username, expiry, quota, maximum connections, note, then back and exit
     code, out = drive(context, monkeypatch, ["1", "1", "alice", "30", "0", "2", "", "B", "12"])
     assert code == 0
@@ -402,3 +405,28 @@ def test_protocol_menu_opens_and_returns_to_the_dashboard(
     assert "VLESS MANAGEMENT" in flat
     assert "CREATE VLESS ACCOUNT" in flat
     assert "VPS MANAGEMENT CONSOLE" in out
+
+
+def test_create_accepts_a_mixed_case_username_and_asks_for_the_password_once(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prompts: list[str] = []
+    pending = iter(
+        # menu, create, username, password, expiry, quota, connections, note
+        ["1", "1", "HomeUser", "secret1", "30", "0", "", "", "B", "12"]
+    )
+
+    def fake_input(prompt: str = "") -> str:
+        prompts.append(prompt)
+        return next(pending)
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    stream = io.StringIO()
+    code = InteractiveMenu(context, width=78, stream=stream).run()
+    out = stream.getvalue()
+    assert code == 0
+    password_prompts = [prompt for prompt in prompts if prompt.startswith("Password for")]
+    assert password_prompts == ["Password for HomeUser: "]
+    assert not any("Repeat" in prompt for prompt in prompts)
+    assert "SSH ACCOUNT CREATED SUCCESSFULLY" in out
+    assert context.service().get_account("HomeUser").username == "HomeUser"

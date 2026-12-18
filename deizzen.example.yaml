@@ -102,8 +102,9 @@
 # the expiry boundary.
 # maintenance_time: "00:15"
 
-# Xray integration. Install a reviewed release explicitly with
-# 'deizzen provision xray --archive ... --sha256 ...'; DEIZZEN never downloads an
+# Xray integration. Install the pinned release with
+# 'deizzen provision xray --download', or a reviewed archive with
+# 'deizzen provision xray --archive ... --sha256 ...'. DEIZZEN never downloads an
 # unpinned installer. The API address must stay on loopback.
 # xray_binary: /usr/local/bin/xray
 # xray_config: /usr/local/etc/xray/config.json

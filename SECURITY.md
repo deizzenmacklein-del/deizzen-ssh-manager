@@ -40,8 +40,12 @@ Do not include passwords, keys or host details in a public report.
 
 * Every host command is an argv list executed without a shell (`shell=False`).
   There is no string interpolation of operator input into a command.
-* Usernames are validated against a strict lowercase pattern, a reserved-name
-  list and the 32 character `useradd` limit before any command runs.
+* Usernames are validated against a strict case-preserving pattern, a reserved
+  list and the 32 character `useradd` limit before any command runs. Linux names
+  are case-sensitive, so `Home` and `homeuser` are different accounts and
+  neither is silently rewritten. OS account names (`root`, `admin`, ...) are
+  matched case-insensitively; DEIZZEN's own lower-case `deizzen`/`orbit` names
+  stay reserved while `Deizzen` and `DEIZZEN` are ordinary valid names.
 * Only a fixed set of commands is used: `useradd`, `usermod`, `userdel`,
   `chage`, `chpasswd`, `kill -TERM` for a quota lock, `kill -KILL` for the
   account's remaining processes immediately before deletion, `ss -K` for a

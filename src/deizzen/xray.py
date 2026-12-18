@@ -314,6 +314,10 @@ class XrayBackend(TypingProtocol):
 
     def remove_user(self, protocol: Protocol, email: str) -> None: ...
 
+    def add_inbound_live(self, protocol: Protocol) -> None: ...
+
+    def remove_inbound_live(self, protocol: Protocol) -> None: ...
+
     def user_exists(self, protocol: Protocol, email: str) -> bool: ...
 
 
@@ -529,8 +533,15 @@ class XrayEngine:
         raw["settings"]["clients"] = remaining
         return self._stage(document)
 
-    def stage_setup(self, protocol: Protocol) -> ConfigTransaction:
-        """Create the managed inbound (and the API plumbing) with explicit consent."""
+    def stage_setup(self, protocol: Protocol, port: int | None = None) -> ConfigTransaction:
+        """Create or repair the managed inbound (and the API plumbing).
+
+        ``port`` moves an existing managed inbound in the same validated
+        transaction. A port already used by another inbound is refused before
+        anything is written.
+        """
+        if port is not None and not 1 <= port <= 65535:
+            raise ValidationError("the inbound port must be between 1 and 65535")
         if self.config_file.exists():
             document = self.load()
         else:
@@ -538,13 +549,17 @@ class XrayEngine:
         self._ensure_api(document)
         raw = self._find_inbound(document, self.tag_for(protocol))
         if raw is None:
-            raw = self._new_inbound(protocol, document)
+            raw = self._new_inbound(protocol, document, port)
             document.setdefault("inbounds", []).append(raw)
-        elif str(raw.get("protocol", "")).lower() != protocol.value:
-            raise BackendError(
-                f"inbound '{self.tag_for(protocol)}' is {raw.get('protocol')!r}, "
-                f"not {protocol.value!r}"
-            )
+        else:
+            if str(raw.get("protocol", "")).lower() != protocol.value:
+                raise BackendError(
+                    f"inbound '{self.tag_for(protocol)}' is {raw.get('protocol')!r}, "
+                    f"not {protocol.value!r}"
+                )
+            if port is not None and raw.get("port") != port:
+                self._check_port_available(document, port, self.tag_for(protocol))
+                raw["port"] = port
         return self._stage(document)
 
     def stage_api(self) -> ConfigTransaction:
@@ -739,6 +754,54 @@ class XrayEngine:
         if self.user_exists(protocol, email):
             raise VerificationError(f"Xray still reports the user {email} after removal")
 
+    def add_inbound_live(self, protocol: Protocol) -> None:
+        """Add the managed inbound to the running engine, without a restart.
+
+        Xray's HandlerService supports ``adi``, so a new listener can go live
+        while every existing proxy client keeps its connection. The
+        configuration file was already written, so a later restart to the same
+        file is idempotent. The API is asked for the inbound list afterwards;
+        exit status 0 alone is not proof that the listener exists.
+        """
+        tag = self.tag_for(protocol)
+        raw = self._require_inbound(self.load(), protocol)
+        payload = self._temporary_json({"inbounds": [raw]})
+        try:
+            result = self._run_api("adi", "--server", self.api, str(payload))
+        finally:
+            payload.unlink(missing_ok=True)
+        if not result.ok:
+            raise BackendError(
+                f"Xray refused the new {protocol.value} inbound: "
+                f"{result.output() or 'xray api adi failed'}"
+            )
+        listing = self._run_api("lsi", "--server", self.api)
+        if not listing.ok:
+            raise VerificationError(
+                f"the {protocol.value} inbound was added but the engine would not list it: "
+                f"{listing.output() or 'xray api lsi failed'}"
+            )
+        try:
+            data = json.loads(listing.stdout or "{}")
+        except json.JSONDecodeError as exc:
+            raise VerificationError(f"cannot parse the Xray inbound list: {exc}") from exc
+        tags = {
+            str(item.get("tag", ""))
+            for item in (data.get("inbounds", []) if isinstance(data, dict) else [])
+            if isinstance(item, dict)
+        }
+        if tag not in tags:
+            raise VerificationError(f"Xray did not report the new {protocol.value} inbound {tag}")
+
+    def remove_inbound_live(self, protocol: Protocol) -> None:
+        """Best-effort removal of an inbound that was just added live."""
+        result = self._run_api("rmi", "--server", self.api, self.tag_for(protocol))
+        if not result.ok:
+            raise BackendError(
+                f"Xray refused to remove inbound {self.tag_for(protocol)}: "
+                f"{result.output() or 'xray api rmi failed'}"
+            )
+
     def user_exists(self, protocol: Protocol, email: str) -> bool:
         tag = self.tag_for(protocol)
         result = self._run_api("inbounduser", "--server", self.api, "-tag", tag, "-email", email)
@@ -834,14 +897,21 @@ class XrayEngine:
                 return client
         return None
 
-    def _new_inbound(self, protocol: Protocol, document: dict[str, Any]) -> dict[str, Any]:
-        port = self.port_for(protocol)
+    def _check_port_available(self, document: dict[str, Any], port: int, tag: str) -> None:
         for inbound in self.inbounds(document):
+            if inbound.get("tag") == tag:
+                continue
             if inbound.get("port") == port:
                 raise ValidationError(
                     f"port {port} is already used by inbound '{inbound.get('tag', '')}'; "
-                    f"choose another xray_{protocol.value}_port"
+                    f"choose another xray_{tag.rsplit('-', 1)[-1]}_port"
                 )
+
+    def _new_inbound(
+        self, protocol: Protocol, document: dict[str, Any], port: int | None = None
+    ) -> dict[str, Any]:
+        port = self.port_for(protocol) if port is None else port
+        self._check_port_available(document, port, self.tag_for(protocol))
         if protocol is Protocol.TROJAN and not (
             self._config.xray_tls_cert and self._config.xray_tls_key
         ):

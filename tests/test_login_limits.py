@@ -279,7 +279,14 @@ class TestManagedBlock:
 
     def test_username_is_validated(self, limits_file: Path, pam_dir: Path) -> None:
         with pytest.raises(ValidationError):
-            store(limits_file, pam_dir).set("Alice", 2)
+            store(limits_file, pam_dir).set("1Alice", 2)
+
+    def test_a_mixed_case_username_is_written_verbatim(
+        self, limits_file: Path, pam_dir: Path
+    ) -> None:
+        limit_store = store(limits_file, pam_dir)
+        limit_store.set("HomeUser", 2)
+        assert "HomeUser hard maxlogins 2" in limits_file.read_text(encoding="utf-8")
 
     def test_zero_and_oversized_limits_are_rejected(self, limits_file: Path, pam_dir: Path) -> None:
         limit_store = store(limits_file, pam_dir)
@@ -293,7 +300,7 @@ class TestManagedBlock:
     ) -> None:
         limits_file.parent.mkdir(parents=True)
         limits_file.write_text(
-            f"{BLOCK_BEGIN}\nAlice hard maxlogins 2\n{BLOCK_END}\n", encoding="utf-8"
+            f"{BLOCK_BEGIN}\n1Alice hard maxlogins 2\n{BLOCK_END}\n", encoding="utf-8"
         )
         with pytest.raises(LimitError, match="invalid username"):
             store(limits_file, pam_dir).managed()

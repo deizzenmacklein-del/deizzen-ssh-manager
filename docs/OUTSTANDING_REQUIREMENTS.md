@@ -144,6 +144,23 @@ The production setup guide is [`PRODUCTION_SETUP.md`](PRODUCTION_SETUP.md). It
 does not claim that the owner's Contabo VPS, DNS, firewall or CyberPanel reverse
 proxy was modified.
 
+## Production repair update (2026-12-18)
+
+This update added a one-command pinned Xray download, live inbound activation
+through `adi`, per-protocol `--port`, distinct proxy defaults, and listener
+evidence in the dashboard and `xray status`. It also fixed case-preserving
+usernames and the single visible password prompt in account creation. It does
+**not** close ORB-001, ORB-006 or ORB-016: the owner's VPS, the systemd unit and a
+third-party client were not available. The new evidence is in
+[`VERIFICATION.md`](VERIFICATION.md#production-repair-update-2026-12-18).
+
+| ID | What changed | Evidence | Status unchanged because |
+| --- | --- | --- | --- |
+| ORB-001 | Pinned download and live inbound activation; default proxy ports no longer collide | Real Xray 26.11.9 `adi`/`lsi`/stats check on high ports; `tests/test_xray_install.py`, `tests/test_xray_setup.py` | Third-party client, shared-address disconnect and booted systemd engine remain |
+| ORB-006 | `xray setup` now activates the live engine and rolls back a failed listener | Real adi check; command-level rollback tests | No third-party client connection was made |
+| ORB-007 | The relay now accepts the `CONNECT host:port` payload as well as the WebSocket path; the CONNECT target is validated but never dialled | Real OpenSSH login through the CONNECT tunnel to a real sshd | A third-party HTTP Custom/Injector app was still not driven |
+| ORB-016 | `xray setup --port` moves one inbound and refuses a used port; `relay set-port` can establish the first public port instead of requiring an existing one | Unit tests plus real listener check | CyberPanel/OpenLiteSpeed/NAT routing was not touched |
+
 ## ORB-001 - Trojan, VLESS and VMess bandwidth accounting
 
 **Status:** `IMPLEMENTED BUT NOT FULLY VERIFIED`.

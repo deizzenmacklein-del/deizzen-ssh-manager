@@ -39,7 +39,7 @@ credential is invented.
 | --- | --- | --- | --- |
 | `host:port@username:password` | HTTP Custom (Android) | **Documented format, not tested by DEIZZEN** | Independent setup guides (listed below) describe this exact field for HTTP Custom's SSH screen. The values DEIZZEN puts in it (host, port, username, password) were confirmed against a real SSH login; the app's own parsing path was not exercised. |
 | WebSocket payload with `[crlf]` | HTTP Custom (Android) | **Relay-verified with OpenSSH, app not tested** | The relay accepts this upgrade on the configured path and forwards it to a dedicated sshd listener; a real OpenSSH client logged in through a WebSocket bridge, including through Nginx on booted Ubuntu and after reboot. HTTP Custom itself was not driven, so the app row stays unverified. |
-| `CONNECT host:port HTTP/1.1` + `Host: host:port` | Nginx / HTTP relay | **Constructed from the project specification, not tested** | The managed Nginx site serves the WebSocket GET path, not this CONNECT form; no request was tested against a server that accepts CONNECT. |
+| `CONNECT host:port HTTP/1.1` + `Host: host:port` | Nginx / HTTP relay | **Relay-verified with OpenSSH** | The relay now accepts CONNECT, replies `200 Connection Established` and tunnels raw bytes to its configured loopback target. The client-supplied target is validated but never dialled, so the relay cannot become an open proxy. A real OpenSSH login passed through this tunnel to a real sshd; a third-party HTTP Custom/Injector app was still not driven. |
 | Importable `.hc` profile | HTTP Custom | **Not offered** | No profile format has been verified. DEIZZEN does not generate one. |
 | Any format for HTTP Injector, Dark Tunnel or another client | Those clients | **Not verified** | No client was tested. No format is claimed for them. |
 | `vless://uuid@host:port?...` | Xray client | **Engine-verified** | A real Xray 26.11.9 client authenticated and fetched HTTPS through the generated inbound; the fields came from the actual engine configuration. No Android/desktop app was driven. |
@@ -104,6 +104,8 @@ the code that formats it.
 * The SSH-WS port can be configured while the relay unit is absent. In that
   state the receipt prints the port and payloads but explicitly says the relay
   is not running, so the strings are not mistaken for a working configuration.
-  `relay install` is an explicit administrator action.
+  `relay set-port`/`relay install` are explicit administrator actions.
+* Both relay transports have been exercised with a real OpenSSH client. The
+  HTTP Custom/Injector applications themselves remain untested.
 * A registered account is not proof of a working connection; the dashboard
   counts authenticated sessions from `who`, not open TCP connections.

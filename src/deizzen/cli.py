@@ -56,6 +56,7 @@ from .commands import (
     nginx_status_text,
     port_report,
     prompt_password,
+    provision_xray_download,
     provision_xray_engine,
     read_password_from_stdin,
     recent_audit,
@@ -407,9 +408,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     xray_setup_parser.add_argument("protocol", choices=["trojan", "vless", "vmess"])
     xray_setup_parser.add_argument(
+        "--port",
+        type=int,
+        help="listen on this port instead of xray_<protocol>_port (written to deizzen.yaml)",
+    )
+    xray_setup_parser.add_argument(
         "--restart",
         action="store_true",
-        help="restart the configured Xray unit after the configuration validates",
+        help="restart the configured Xray unit even when it is not running",
     )
     xray_uninstall_parser = xray_subparsers.add_parser(
         "uninstall", help="stop and remove only the DEIZZEN-managed Xray unit"
@@ -426,10 +432,19 @@ def build_parser() -> argparse.ArgumentParser:
     provision_xray_parser = provision_subparsers.add_parser(
         "xray", help="install a checksum-verified Xray binary and managed unit"
     )
-    provision_xray_parser.add_argument(
-        "--archive", type=Path, required=True, help="reviewed Xray release zip"
+    source = provision_xray_parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--archive", type=Path, help="reviewed Xray release zip")
+    source.add_argument(
+        "--download",
+        action="store_true",
+        help="download the pinned release from the official GitHub release page",
     )
-    provision_xray_parser.add_argument("--sha256", required=True, help="SHA-256 of the release zip")
+    provision_xray_parser.add_argument(
+        "--version",
+        default="",
+        help="release tag for --download (default: the pinned, reviewed version)",
+    )
+    provision_xray_parser.add_argument("--sha256", help="SHA-256 of the release zip")
     provision_xray_parser.add_argument(
         "--no-unit", action="store_true", help="install the binary only; do not create a unit"
     )
@@ -1154,6 +1169,19 @@ def _dispatch(
             print(integration_plan_text(context))
             return EXIT_OK
         if args.action == "xray":
+            if args.download:
+                print(
+                    provision_xray_download(
+                        context,
+                        version=args.version,
+                        sha256=args.sha256 or "",
+                        install_unit=not args.no_unit,
+                        force=args.force,
+                    )
+                )
+                return EXIT_OK
+            if args.archive is None or not args.sha256:
+                raise ValidationError("--archive and --sha256 must be supplied together")
             print(
                 provision_xray_engine(
                     context,
@@ -1204,6 +1232,7 @@ def _dispatch(
                 context,
                 Protocol(args.protocol),
                 restart=args.restart,
+                port=args.port,
             )
         )
         return EXIT_OK

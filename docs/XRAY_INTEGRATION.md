@@ -11,15 +11,17 @@ ORB-006 and ORB-013 in [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.
 ## 1. Prerequisites and explicit setup
 
 DEIZZEN never downloads an unpinned installer, enables a unit or opens a firewall
-port without an explicit command. The administrator may install a reviewed Xray
-release with:
+port without an explicit command. Two install paths are supported:
 
 ```bash
-sha256sum Xray-linux-64.zip
+sudo deizzen provision xray --download       # pinned release, SHA-256 verified
+sha256sum Xray-linux-64.zip                  # or a locally reviewed archive
 sudo deizzen provision xray --archive Xray-linux-64.zip --sha256 <digest>
 ```
 
-The binary is written only after the archive digest matches. The command creates
+The `--download` path uses the reviewed release and digest in
+`xray_install.py`; any other version requires an administrator-supplied
+`--sha256`. The binary is written only after the archive digest matches. The command creates
 a first loopback-API configuration, a dedicated `deizzen-xray` account and the
 `deizzen-xray.service` unit, validates the configuration with `xray run -test`,
 and restores the previous binary if the unit cannot start. A replacement keeps
@@ -92,11 +94,11 @@ as proof that the engine runs.
 | --- | --- | --- |
 | `xray_binary` | `/usr/local/bin/xray` | Engine executable |
 | `xray_config` | `/usr/local/etc/xray/config.json` | Managed JSON configuration |
-| `xray_unit` | `deizzen-xray` | Unit restarted by `xray setup --restart`; the installer only creates `deizzen-*` units |
+| `xray_unit` | `deizzen-xray` | Unit restarted when a setup needs a restart; the installer only creates `deizzen-*` units |
 | `xray_api` | `127.0.0.1:10085` | Loopback API address; non-loopback is rejected |
-| `xray_trojan_port` | `443` | Port used when setup creates the inbound; choose a free, distinct port |
-| `xray_vless_port` | `443` | idem |
-| `xray_vmess_port` | `443` | idem |
+| `xray_trojan_port` | `8443` | Port used when setup creates the inbound; choose a free, distinct port |
+| `xray_vless_port` | `8444` | idem |
+| `xray_vmess_port` | `8445` | idem |
 | `xray_trojan_tag` | `deizzen-trojan` | Managed inbound tag |
 | `xray_vless_tag` | `deizzen-vless` | idem |
 | `xray_vmess_tag` | `deizzen-vmess` | idem |

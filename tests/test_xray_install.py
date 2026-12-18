@@ -7,8 +7,10 @@ service is started and no real systemd unit is touched.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
+import urllib.error
 import zipfile
 from dataclasses import replace
 from pathlib import Path
@@ -390,3 +392,127 @@ def test_remove_unit_refuses_an_unmanaged_unit(config: Config, tmp_path: Path) -
     with pytest.raises(ValidationError, match="not a DEIZZEN-managed unit"):
         xray_install.remove_unit(configured, InstallRunner())
     assert unit.exists()
+
+
+class FakeResponse:
+    status = 200
+
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+        self._read = False
+        self.headers = {"Content-Length": str(len(payload))}
+
+    def __enter__(self) -> FakeResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def read(self, size: int = -1) -> bytes:
+        if self._read:
+            return b""
+        self._read = True
+        return self._payload
+
+
+def test_the_pinned_release_carries_a_reviewed_digest() -> None:
+    for machine in ("x86_64", "aarch64"):
+        asset = xray_install.release_asset(machine=machine)
+        assert asset.version == xray_install.PINNED_RELEASE
+        assert asset.sha256 in {
+            "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
+            "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be",
+        }
+        assert asset.url.startswith(xray_install.RELEASE_BASE_URL)
+
+
+def test_an_unreviewed_release_needs_an_administrator_supplied_digest() -> None:
+    with pytest.raises(ValidationError, match="not the pinned release"):
+        xray_install.release_asset("v1.2.3", machine="x86_64")
+    asset = xray_install.release_asset("v1.2.3", machine="x86_64", sha256="a" * 64)
+    assert asset.version == "v1.2.3"
+    assert asset.sha256 == "a" * 64
+
+
+def test_an_unknown_cpu_is_refused() -> None:
+    with pytest.raises(ValidationError, match="no pinned Xray archive"):
+        xray_install.release_asset(machine="mips")
+
+
+def test_download_verifies_the_digest_before_keeping_the_archive(tmp_path: Path) -> None:
+    payload = b"reviewed release bytes"
+    asset = xray_install.ReleaseAsset(
+        version="v-test",
+        name="xray.zip",
+        sha256=hashlib.sha256(payload).hexdigest(),
+        url="https://example.invalid/xray.zip",
+    )
+    path = xray_install.download_release(
+        asset, tmp_path, opener=lambda request, timeout: FakeResponse(payload)
+    )
+    assert path.read_bytes() == payload
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_download_discards_an_archive_whose_digest_does_not_match(tmp_path: Path) -> None:
+    asset = xray_install.ReleaseAsset(
+        version="v-test",
+        name="xray.zip",
+        sha256="b" * 64,
+        url="https://example.invalid/xray.zip",
+    )
+    with pytest.raises(ValidationError, match="SHA-256"):
+        xray_install.download_release(
+            asset, tmp_path, opener=lambda request, timeout: FakeResponse(b"tampered")
+        )
+    assert not (tmp_path / "xray.zip").exists()
+
+
+def test_a_download_without_network_access_reports_the_fallback(tmp_path: Path) -> None:
+    asset = xray_install.ReleaseAsset(
+        version="v-test",
+        name="xray.zip",
+        sha256="c" * 64,
+        url="https://example.invalid/xray.zip",
+    )
+
+    def refuse(request: object, timeout: float) -> object:
+        raise urllib.error.URLError("network unreachable")
+
+    with pytest.raises(BackendError, match="cannot download"):
+        xray_install.download_release(asset, tmp_path, opener=refuse)
+
+
+def test_a_malformed_content_length_does_not_break_the_download(tmp_path: Path) -> None:
+    payload = b"reviewed release bytes"
+
+    class NoLength(FakeResponse):
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self.headers = {"Content-Length": "not-a-number"}
+
+    asset = xray_install.ReleaseAsset(
+        version="v-test",
+        name="xray.zip",
+        sha256=hashlib.sha256(payload).hexdigest(),
+        url="https://example.invalid/xray.zip",
+    )
+    path = xray_install.download_release(
+        asset, tmp_path, opener=lambda request, timeout: NoLength(payload)
+    )
+    assert path.read_bytes() == payload
+
+
+def test_a_connection_dropped_mid_download_is_a_normal_error(tmp_path: Path) -> None:
+    class Dropped(FakeResponse):
+        def read(self, size: int = -1) -> bytes:
+            raise http.client.IncompleteRead(b"partial")
+
+    asset = xray_install.ReleaseAsset(
+        version="v-test",
+        name="xray.zip",
+        sha256="d" * 64,
+        url="https://example.invalid/xray.zip",
+    )
+    with pytest.raises(BackendError, match="cannot download"):
+        xray_install.download_release(asset, tmp_path, opener=lambda request, timeout: Dropped(b""))

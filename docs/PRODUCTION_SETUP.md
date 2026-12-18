@@ -59,9 +59,10 @@ Do not “fix” a conflict by stopping OpenLiteSpeed. Do not point ORBIT at X-U
 `/usr/local/x-ui/bin/config.json` or `x-ui.service`: those belong to X-UI.
 
 The three proxy inbounds also need **distinct** ports. One TCP listener cannot
-serve VLESS and VMess at the same time. The shipped defaults are all 443 for
-historical compatibility, so the plan warns when they collide; set distinct
-free values, for example:
+serve VLESS and VMess at the same time. The shipped defaults are 8443, 8444 and
+8445; the plan warns when configured values collide. Use a preferred public port
+such as 443 once with `deizzen xray setup <protocol> --port 443` if it is free,
+or keep distinct values, for example:
 
 ```yaml
 ssh_ws_port: 8080
@@ -74,10 +75,11 @@ xray_trojan_port: 8445
 
 ## 3. Install the managed Xray engine
 
-ORBIT does not download an unpinned installer. Review an official Xray release
-archive, compute its SHA-256, and install those exact bytes:
+ORBIT does not download an unpinned installer. Install the pinned official
+release with its reviewed digest, or review an archive yourself:
 
 ```bash
+sudo deizzen provision xray --download
 sha256sum Xray-linux-64.zip
 sudo deizzen provision xray --archive Xray-linux-64.zip --sha256 <digest>
 ```
@@ -100,20 +102,21 @@ explicitly:
 
 When an existing binary is replaced while the managed unit is already installed,
 the command prints a warning instead of restarting the engine unexpectedly. Run
-`sudo systemctl restart deizzen-xray` (or `deizzen xray setup <protocol>
---restart` after a configuration change) to run the new binary; until then the
-old process keeps running.
+`sudo systemctl restart deizzen-xray` to run the new binary; until then the old
+process keeps running.
 
 ```bash
-sudo deizzen xray setup vless --restart
-sudo deizzen xray setup vmess --restart
-sudo deizzen xray setup trojan --restart
+sudo deizzen xray setup vless --port 8444
+sudo deizzen xray setup vmess --port 8445
+sudo deizzen xray setup trojan --port 8443
 sudo deizzen xray verify
 ```
 
 `xray setup` validates the whole candidate file, keeps the previous file at
 `config.json.deizzen-backup`, and refuses a port already owned by another
-service. `xray verify` checks the binary, version, configuration test, managed
+service. A new inbound is added to the running engine through the API, so
+existing clients are not disconnected; a port change restarts the unit. The
+command verifies the listener and rolls the file back if it never appears. `xray verify` checks the binary, version, configuration test, managed
 inbounds, listeners, statistics API, TLS material and the unit. A listening
 port alone is not reported as a working protocol.
 
@@ -174,15 +177,17 @@ for the direct port, so the new loopback line cannot replace the main public
 listener. It refuses if those addresses cannot be observed. `ws-remove --yes`
 removes only that block.
 
-Then install the relay:
+Then install the relay and choose the public port. `relay set-port` works when
+`ssh_ws_port` is still unset, so this is the first-time setup path:
 
 ```bash
-sudo deizzen relay install
+sudo deizzen relay set-port 8080
 sudo deizzen relay status
 ```
 
-`relay install` refuses to start when `127.0.0.1:10022` is not listening, so a
-unit that forwards nowhere cannot look healthy. Bind the dedicated sshd port to
+Both `relay set-port` and `relay install` refuse to start when
+`127.0.0.1:10022` is not listening, so a unit that forwards nowhere cannot look
+healthy. Bind the dedicated sshd port to
 loopback in the firewall; it is an internal target, not a second public portal.
 
 With Nginx, the relay binds loopback and Nginx owns the public TLS port. Without

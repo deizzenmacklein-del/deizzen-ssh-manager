@@ -291,6 +291,11 @@ def test_http_custom_payload_format() -> None:
     assert payload.endswith("[crlf][crlf]")
 
 
+def test_http_custom_payload_uses_the_configured_relay_path() -> None:
+    payload = build_http_custom_payload("panel.example.com", "/orbit")
+    assert payload.startswith("GET /orbit HTTP/1.1[crlf]")
+
+
 def make_account(**overrides: object) -> Account:
     defaults = {
         "id": 1,
@@ -334,6 +339,7 @@ def test_receipt_contains_the_configured_connection_details(config: Config) -> N
     assert "CONNECT panel.example.com:80 HTTP/1.1[crlf]" in receipt
     assert "Host: panel.example.com:80[crlf]" in receipt
     assert "HTTP CUSTOM PAYLOAD" in receipt
+    assert "GET / HTTP/1.1[crlf]" in receipt
     assert "Host: panel.example.com[crlf]" in receipt
     assert "Store the password securely" in receipt
 

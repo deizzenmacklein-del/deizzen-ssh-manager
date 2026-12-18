@@ -61,6 +61,8 @@ class FakeXrayRunner:
         self.fail_remove = False
         self.online_users: list[dict[str, object]] = []
         self.online_counts: dict[str, int] = {}
+        self.live_inbounds: list[dict[str, object]] = [{"tag": "api"}]
+        self.lsi_ok = True
 
     def run(self, command: Command) -> CommandResult:
         self.commands.append(command)
@@ -123,6 +125,25 @@ class FakeXrayRunner:
             tag = args[args.index("-tag") + 1]
             email = args[-1]
             self.users.pop((tag, email), None)
+            return CommandResult(command=command, returncode=0, stdout="removed")
+        if args[0] == "adi":
+            path = Path(args[-1])
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            self.live_inbounds.extend(payload.get("inbounds", []))
+            return CommandResult(command=command, returncode=0, stdout="adding")
+        if args[0] == "lsi":
+            if not self.lsi_ok:
+                return CommandResult(command=command, returncode=1, stderr="lsi failed")
+            return CommandResult(
+                command=command,
+                returncode=0,
+                stdout=json.dumps({"inbounds": self.live_inbounds}),
+            )
+        if args[0] == "rmi":
+            tag = args[-1]
+            self.live_inbounds = [
+                item for item in self.live_inbounds if str(item.get("tag", "")) != tag
+            ]
             return CommandResult(command=command, returncode=0, stdout="removed")
         if args[0] == "inbounduser":
             tag = args[args.index("-tag") + 1]
@@ -489,3 +510,38 @@ def test_online_state_requires_the_policy_flag(
     assert not reading.available
     assert "statsUserOnline" in reading.detail
     assert xray.online_count("orbit-vless-a") is None
+
+
+def test_a_new_inbound_can_be_added_to_the_running_engine(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, runner, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    xray.add_inbound_live(Protocol.VLESS)
+    assert any(item.get("tag") == "deizzen-vless" for item in runner.live_inbounds)
+    commands = [list(command.argv) for command in runner.commands]
+    assert any("adi" in command for command in commands)
+    assert any("lsi" in command for command in commands)
+
+
+def test_adding_an_inbound_live_fails_when_the_engine_does_not_list_it(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, runner, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    runner.lsi_ok = False
+    with pytest.raises(VerificationError, match="would not list"):
+        xray.add_inbound_live(Protocol.VLESS)
+
+
+def test_setup_can_move_an_existing_inbound_but_refuses_a_duplicate_port(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, _runner, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    xray.commit(xray.stage_setup(Protocol.VMESS))
+    moved = xray.stage_setup(Protocol.VLESS, port=10009)
+    xray.commit(moved)
+    assert xray.inbound(Protocol.VLESS).port == 10009
+    with pytest.raises(ValidationError, match="already used"):
+        xray.stage_setup(Protocol.VLESS, port=10002)

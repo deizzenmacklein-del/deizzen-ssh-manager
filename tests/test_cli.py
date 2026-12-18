@@ -297,9 +297,9 @@ def test_invalid_username_is_reported(
     installation: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("sys.stdin", io.StringIO("correct-horse-battery\n"))
-    code, _, err = create_account(capsys, "Alice")
+    code, _, err = create_account(capsys, "1alice")
     assert code == 1
-    assert "lowercase" in err
+    assert "username" in err
 
 
 def test_short_password_is_accepted_with_a_warning(
@@ -721,6 +721,10 @@ def test_cli_parser_accepts_provision_and_ws_listener_commands() -> None:
         ["provision", "xray", "--archive", "/tmp/xray.zip", "--sha256", "a" * 64]
     )
     assert xray.archive == Path("/tmp/xray.zip")
+    download = parser.parse_args(["provision", "xray", "--download"])
+    assert download.download is True
+    setup = parser.parse_args(["xray", "setup", "vless", "--port", "8444"])
+    assert setup.port == 8444
     ws_status = parser.parse_args(["ssh-port", "ws-status"])
     assert ws_status.action == "ws-status"
     ws_add = parser.parse_args(["ssh-port", "ws-add", "10022", "--yes"])

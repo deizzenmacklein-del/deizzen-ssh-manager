@@ -13,12 +13,14 @@ from datetime import date, timedelta
 
 from .errors import ValidationError
 
-# useradd(8) accepts up to 32 characters; leading digit and uppercase are legal on
-# Linux but rejected here on purpose. DEIZZEN standardises on lowercase POSIX
-# names so that every integration (shell, chage, PAM, receipts) behaves the same.
-USERNAME_PATTERN = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+# useradd(8) accepts up to 32 characters. Linux usernames are case-sensitive and
+# a leading uppercase letter is valid, so DEIZZEN accepts and preserves the exact
+# name the administrator enters. Lowercasing it silently would create a different
+# account from the one requested.
+USERNAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,31}$")
 
-#: Accounts that must never be handed to a DEIZZEN customer.
+#: Accounts that must never be handed to a DEIZZEN customer. These are compared
+#: case-insensitively because a Linux host may already own ``Root`` or ``Admin``.
 RESERVED_USERNAMES = frozenset(
     {
         "root",
@@ -47,12 +49,14 @@ RESERVED_USERNAMES = frozenset(
         "_apt",
         "admin",
         "administrator",
-        "deizzen",
-        "orbit",
         "postgres",
         "mysql",
     }
 )
+
+#: DEIZZEN's own lower-case names are reserved, but the mixed-case spellings are
+#: valid accounts: Linux treats ``Deizzen`` and ``deizzen`` as different users.
+APPLICATION_USERNAMES = frozenset({"deizzen", "orbit"})
 
 #: Characters that would corrupt the ``user:password`` record fed to chpasswd.
 FORBIDDEN_PASSWORD_CHARS = (":", "\r", "\n", "\x00")
@@ -93,17 +97,12 @@ def validate_username(username: str) -> str:
     name = (username or "").strip()
     if not name:
         raise ValidationError("username is required")
-    if name != name.lower():
-        raise ValidationError(
-            "username must be lowercase: Linux accounts and every DEIZZEN integration "
-            "are then guaranteed to agree on the name"
-        )
     if not USERNAME_PATTERN.match(name):
         raise ValidationError(
             "username must start with a letter or underscore, contain only "
-            "a-z, 0-9, '-' or '_' and be at most 32 characters"
+            "A-Z, a-z, 0-9, '-' or '_' and be at most 32 characters"
         )
-    if name in RESERVED_USERNAMES:
+    if name.lower() in RESERVED_USERNAMES or name in APPLICATION_USERNAMES:
         raise ValidationError(f"username {name!r} is reserved by the operating system")
     return name
 

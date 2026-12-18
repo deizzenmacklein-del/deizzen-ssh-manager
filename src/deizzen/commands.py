@@ -10,6 +10,7 @@ import contextlib
 import getpass
 import os
 import sys
+import time
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from functools import partial
@@ -33,12 +34,12 @@ from .diagnostics import (
     run_diagnostics,
     summarise,
 )
-from .errors import DeizzenError, PrivilegeError, ValidationError
+from .errors import BackendError, DeizzenError, PrivilegeError, ValidationError, VerificationError
 from .expiry import expire_due, expire_proxy_due, merge_reports
 from .integration import build_plan, discover_certificates
 from .logsetup import get_logger
 from .models import Account, AccountStatus, Protocol
-from .netcheck import check_domain, check_ports
+from .netcheck import check_domain, check_ports, listening_ports
 from .protocols import PortReading, ProtocolKey, ProtocolStatus
 from .provisioning import SshAccountService
 from .proxy_provisioning import ProxyAccountRequest, XrayAccountService
@@ -88,6 +89,7 @@ from .validation import (
 from .xray import PROXY_PROTOCOLS, XrayEngine, XrayStatus
 from .xray_install import XrayInstallResult
 from .xray_install import provision_xray as _install_xray_engine
+from .xray_install import provision_xray_release as _install_xray_release
 from .xray_install import remove_unit as _remove_xray_unit
 
 log = get_logger("commands")
@@ -396,6 +398,7 @@ def protocol_statuses(
         ssh_port=port,
         ssh_port_source=source,
         ports=protocol_ports(context),
+        listening=listening_ports(),
     )
     online = _online_accounts(context, reading) if reading.available else None
     proxy_counts, proxy_errors, proxy_detail = _proxy_online_counts(context)
@@ -525,6 +528,7 @@ def receipt_context(context: AppContext) -> ReceiptContext:
         ssh_port=port,
         ssh_ws_port=context.config.ssh_ws_port,
         payload_host=context.config.effective_payload_host,
+        ssh_ws_path=context.config.ssh_ws_path,
         # Only sshd_config is a detection; a port set in deizzen.yaml needs no label.
         ssh_port_source="" if context.config.ssh_port is not None else source,
         ssh_ws_active=relay.state is ServiceState.RUNNING,
@@ -1527,11 +1531,14 @@ def xray_status_text(context: AppContext) -> str:
             lines.append(f"Inbounds   : unreadable ({exc})")
         else:
             if inbounds:
+                listening = listening_ports()
                 lines.append("Managed inbounds:")
                 for inbound in inbounds:
+                    socket_state = "listening" if inbound.port in listening else "NOT listening"
                     lines.append(
                         f"  {inbound.protocol.label:<7} tag={inbound.tag} port={inbound.port} "
-                        f"{inbound.network}/{inbound.security} clients={inbound.clients}"
+                        f"{inbound.network}/{inbound.security} clients={inbound.clients} "
+                        f"({socket_state})"
                     )
             else:
                 lines.append("Managed inbounds: none; run 'deizzen xray setup <protocol>'.")
@@ -1600,6 +1607,39 @@ def provision_xray_engine(
                 target=str(result.binary),
                 outcome="success",
                 detail=f"version={result.version}; unit={result.unit or 'none'}",
+                when=context.now,
+            )
+    return result.render()
+
+
+def provision_xray_download(
+    context: AppContext,
+    *,
+    version: str = "",
+    sha256: str = "",
+    install_unit: bool = True,
+    force: bool = False,
+) -> str:
+    """Download a pinned release, verify it, then install it through the unit."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    result: XrayInstallResult = _install_xray_release(
+        context.config,
+        context.runner,
+        version=version,
+        sha256=sha256,
+        install_unit=install_unit,
+        force=force,
+        dry_run=context.dry_run,
+    )
+    if not context.dry_run:
+        with context.database.session() as connection:
+            AuditLog(connection, context.config.environment).record(
+                actor=context.actor,
+                action="xray.install",
+                target=str(result.binary),
+                outcome="success",
+                detail=f"version={result.version}; unit={result.unit or 'none'}; downloaded",
                 when=context.now,
             )
     return result.render()
@@ -1809,96 +1849,212 @@ def xray_verify(context: AppContext) -> tuple[str, bool]:
             status.api if stats.available else (stats.detail or "not reachable"),
         )
     )
-    units = []
-    for unit in (context.config.xray_unit, "xray"):
-        units.append(context.probe().status(ServiceSpec(unit, f"Xray ({unit})", required=False)))
-    running = [item for item in units if item.state is ServiceState.RUNNING]
-    failed = [item for item in units if item.state is ServiceState.FAILED]
-    unknown = [item for item in units if item.state is ServiceState.UNKNOWN]
-    if running:
-        checks.append(Check("service unit", CheckStatus.OK, running[0].unit))
-    elif failed:
-        checks.append(Check("service unit", CheckStatus.FAIL, failed[0].unit + " failed"))
-    elif len(unknown) == len(units):
+    unit = context.probe().status(
+        ServiceSpec(context.config.xray_unit, "Xray engine", required=False)
+    )
+    if unit.state is ServiceState.RUNNING:
+        checks.append(Check("service unit", CheckStatus.OK, unit.unit))
+    elif unit.state is ServiceState.FAILED:
+        checks.append(Check("service unit", CheckStatus.FAIL, unit.unit + " failed"))
+    elif unit.state is ServiceState.UNKNOWN:
         checks.append(Check("service unit", CheckStatus.UNKNOWN, "systemd cannot be queried"))
     else:
-        checks.append(
-            Check(
-                "service unit",
-                CheckStatus.WARN,
-                "no running " + " or ".join(item.unit for item in units),
-            )
-        )
+        checks.append(Check("service unit", CheckStatus.WARN, f"{unit.unit} is not running"))
     failed_any = has_failures(checks)
     return f"{format_checks(checks)}\n\nSummary: {summarise(checks)}", failed_any
 
 
-def xray_setup(context: AppContext, protocol: Protocol, restart: bool = False) -> str:
-    """Create a managed inbound only when the administrator asks explicitly.
+def _xray_unit_state(context: AppContext) -> ServiceState:
+    """The managed unit's real state, without changing anything."""
+    status = context.probe().status(
+        ServiceSpec(context.config.xray_unit, "Xray engine", required=False)
+    )
+    return status.state
 
-    This is the only operation that adds an inbound to the engine. Creating an
-    account never does; it refuses when the inbound is absent.
+
+def _wait_for_listener(port: int, attempts: int = 10) -> bool:
+    for attempt in range(attempts):
+        if check_ports([port])[0].in_use:
+            return True
+        if attempt + 1 < attempts:
+            time.sleep(0.2)
+    return False
+
+
+def xray_setup(
+    context: AppContext,
+    protocol: Protocol,
+    restart: bool = False,
+    port: int | None = None,
+) -> str:
+    """Create or repair a managed inbound and make it live.
+
+    A new inbound is added to the running engine through the loopback
+    HandlerService, so existing proxy clients keep their connections. A port
+    change needs a restart, and a restart is also used when the API is not
+    reachable. Either path verifies the listener; a failure restores the
+    previous configuration and, when there was one, the previous running engine.
     """
     if protocol not in PROXY_PROTOCOLS:
         raise ValidationError(f"{protocol.value} is not managed by Xray")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValidationError("the inbound port must be between 1 and 65535")
     context.require_privileges(Permission.SETTINGS_WRITE)
     context.migrate()
     engine = context.engine()
     tag = engine.tag_for(protocol)
-    port = engine.port_for(protocol)
-    if not context.dry_run:
-        try:
-            engine.inbound(protocol)
-        except DeizzenError:
-            # No managed inbound yet: the port must be free. An existing managed
-            # inbound is reused (and may legitimately be listening), so it is not
-            # treated as a conflict here.
-            reading = check_ports([port])[0]
-            if reading.in_use:
-                raise ValidationError(
-                    f"port {port} is already listening; DEIZZEN will not add an inbound that "
-                    "conflicts with an existing service. Choose another port and retry."
-                ) from None
-    if context.dry_run:
-        return (
-            f"DRY RUN: would add/validate inbound {tag} on port {port} for {protocol.label}; "
-            "no configuration was written and no service was restarted."
+    try:
+        existing = engine.inbound(protocol)
+    except DeizzenError:
+        existing = None
+    configured_port = engine.port_for(protocol)
+    target_port = port if port is not None else (existing.port if existing else configured_port)
+    changing_port = existing is not None and existing.port != target_port
+    unit_state = _xray_unit_state(context)
+    if restart and unit_state is ServiceState.NOT_INSTALLED:
+        raise ValidationError(
+            f"{context.config.xray_unit} is not installed; install the engine first "
+            "with 'deizzen provision xray --download'"
         )
-    transaction = engine.stage_setup(protocol)
-    engine.commit(transaction)
-    detail = f"inbound {tag} on port {port} staged and validated"
+    if not context.dry_run and (existing is None or changing_port):
+        reading = check_ports([target_port])[0]
+        if reading.in_use:
+            raise ValidationError(
+                f"port {target_port} is already listening; DEIZZEN will not add an inbound "
+                "that conflicts with an existing service. Choose another port with "
+                f"'deizzen xray setup {protocol.value} --port <free-port>'."
+            )
+    if context.dry_run:
+        action = "move" if changing_port else "add"
+        return (
+            f"DRY RUN: would {action} inbound {tag} on port {target_port} for "
+            f"{protocol.label}; no configuration was written and no service was restarted."
+        )
+    transaction = engine.stage_setup(protocol, port)
+    setting_key = f"xray_{protocol.value}_port"
+    wrote_setting = False
+    if port is not None and port != configured_port:
+        write_setting(context.config, setting_key, port)
+        wrote_setting = True
+    try:
+        engine.commit(transaction)
+    except Exception:
+        if wrote_setting:
+            with contextlib.suppress(Exception):
+                write_setting(context.config, setting_key, configured_port)
+        raise
+    activated = ""
+    try:
+        unchanged_and_running = (
+            existing is not None
+            and not transaction.changed
+            and unit_state is ServiceState.RUNNING
+            and check_ports([target_port])[0].in_use
+        )
+        if unchanged_and_running:
+            # The file is already what setup would write and the listener is
+            # live. Restarting here would disconnect every proxy client for no
+            # change at all.
+            activated = "already configured and listening; nothing changed"
+        elif unit_state is ServiceState.RUNNING and not changing_port and existing is None:
+            try:
+                engine.add_inbound_live(protocol)
+            except DeizzenError as exc:
+                # The API is not reachable or the engine refused the live add.
+                # A restart is the fallback; it is reported, never hidden.
+                log.warning("live inbound add failed, restarting instead: %s", exc)
+            else:
+                activated = (
+                    "added to the running engine through the API; no client was disconnected"
+                )
+        if not activated and (unit_state is ServiceState.RUNNING or restart):
+            result = context.runner.run(
+                Command.of(
+                    "systemctl",
+                    "restart",
+                    context.config.xray_unit,
+                    description="activate the validated Xray configuration",
+                    env={"LC_ALL": "C"},
+                )
+            )
+            if not result.ok:
+                raise BackendError(
+                    f"the configuration was valid but {context.config.xray_unit} did not "
+                    f"restart: {result.output() or 'systemctl restart failed'}"
+                )
+            state = _xray_unit_state(context)
+            if state is not ServiceState.RUNNING:
+                raise BackendError(
+                    f"{context.config.xray_unit} is {state.value} after the restart; "
+                    "the new configuration was not activated"
+                )
+            activated = f"activated by restarting {context.config.xray_unit}"
+        if not activated and unit_state is ServiceState.NOT_INSTALLED:
+            activated = (
+                "configuration saved, but the engine is not installed; install it with "
+                "'deizzen provision xray --download'"
+            )
+        elif not activated:
+            activated = (
+                "configuration saved; the engine is not running. Start it with "
+                f"'systemctl start {context.config.xray_unit}'"
+            )
+        if activated.startswith(("added", "activated")) and not _wait_for_listener(target_port):
+            raise VerificationError(
+                f"the configuration was applied but nothing is listening on port {target_port}; "
+                "the inbound was rolled back"
+            )
+    except Exception:
+        # Put the previous file and the previous engine back. A failed activation
+        # must not leave the database or the running service on a half-applied
+        # configuration.
+        with contextlib.suppress(Exception):
+            if activated.startswith("added to the running engine"):
+                engine.remove_inbound_live(protocol)
+        with contextlib.suppress(Exception):
+            engine.restore(transaction)
+        if wrote_setting:
+            with contextlib.suppress(Exception):
+                write_setting(context.config, setting_key, configured_port)
+        with contextlib.suppress(Exception):
+            # A unit that this command started must also be restored: the
+            # pre-change state alone is not enough.
+            if (
+                unit_state is ServiceState.RUNNING
+                or _xray_unit_state(context) is ServiceState.RUNNING
+            ):
+                context.runner.run(
+                    Command.of(
+                        "systemctl",
+                        "restart",
+                        context.config.xray_unit,
+                        description="restore the previous Xray configuration",
+                        env={"LC_ALL": "C"},
+                    )
+                )
+        raise
     with context.database.session() as connection:
         AuditLog(connection, context.config.environment).record(
             actor=context.actor,
             action=f"xray.setup.{protocol.value}",
             target=tag,
             outcome="success",
-            detail=detail,
+            detail=f"inbound {tag} on port {target_port}; {activated}",
             when=context.now,
         )
-    lines = [f"{protocol.label} inbound {tag} is in {engine.config_file} and validated."]
-    if restart:
-        result = context.runner.run(
-            Command.of(
-                "systemctl",
-                "restart",
-                context.config.xray_unit,
-                description="activate the validated Xray configuration",
-                env={"LC_ALL": "C"},
-            )
-        )
-        if result.ok:
-            lines.append(f"Restarted {context.config.xray_unit}.")
-        else:
-            lines.append(
-                f"Configuration written, but restarting {context.config.xray_unit} failed: "
-                f"{result.output() or 'systemctl failed'}"
-            )
-    else:
-        lines.append(
-            "The running engine has not been reloaded. Restart it when convenient: "
-            f"systemctl restart {context.config.xray_unit}"
-        )
+    if wrote_setting:
+        context.config = Config.load(context.config.paths.config_file)
+    lines = [
+        f"{protocol.label} inbound {tag} is configured on port {target_port} and validated.",
+        activated,
+    ]
+    if port is not None:
+        lines.append(f"xray_{protocol.value}_port is now {port}.")
+    lines.append(
+        "Verify the live listener and statistics with 'deizzen xray verify'."
+        if not activated.startswith("configuration saved")
+        else "Run 'deizzen xray verify' after the engine starts."
+    )
     return "\n".join(lines)
 
 
@@ -2285,9 +2441,10 @@ def relay_status_text(context: AppContext) -> str:
     lines = ["SSH-WEBSOCKET RELAY"]
     if not status.configured or status.settings is None:
         lines.append(f"State       : NOT CONFIGURED ({status.detail})")
-        lines.append(
-            "Configure ssh_ws_port and ssh_ws_listener_port, then run 'deizzen relay install'."
-        )
+        lines.append("To configure it without guessing at port ownership:")
+        lines.append("  1. deizzen ssh-port ws-add 10022 --yes   # loopback sshd listener")
+        lines.append("  2. deizzen relay set-port 8080           # public port + managed unit")
+        lines.append("  3. deizzen relay status")
         return "\n".join(lines)
     settings = status.settings
     lines.extend(
@@ -2366,8 +2523,6 @@ def relay_set_port(context: AppContext, value: str) -> str:
             "Nginx owns the public port while nginx_enabled is true; change ssh_ws_port "
             "and nginx's listen port together, then run 'deizzen nginx apply'"
         )
-    if config.ssh_ws_port is None:
-        raise ValidationError("no SSH-WebSocket port is configured")
     old_port = config.ssh_ws_port
     old_relay = config.ssh_ws_relay_port
     if port == old_port:
@@ -2390,8 +2545,8 @@ def relay_set_port(context: AppContext, value: str) -> str:
     relay.RelaySettings.from_config(proposed)
     if context.dry_run:
         return (
-            f"DRY RUN: would change ssh_ws_port from {old_port} to {port}, rewrite the "
-            "relay unit and restart deizzen-ssh-ws.service; no file or service was changed."
+            f"DRY RUN: would set ssh_ws_port from {old_port or 'unset'} to {port}, rewrite "
+            "the relay unit and restart deizzen-ssh-ws.service; no file or service was changed."
         )
     manager = relay.RelayManager(
         proposed,
@@ -2912,8 +3067,22 @@ def read_password_from_stdin() -> str:
     return data[0]
 
 
-def prompt_password(username: str, confirm: bool = True) -> str:
+def prompt_password(
+    username: str,
+    confirm: bool = True,
+    visible: bool = False,
+) -> str:
+    """Read one password from the terminal.
+
+    Account creation asks for the password exactly once and, in the interactive
+    menu, shows the characters while they are typed so the administrator can see
+    what will be sent to Linux. Administrator credentials keep the hidden prompt
+    and a confirmation. With ``visible`` the terminal is never put into
+    no-echo mode, so an interrupted operation cannot leave it there.
+    """
     try:
+        if visible:
+            return input(f"Password for {username}: ")
         password = getpass.getpass(f"Password for {username}: ")
         if confirm:
             again = getpass.getpass("Repeat password: ")

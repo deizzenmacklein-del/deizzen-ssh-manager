@@ -114,6 +114,17 @@ class TestLinuxAccountBackend:
         assert "--expiredate" in useradd
         assert useradd[useradd.index("--expiredate") + 1] == "2026-06-30"
 
+    def test_mixed_case_names_are_created_and_used_verbatim(self, fake_host: FakeHost) -> None:
+        backend = self.backend(fake_host)
+        user = backend.create("HomeUser", "correct-horse-battery", date(2026, 6, 30))
+        assert user is not None
+        assert user.name == "HomeUser"
+        assert user.home == "/home/HomeUser"
+        assert fake_host.commands[0].argv[-1] == "HomeUser"
+        assert fake_host.commands[1].stdin == "HomeUser:correct-horse-battery\n"
+        assert backend.get("HomeUser") is not None
+        assert backend.get("homeuser") is None
+
     def test_password_never_appears_in_argv(self, fake_host: FakeHost) -> None:
         self.backend(fake_host).create("alice", "correct-horse-battery", None)
         for command in fake_host.commands:

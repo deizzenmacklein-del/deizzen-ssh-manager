@@ -809,7 +809,7 @@ pytest
 Result on 2026-12-18: lint, format and strict typing clean; `pytest` 861 passed
 on Python 3.12.16 and on Python 3.10.22. The post-gate proxy-accounting drift fix
 added three regression tests (864). The later production-integration follow-up
-takes the suite to 921 and passes on both development Pythons. The 797-test
+takes the suite to 954 and passes on both development Pythons. The 797-test
 Phase 7 suite had passed on Python 3.10.12 and 3.12.3 in the Ubuntu
 22.04.5/24.04.3 userspaces. The release-gate section above then ran the scripted
 operational matrix inside the booted guests.
@@ -852,7 +852,7 @@ Contabo VPS, CyberPanel site, X-UI engine or public DNS record was accessed.
 ### Automated evidence
 
 ```bash
-python3 -m pytest -q                 # 921 passed: Python 3.10.22 and 3.12.16
+python3 -m pytest -q                 # 921 passed at the time: Python 3.10.22 and 3.12.16
 python3 -m ruff check .
 python3 -m ruff format --check .
 python3 -m mypy                       # strict
@@ -884,3 +884,91 @@ the reviewed Xray archive there, changing the dedicated sshd listener, issuing o
 renewing a real certificate, an HTTP Custom/Android client connection, a
 CyberPanel/OpenLiteSpeed reverse-proxy route, the external firewall/NAT, and a
 real public DNS change. Those remain open and are not claimed as working.
+
+## Production repair update (2026-12-18)
+
+This section records code-level and disposable-engine checks. No Contabo VPS,
+CyberPanel site, X-UI engine, public DNS record or production service was
+accessed.
+
+### Account names and password entry
+
+* `useradd` from the development host's shadow-utils accepted `Home`, `Deizzen`,
+  `DEIZZEN`, `HomeUser` and `homeuser` as five distinct accounts using
+  `--prefix`, so the case-preserving validation matches the host tool. The
+  real-account lifecycle test remains the earlier Amazon Linux/Ubuntu run.
+* The interactive menu now reads the account password once with visible input
+  (`input`, not `getpass`), and no longer asks for a repeat. Administrator login
+  and administrator creation keep the hidden prompt and confirmation. Unit
+  tests drive the menu with typed input and assert exactly one password prompt.
+* A mixed-case account completed create, suspend, activate and delete against
+  the simulated host; `fake_host` confirms `HomeUser` and `homeuser` are
+  different entries.
+* On the disposable development host (Amazon Linux 2023, OpenSSH 9.9p1), ORBIT
+  created a real Linux account named `OrbitHome`. `getent passwd` showed the
+  exact name and `chage --list` showed the 30-day expiry. A real password login
+  on port 2222 returned `uid=1001(OrbitHome)`; suspend changed the shell to
+  `/usr/sbin/nologin` and the next login was refused; activate restored login;
+  delete removed the user. The password came from the receipt and never
+  appeared in the argv of any command.
+
+### Xray provisioning and activation
+
+* The pinned release resolver returned
+  `v26.11.9 Xray-linux-64.zip sha256=b651f7e1…95f82`; `download_release`
+  downloaded the official archive (16,754,078 bytes) and accepted it only after
+  the digest matched. A tampered fake response was discarded by the unit test.
+* `deizzen provision xray --download --no-unit` then installed that archive to
+  a temporary binary path: the binary reported `Xray 26.11.9`, `xray run -test`
+  accepted the generated API configuration, and the file modes were `0755` for
+  the binary and `0600` for the configuration.
+* A real `XrayAccountService` run on that engine created a VLESS account named
+  `HomeUser`, reported the engine identity, showed the user through
+  `xray api inbounduser`, and kept the configured listener open. Suspend removed
+  the client from the engine, activate added it back, and delete removed it
+  again. This confirms the account path is real, not a database-only record.
+* The relay's new CONNECT transport was driven end to end: a real `ssh` client
+  used a CONNECT tunnel to the relay, the relay forwarded raw bytes to a real
+  sshd on port 2222, and the account printed by ORBIT authenticated
+  (`CONNECT_LOGIN_OK`). The relay validates the CONNECT target but always dials
+  its configured loopback target, so it is not an open proxy. A third-party
+  HTTP Custom/Injector app was still not driven.
+* Real Xray 26.11.9, run as an unprivileged process on high ports, accepted
+  `xray api adi` with the managed VLESS inbound. `xray api lsi` listed
+  `deizzen-vless`, port 18445 appeared in `/proc/net/tcp6`, and StatsService
+  answered. The new engine methods were exercised directly, not through a
+  systemd unit.
+* A failed live add falls back to a unit restart; a missing listener restores
+  the previous configuration and removes the live inbound. Both paths are
+  covered by `tests/test_xray_setup.py`.
+
+### Ports and status
+
+* Proxy defaults are now 8443, 8444 and 8445 so three inbounds do not collide.
+  `xray setup --port` moves an inbound and writes the new setting.
+* The dashboard now requires the configured port to appear in the host LISTEN
+  table before it reports ACTIVE. A running unit with no socket is INACTIVE and
+  says which port is missing. `xray status` marks each managed inbound
+  `listening` or `NOT listening`; `xray verify` already checks the listeners.
+
+### Commands and results
+
+```bash
+PYTHONPATH=src python -m pytest -q
+# 954 passed on Python 3.10.22 and 3.12.16
+
+PYTHONPATH=src python -m pytest -q --ignore=tests/test_nginx.py
+# 947 passed without an Nginx binary; the remaining seven tests exec it.
+# After installing nginx 1.30.7 in the sandbox, the complete suite passed.
+
+ruff check .                  # clean
+ruff format --check .         # clean
+mypy --strict                 # clean
+```
+
+### Still unverified
+
+The owner's VPS, Xray under the `deizzen-xray` systemd unit, a live TLS
+certificate path, a third-party HTTP Custom/Android client and the real
+CyberPanel/OpenLiteSpeed/NAT/firewall path were not touched. ORB-001, ORB-006,
+ORB-007 and ORB-015 remain open at their recorded status.

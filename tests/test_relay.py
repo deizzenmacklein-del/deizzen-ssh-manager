@@ -447,3 +447,100 @@ def test_relay_python_does_not_follow_the_venv_symlink(
 
     monkeypatch.setattr(sys, "executable", str(venv))
     assert relay.relay_python() == str(venv)
+
+
+def test_set_port_can_establish_the_first_public_port(config: Config, tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    from deizzen import commands
+    from deizzen.database import Database
+
+    configured = make_config(config, tmp_path)
+    configured = replace(configured, ssh_ws_port=None, ssh_ws_relay_port=None)
+    context = commands.AppContext(
+        config=configured,
+        database=Database(tmp_path / "state" / "deizzen.db"),
+        runner=FakeHost(systemd_available=True),
+        actor="tester",
+        now=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        dry_run_override=True,
+    )
+    port = free_port()
+    text = commands.relay_set_port(context, str(port))
+    assert "from unset" in text
+    assert str(port) in text
+
+
+def test_relay_status_gives_the_actual_configuration_commands(
+    config: Config, tmp_path: Path
+) -> None:
+    from datetime import datetime, timezone
+
+    from deizzen import commands
+    from deizzen.database import Database
+
+    configured = replace(make_config(config, tmp_path), ssh_ws_port=None)
+    context = commands.AppContext(
+        config=configured,
+        database=Database(tmp_path / "state" / "deizzen.db"),
+        runner=FakeHost(systemd_available=True),
+        actor="tester",
+        now=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    text = commands.relay_status_text(context)
+    assert "deizzen ssh-port ws-add 10022 --yes" in text
+    assert "deizzen relay set-port 8080" in text
+
+
+def test_connect_tunnel_reaches_the_configured_target() -> None:
+    asyncio.run(_connect_tunnel_reaches_the_configured_target())
+
+
+async def _connect_tunnel_reaches_the_configured_target() -> None:
+    target_port = free_port()
+    relay_port = free_port()
+    received: list[bytes] = []
+
+    async def echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        data = await reader.read(1024)
+        received.append(data)
+        writer.write(b"ssh:" + data)
+        await writer.drain()
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+
+    target = await asyncio.start_server(echo, "127.0.0.1", target_port)
+    settings = relay.RelaySettings(
+        bind="127.0.0.1",
+        port=relay_port,
+        path="/orbit",
+        target_host="127.0.0.1",
+        target_port=target_port,
+        idle_timeout=5,
+    )
+    async with relay_server(settings):
+        reader, writer = await asyncio.open_connection("127.0.0.1", relay_port)
+        writer.write(
+            b"CONNECT panel.example.com:8080 HTTP/1.1\r\nHost: panel.example.com:8080\r\n\r\n"
+        )
+        await writer.drain()
+        response = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5)
+        assert response.startswith(b"HTTP/1.1 200 Connection Established")
+        writer.write(b"SSH-2.0-orbit\r\n")
+        await writer.drain()
+        assert await asyncio.wait_for(reader.readexactly(19), timeout=5) == b"ssh:SSH-2.0-orbit\r\n"
+        assert received == [b"SSH-2.0-orbit\r\n"]
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+    target.close()
+    await target.wait_closed()
+
+
+def test_connect_rejects_a_target_without_a_port() -> None:
+    with pytest.raises(relay.ProtocolError, match="host:port"):
+        relay._parse_request(
+            b"CONNECT panel.example.com HTTP/1.1\r\nHost: panel.example.com\r\n\r\n",
+            "/orbit",
+        )

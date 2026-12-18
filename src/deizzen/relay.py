@@ -1,10 +1,11 @@
-"""SSH over a restricted WebSocket relay.
+"""SSH over a restricted WebSocket or CONNECT relay.
 
 The relay is deliberately small: it accepts a WebSocket upgrade on one configured
-path, connects to one local TCP port, and copies bytes in both directions. It is
-not a general HTTP proxy. There is no target supplied by the client, no DNS
-lookup, no redirect and no CONNECT method. A request that is not a well formed
-WebSocket handshake is rejected before any connection to sshd is made.
+path, or an HTTP ``CONNECT host:port`` request, connects to one local TCP port,
+and copies bytes in both directions. It is not a general HTTP proxy: a CONNECT
+target is validated but never dialled, so the client cannot choose the
+forwarding destination. There is no DNS lookup and no redirect. A request that
+is not one of those two forms is rejected before any connection to sshd is made.
 
 Framing rules that matter for SSH clients
 -----------------------------------------
@@ -489,12 +490,18 @@ def _parse_request(raw: bytes, path: str) -> Request:
             raise ProtocolError("invalid header value")
         headers[key] = value.strip()
     request = Request(method, target, version, headers)
-    if method != "GET":
-        raise ProtocolError("only a WebSocket GET request is accepted")
     if version != "HTTP/1.1":
         raise ProtocolError("HTTP/1.1 is required")
     if not headers.get("host"):
         raise ProtocolError("the Host header is required")
+    if method == "CONNECT":
+        # The CONNECT target is accepted for client compatibility but never
+        # dialled: the relay always forwards to its configured loopback target,
+        # so it cannot be turned into an open proxy.
+        _validate_connect_target(target)
+        return request
+    if method != "GET":
+        raise ProtocolError("only a WebSocket GET request or CONNECT is accepted")
     if request.target.split("?", 1)[0] != path:
         raise ProtocolError(f"this relay only serves {path}")
     if headers.get("upgrade", "").lower() != "websocket":
@@ -506,6 +513,14 @@ def _parse_request(raw: bytes, path: str) -> Request:
     if headers.get("sec-websocket-version") != "13":
         raise ProtocolError("only WebSocket version 13 is supported")
     return request
+
+
+def _validate_connect_target(value: str) -> None:
+    host, separator, port = value.rpartition(":")
+    if not separator or not host or not port.isdigit():
+        raise ProtocolError("CONNECT requires a host:port target")
+    if not 1 <= int(port) <= 65535:
+        raise ProtocolError("the CONNECT port must be between 1 and 65535")
 
 
 def _accept_key(key: str) -> str:
@@ -593,6 +608,22 @@ async def _pump_client_to_target(
             await target.drain()
 
 
+async def _raw_pump(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    idle_timeout: float,
+) -> None:
+    while True:
+        chunk = await asyncio.wait_for(reader.read(65536), timeout=idle_timeout)
+        if not chunk:
+            with contextlib.suppress(Exception):
+                writer.write_eof()
+                await writer.drain()
+            return
+        writer.write(chunk)
+        await writer.drain()
+
+
 async def _pump_target_to_client(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
@@ -643,8 +674,8 @@ async def _handle_client(
             return
         try:
             request = _parse_request(raw, settings.path)
-            key = request.headers.get("sec-websocket-key", "")
-            _validate_key(key)
+            if request.method == "GET":
+                _validate_key(request.headers.get("sec-websocket-key", ""))
         except ProtocolError as exc:
             client_writer.write(_response("400 Bad Request", str(exc)))
             with contextlib.suppress(Exception):
@@ -674,28 +705,46 @@ async def _handle_client(
                 await client_writer.wait_closed()
             return
 
-        client_writer.write(
-            (
-                "HTTP/1.1 101 Switching Protocols\r\n"
-                "Upgrade: websocket\r\n"
-                "Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Accept: {_accept_key(key)}\r\n"
-                "\r\n"
-            ).encode("ascii")
-        )
-        await client_writer.drain()
+        if request.method == "CONNECT":
+            client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await client_writer.drain()
+            upstream = asyncio.create_task(
+                _raw_pump(client_reader, target_writer, settings.idle_timeout)
+            )
+            downstream = asyncio.create_task(
+                _raw_pump(target_reader, client_writer, settings.idle_timeout)
+            )
+            transport = "CONNECT tunnel"
+        else:
+            assert request.method == "GET"
+            client_writer.write(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {_accept_key(request.headers['sec-websocket-key'])}\r\n"
+                    "\r\n"
+                ).encode("ascii")
+            )
+            await client_writer.drain()
+            upstream = asyncio.create_task(
+                _pump_client_to_target(
+                    client_reader, target_writer, client_writer, settings.idle_timeout
+                )
+            )
+            downstream = asyncio.create_task(
+                _pump_target_to_client(target_reader, client_writer, settings.idle_timeout)
+            )
+            transport = "WebSocket"
         log.info(
             "relay connection opened",
-            extra={"context": {"connection": connection_id, "target": settings.target}},
-        )
-
-        upstream = asyncio.create_task(
-            _pump_client_to_target(
-                client_reader, target_writer, client_writer, settings.idle_timeout
-            )
-        )
-        downstream = asyncio.create_task(
-            _pump_target_to_client(target_reader, client_writer, settings.idle_timeout)
+            extra={
+                "context": {
+                    "connection": connection_id,
+                    "target": settings.target,
+                    "transport": transport,
+                }
+            },
         )
         try:
             done, pending = await asyncio.wait(

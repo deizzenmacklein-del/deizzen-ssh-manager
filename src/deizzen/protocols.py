@@ -90,7 +90,7 @@ TROJAN = ProtocolSpec(
     key=ProtocolKey.TROJAN,
     title="Trojan",
     account_protocol=Protocol.TROJAN,
-    default_port=443,
+    default_port=8443,
     service_units=("deizzen-xray", "xray"),
     manages_accounts=True,
     session_source="Xray StatsService online map",
@@ -101,7 +101,7 @@ VLESS = ProtocolSpec(
     key=ProtocolKey.VLESS,
     title="VLESS",
     account_protocol=Protocol.VLESS,
-    default_port=443,
+    default_port=8444,
     service_units=("deizzen-xray", "xray"),
     manages_accounts=True,
     session_source="Xray StatsService online map",
@@ -112,7 +112,7 @@ VMESS = ProtocolSpec(
     key=ProtocolKey.VMESS,
     title="VMess",
     account_protocol=Protocol.VMESS,
-    default_port=443,
+    default_port=8445,
     service_units=("deizzen-xray", "xray"),
     manages_accounts=True,
     session_source="Xray StatsService online map",
@@ -121,6 +121,8 @@ VMESS = ProtocolSpec(
 
 #: Protocol rows in dashboard order.
 REGISTRY: tuple[ProtocolSpec, ...] = (SSH, SSH_WS, TROJAN, VLESS, VMESS)
+
+_XRAY_KEYS = frozenset({ProtocolKey.TROJAN, ProtocolKey.VLESS, ProtocolKey.VMESS})
 
 
 @dataclass(frozen=True)
@@ -171,6 +173,11 @@ class ProtocolStatus:
         """Why the row is inactive, in words an administrator can act on."""
         if self.active:
             return ""
+        if self.service.state is ServiceState.RUNNING and self.port.port is not None:
+            return (
+                f"the service is running but nothing is listening on port {self.port.port}; "
+                "the configured listener was not started"
+            )
         if self.spec.account_protocol is None and not self.spec.manages_accounts:
             return f"{self.service.detail or self.service.state.value}; {self.spec.note}"
         return self.service.detail or self.service.state.value
@@ -194,11 +201,20 @@ def port_for(
     return PortReading(port=spec.default_port, source="default")
 
 
-def probe_service(spec: ProtocolSpec, probe: ServiceProbe) -> ServiceStatus:
-    """Status of the first unit DEIZZEN finds for this protocol."""
-    statuses = [
-        probe.status(ServiceSpec(unit, spec.title, required=True)) for unit in spec.service_units
-    ]
+def probe_service(
+    spec: ProtocolSpec,
+    probe: ServiceProbe,
+    service_units: tuple[str, ...] | None = None,
+) -> ServiceStatus:
+    """Status of the first unit DEIZZEN finds for this protocol.
+
+    ``service_units`` lets the caller probe the configured managed unit instead
+    of the built-in aliases. For Xray that matters: an unrelated ``xray.service``
+    belongs to another installation and must not make ORBIT's accounts look
+    active.
+    """
+    units = service_units or spec.service_units
+    statuses = [probe.status(ServiceSpec(unit, spec.title, required=True)) for unit in units]
     for status in statuses:
         if status.state is ServiceState.RUNNING:
             return status
@@ -216,20 +232,29 @@ def probe_protocols(
     ssh_port_source: str = "",
     registry: Sequence[ProtocolSpec] = REGISTRY,
     ports: Mapping[ProtocolKey, PortReading] | None = None,
+    listening: Mapping[int, str] | None = None,
 ) -> tuple[ProtocolStatus, ...]:
-    """Probe every protocol row. Nothing here changes the host."""
+    """Probe every protocol row. Nothing here changes the host.
+
+    When ``listening`` is supplied, a running unit is not enough: the configured
+    port must also be in the host's LISTEN table. A process that is up but
+    serving nothing is INACTIVE with the reason, not ACTIVE by wishful thinking.
+    """
     counts = accounts or {}
     overrides = ports or {}
     statuses: list[ProtocolStatus] = []
     for spec in registry:
-        service = probe_service(spec, probe)
+        units = (config.xray_unit,) if spec.key in _XRAY_KEYS else None
+        service = probe_service(spec, probe, units)
+        port = overrides.get(spec.key) or port_for(spec, config, ssh_port, ssh_port_source)
+        listening_now = listening is None or port.port is None or port.port in listening
         statuses.append(
             ProtocolStatus(
                 spec=spec,
                 service=service,
                 accounts=counts.get(spec.key, 0),
-                port=overrides.get(spec.key) or port_for(spec, config, ssh_port, ssh_port_source),
-                active=service.state is ServiceState.RUNNING,
+                port=port,
+                active=service.state is ServiceState.RUNNING and listening_now,
             )
         )
     return tuple(statuses)

@@ -588,13 +588,14 @@ class IntegrationPlan:
 
 def _default_actions(config: Config) -> tuple[str, ...]:
     actions = [
-        "deizzen provision xray --archive /path/to/Xray-linux-64.zip --sha256 <64-hex-digest>",
-        "deizzen xray setup vless --restart",
-        "deizzen xray setup vmess --restart",
-        "deizzen xray setup trojan --restart",
+        "deizzen provision xray --download",
+        f"deizzen xray setup vless --port {config.xray_vless_port}",
+        f"deizzen xray setup vmess --port {config.xray_vmess_port}",
+        "deizzen provision tls --cert <fullchain.pem> --key <privkey.pem>",
+        f"deizzen xray setup trojan --port {config.xray_trojan_port}",
         "deizzen xray verify",
-        "deizzen ssh-port ws-add 10022",
-        "deizzen relay install",
+        "deizzen ssh-port ws-add 10022 --yes",
+        "deizzen relay set-port 8080",
         "deizzen nginx apply",
     ]
     if config.primary_domain is None:

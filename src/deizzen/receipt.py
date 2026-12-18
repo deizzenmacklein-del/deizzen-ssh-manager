@@ -42,6 +42,7 @@ class ReceiptContext:
     ssh_port: int | None
     ssh_ws_port: int | None = None
     payload_host: str | None = None
+    ssh_ws_path: str = "/"
     ssh_port_source: str = ""
     #: Whether the SSH-WebSocket relay service is running. ``None`` means the
     #: state could not be read, which is different from "not running".
@@ -288,7 +289,7 @@ def _append_payloads(
     lines.extend(["", "NGINX PAYLOAD"])
     lines.append(build_nginx_payload(context.payload_host, context.ssh_ws_port))
     lines.extend(["", "HTTP CUSTOM PAYLOAD"])
-    lines.append(build_http_custom_payload(context.payload_host))
+    lines.append(build_http_custom_payload(context.payload_host, context.ssh_ws_path))
     if context.ssh_ws_active is not True:
         lines.append("")
         _append_wrapped(

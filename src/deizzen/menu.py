@@ -52,6 +52,7 @@ from .commands import (
     nginx_remove,
     nginx_status_text,
     prompt_password,
+    provision_xray_download,
     provision_xray_engine,
     proxy_connection_info,
     relay_install,
@@ -88,10 +89,11 @@ from .commands import (
     welcome_preview,
     welcome_set,
     welcome_status_text,
+    xray_setup,
     xray_uninstall,
     xray_verify,
 )
-from .errors import DeizzenError
+from .errors import DeizzenError, ValidationError
 from .models import Account, AccountStatus, Protocol
 from .protocols import ProtocolKey
 from .validation import validate_username
@@ -346,6 +348,7 @@ class InteractiveMenu:
         return {
             "integration.plan": self.show_integration_plan,
             "integration.xray": self.install_xray,
+            "integration.xray_download": self.install_pinned_xray,
             "integration.certificates": self.show_certificates,
             "integration.tls": self.apply_certificate_paths,
             "integration.verify": self.verify_xray,
@@ -375,6 +378,19 @@ class InteractiveMenu:
             return
         self.context.refresh_time()
         self.say(provision_xray_engine(self.context, archive, digest))
+
+    def install_pinned_xray(self) -> None:
+        self.say(integration_plan_text(self.context))
+        version = _ask("Xray release (blank for the pinned release): ")
+        self.say(
+            "Only the official GitHub release archive is used and its SHA-256 is checked "
+            "before the binary is installed."
+        )
+        if _ask("Download and install this release? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(provision_xray_download(self.context, version=version))
 
     def show_certificates(self) -> None:
         self.say(certificate_discovery_text(self.context))
@@ -526,6 +542,7 @@ class InteractiveMenu:
             "proxy.status": partial(self.show_protocol, ProtocolKey(protocol.value)),
             "proxy.sessions": partial(self.show_proxy_sessions, protocol),
             "proxy.disconnect": partial(self.disconnect_proxy_sessions, protocol),
+            "proxy.setup": partial(self.setup_proxy_inbound, protocol),
         }
 
     def protocol_menu(self, protocol: Protocol) -> None:
@@ -909,7 +926,10 @@ class InteractiveMenu:
         # Reject a bad username before asking for a password, so the operator is
         # not typing a secret for an account that cannot exist.
         validate_username(username)
-        password = prompt_password(username)
+        # The account password is shown once while it is typed: the administrator
+        # can see the value that will be sent, and a second confirmation would
+        # only ask for the same secret again.
+        password = prompt_password(username, confirm=False, visible=True)
         expiry = _ask("Expiry (days, e.g. 30, or YYYY-MM-DD): ")
         quota = _ask("Bandwidth quota (GB, or 0 for unlimited): ") or "unlimited"
         connections = _ask("Maximum simultaneous connections (blank or 0 for unlimited): ")
@@ -932,7 +952,7 @@ class InteractiveMenu:
         validate_username(username)
         password = None
         if protocol is Protocol.TROJAN:
-            password = prompt_password(username)
+            password = prompt_password(username, confirm=False, visible=True)
         expiry = _ask("Expiry (days, e.g. 30, or YYYY-MM-DD): ")
         quota = _ask("Bandwidth quota (GB, or 0 for unlimited): ") or "unlimited"
         notes = _ask("Note (optional): ")
@@ -948,6 +968,21 @@ class InteractiveMenu:
                 notes=notes,
             )
         )
+
+    def setup_proxy_inbound(self, protocol: Protocol) -> None:
+        self.say(
+            f"DEIZZEN validates the {protocol.label} inbound with the engine before it is "
+            "activated. Existing clients are kept when a new listener is added."
+        )
+        value = _ask("Port (blank keeps the configured port): ")
+        port = None
+        if value:
+            try:
+                port = int(value)
+            except ValueError:
+                raise ValidationError("the port must be a number between 1 and 65535") from None
+        self.context.refresh_time()
+        self.say(xray_setup(self.context, protocol, port=port))
 
     def renew_proxy(self, protocol: Protocol) -> None:
         username = _ask("Username: ")
@@ -1129,7 +1164,11 @@ class InteractiveMenu:
     def change_password(self) -> None:
         username = _ask("Username: ")
         validate_username(username)
-        change_ssh_password(self.context, username, prompt_password(username))
+        change_ssh_password(
+            self.context,
+            username,
+            prompt_password(username, confirm=False, visible=True),
+        )
         self.say(f"{username}: password updated")
 
     def change_domain(self) -> None:

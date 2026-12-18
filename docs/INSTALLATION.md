@@ -92,9 +92,10 @@ these are explicit administrator actions:
 
 ```bash
 sudo deizzen provision plan      # read-only components, ports and certificates
-sudo deizzen provision xray --archive Xray.zip --sha256 <digest>
+sudo deizzen provision xray --download       # pinned, SHA-256 verified
+# or: sudo deizzen provision xray --archive Xray.zip --sha256 <digest>
 sudo deizzen ssh-port ws-add 10022 --yes   # relay-facing sshd listener
-sudo deizzen relay install       # optional SSH-WebSocket unit
+sudo deizzen relay set-port 8080 # optional SSH-WebSocket unit and public port
 sudo deizzen nginx apply         # optional Nginx front end, requires nginx
 sudo deizzen welcome set --text "..."   # optional SSH login banner
 sudo deizzen ssh-port status     # inspect the SSH listener
@@ -104,7 +105,8 @@ sudo deizzen ssh-port set 2200 --yes    # guarded port change; open 2200 first
 `deizzen provision xray` installs only a reviewed, checksum-verified release and
 creates `deizzen-xray.service`; `deizzen xray setup <protocol>` adds the inbound.
 `deizzen ssh-port ws-add` creates the dedicated loopback listener, and
-`deizzen relay install` refuses to start when that target is not listening.
+`deizzen relay set-port` writes the first public port and installs the unit; it
+refuses to start when that target is not listening.
 `deizzen nginx apply` validates the generated site with `nginx -t` and `nginx -T`
 before reloading and never edits another site. `deizzen welcome set` validates
 the banner with `sshd -t` and `sshd -T`. None of these commands installs Nginx or

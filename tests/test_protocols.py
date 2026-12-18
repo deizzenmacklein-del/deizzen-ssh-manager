@@ -98,7 +98,8 @@ def test_port_for_ssh_ws_prefers_the_configured_value(config: Config) -> None:
 def test_proxy_protocols_report_their_documented_default(config: Config) -> None:
     for spec in REGISTRY[2:]:
         reading = port_for(spec, config)
-        assert reading.port == 443
+        assert reading.port == spec.default_port
+        assert reading.port != 443
         assert reading.detected is False
 
 
@@ -134,13 +135,23 @@ def test_probe_service_accepts_either_ssh_unit_name() -> None:
     assert status.state is ServiceState.RUNNING
 
 
-def test_proxy_protocols_partner_units_are_probed(config: Config) -> None:
+def test_proxy_protocols_use_the_configured_xray_unit(config: Config) -> None:
+    from dataclasses import replace
+
     probe = ServiceProbe(FakeSystemd({"xray": "active"}))
-    statuses = probe_protocols(config, probe)
+    statuses = probe_protocols(replace(config, xray_unit="xray"), probe)
     proxy = {status.title: status.active for status in statuses[2:]}
     assert proxy == {"Trojan": True, "VLESS": True, "VMess": True}
     # SSH is still inactive: one engine running says nothing about the other.
     assert statuses[0].active is False
+
+
+def test_an_unrelated_xray_unit_does_not_make_orbit_proxy_accounts_active(
+    config: Config,
+) -> None:
+    probe = ServiceProbe(FakeSystemd({"xray": "active"}))
+    statuses = probe_protocols(config, probe)
+    assert all(status.active is False for status in statuses[2:])
 
 
 def test_status_accounts_default_to_zero(config: Config) -> None:
@@ -155,3 +166,27 @@ def test_custom_registry_is_supported(config: Config) -> None:
     only_one = (REGISTRY[0],)
     statuses = probe_protocols(config, probe, registry=only_one)
     assert len(statuses) == 1
+
+
+def test_a_running_service_without_its_listener_is_not_active(config: Config) -> None:
+    probe = ServiceProbe(FakeSystemd({"ssh": "active"}))
+    statuses = probe_protocols(
+        config,
+        probe,
+        accounts={ProtocolKey.SSH: 1},
+        ssh_port=22,
+        ssh_port_source="sshd_config",
+        listening={22: "tcp"},
+    )
+    assert statuses[0].active is True
+    missing = probe_protocols(
+        config,
+        probe,
+        accounts={ProtocolKey.SSH: 1},
+        ssh_port=22,
+        ssh_port_source="sshd_config",
+        listening={},
+    )
+    assert missing[0].active is False
+    assert missing[0].state_label == "INACTIVE"
+    assert "nothing is listening on port 22" in missing[0].reason

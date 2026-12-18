@@ -55,6 +55,9 @@ def protocol_options(label: str) -> tuple[MenuOption, ...]:
         MenuOption("12", "PROTOCOL STATUS", "proxy.status"),
         MenuOption("13", "ONLINE SESSIONS", "proxy.sessions", "Xray session counts and addresses"),
         MenuOption("14", "DISCONNECT SESSIONS", "proxy.disconnect", "Close established sessions"),
+        MenuOption(
+            "15", "SET UP / REPAIR INBOUND", "proxy.setup", "Validate and activate the listener"
+        ),
         BACK,
     )
 
@@ -173,6 +176,7 @@ INTEGRATION_MENU: tuple[MenuOption, ...] = (
     MenuOption("4", "APPLY CERTIFICATE PATHS", "integration.tls", "Save and validate a pair"),
     MenuOption("5", "VERIFY XRAY ENGINE", "integration.verify", "Binary, config, API and unit"),
     MenuOption("6", "REMOVE XRAY UNIT", "integration.xray_remove", "Keep binary and account data"),
+    MenuOption("7", "INSTALL PINNED RELEASE", "integration.xray_download", "Verified download"),
     BACK,
 )
 

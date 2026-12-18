@@ -66,18 +66,24 @@ open work by ID so it cannot disappear between phases.
   CyberPanel, X-UI, Nginx, Xray, the relay, every listening port and the
   certificate pairs already on the host. It explains a conflict and offers a
   free port; it never stops or rebinds an existing service.
-* `deizzen provision xray --archive <release.zip> --sha256 <digest>` installs
-  only a reviewed, checksum-verified Xray binary. It creates a valid
-  loopback-API configuration, a dedicated `deizzen-xray` service account and a
-  hardened `deizzen-xray.service` with only `CAP_NET_BIND_SERVICE`. A failed
-  configuration test restores the previous binary. Replacing a binary while the
-  unit is already installed prints a restart warning instead of silently leaving
-  the old process running. It never downloads an unpinned URL and never reuses
-  X-UI's binary, configuration or unit.
-* `deizzen xray setup trojan|vless|vmess` explicitly creates a managed inbound
-  and the loopback API/stats plumbing in the Xray configuration. It validates
-  the candidate with `xray run -test`, keeps the previous file as a backup, and
-  refuses a port owned by another service. Trojan setup requires TLS paths.
+* `deizzen provision xray --download` downloads the pinned official release,
+  verifies its SHA-256, then installs it. `deizzen provision xray --archive
+  <release.zip> --sha256 <digest>` remains the offline path for a reviewed
+  archive; any release other than the pinned one needs an administrator-supplied
+  digest. The installer creates a valid loopback-API configuration, a dedicated
+  `deizzen-xray` service account and a hardened `deizzen-xray.service` with only
+  `CAP_NET_BIND_SERVICE`. A failed configuration test restores the previous
+  binary. Replacing a binary while the unit is already installed prints a
+  restart warning instead of silently leaving the old process running. It never
+  uses an unpinned URL and never reuses X-UI's binary, configuration or unit.
+* `deizzen xray setup trojan|vless|vmess [--port <free-port>]` explicitly
+  creates or moves a managed inbound and the loopback API/stats plumbing. It
+  validates the candidate with `xray run -test`, keeps the previous file as a
+  backup, and refuses a port owned by another service. A new inbound is added to
+  the running engine through `adi`, so existing proxy clients are not
+  disconnected; a port change restarts the unit. The command verifies that the
+  port is really listening and rolls the configuration back on failure. Trojan
+  setup requires TLS paths.
 * `create trojan|vless|vmess` creates a genuine Xray client identity and adds it
   to the running engine through the HandlerService. The credential is written to
   a root-only file (`/etc/deizzen/secrets/xray`, mode 0600) and never to the
@@ -129,15 +135,17 @@ open work by ID so it cannot disappear between phases.
 * `deizzen ssh-port ws-add <port> --yes` adds a marked, dedicated `sshd`
   listener for the relay, validates it with `sshd -t`, reloads SSH and verifies
   both the direct and relay ports. `ws-remove` removes only that block.
-* `deizzen relay install` writes and enables `deizzen-ssh-ws.service`. It
-  refuses to start when the relay target port is not listening, so a relay that
-  forwards nowhere is not reported as working. The process runs as a dynamic
-  system user with only `CAP_NET_BIND_SERVICE`, not root; it accepts one
-  configured path, requires a real WebSocket handshake and forwards binary
-  frames only to the dedicated loopback sshd listener.
+* `deizzen relay set-port <port>` writes the first public port, enables
+  `deizzen-ssh-ws.service` and verifies the listener; `relay install` updates an
+  already-configured unit. Both refuse to start when the relay target port is
+  not listening, so a relay that forwards nowhere is not reported as working.
+  The process runs as a dynamic system user with only `CAP_NET_BIND_SERVICE`,
+  not root. It accepts the configured WebSocket path and the `CONNECT host:port`
+  form; both forward only to the dedicated loopback sshd listener.
 * Every other HTTP request is rejected before sshd is contacted. The relay is
-  not a general proxy: the target comes from configuration, never from the
-  client, and there is no CONNECT, DNS lookup or redirect.
+  not a general proxy: the CONNECT target is validated but never dialled, and
+  the forwarding target always comes from configuration, never from the client.
+  There is no DNS lookup or redirect.
 * `relay status`, `restart`, `set-port` and `remove` are in the CLI and the
   More Actions relay submenu. `set-port` checks the new port, rewrites and
   restarts the unit, verifies the listener, then saves the setting; a failure
@@ -260,7 +268,7 @@ open work by ID so it cannot disappear between phases.
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest` (921 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.22 and 3.12.16; the 797-test Phase 7 suite also passed on Ubuntu 22.04.5 (3.10.12) and 24.04.3 (3.12.3). Release-gate relay, Nginx, Xray, timer and port checks ran on both booted guests, not the full suite inside them. The new setup/Xray-install/certificate/WS-listener tests are simulated and did not touch the development host |
+| Tests, lint, format, strict typing | `pytest` (954 tests, including the Nginx suite), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.22 and 3.12.16; the 797-test Phase 7 suite also passed on Ubuntu 22.04.5 (3.10.12) and 24.04.3 (3.12.3). Release-gate relay, Nginx, Xray, timer and port checks ran on both booted guests, not the full suite inside them. The new setup/Xray-install/certificate/WS-listener tests are simulated; the account-name and real-Xray repair checks ran on the disposable development host |
 | Installer | Ran end to end on official Ubuntu 22.04.5 and 24.04.5 root filesystems: preflight passed, venv built, the package installed, the launcher and config were written, schema 8 was created, `deizzen diagnose` ran, and a second `--upgrade` kept the configuration and database. The trees had no PID 1, so timers were not started |
 | Administrator roles | On those Ubuntu trees: the first owner bootstrapped the model, `login` created a `0600` session, `backup create` was refused without a session, a viewer was refused `backup:create` while account reads still worked, and the audit rows were written |
 | Backup and restore | Created, listed, verified and restored on the Ubuntu trees and in the test suite; the restore kept accounts, settings and audit history, wrote a safety archive, migrated schema 8 and reported the files it replaced |
@@ -377,7 +385,7 @@ xray_binary: /usr/local/bin/xray
 xray_config: /usr/local/etc/xray/config.json
 xray_unit: deizzen-xray
 xray_api: 127.0.0.1:10085       # must be loopback
-xray_trojan_port: 8443       # each managed inbound needs its own free port
+xray_trojan_port: 8443        # each managed inbound needs its own free port
 xray_vless_port: 8444
 xray_vmess_port: 8445
 xray_tls_cert: /etc/deizzen/tls/fullchain.pem
@@ -386,12 +394,11 @@ xray_tls_key: /etc/deizzen/tls/privkey.pem
 
 `deizzen xray setup` adds a `deizzen-trojan`, `deizzen-vless` or `deizzen-vmess`
 inbound, plus the API/statistics plumbing, after asking the engine to validate
-the result. All three defaults in `Config` are 443, but one TCP listener cannot
-serve three inbounds: the integration plan warns when the configured proxy ports
-collide, and each real deployment must give them distinct free ports. Review the
-generated inbounds; change the tags/ports in `deizzen.yaml` if your existing
-configuration uses different ones. An inbound that DEIZZEN does not own is left
-untouched.
+the result. The defaults are 8443, 8444 and 8445: one TCP listener cannot serve
+three inbounds, so they must differ. If a preferred public port such as 443 is
+free and you want to use it, pass it once with `--port 443`; the value is saved
+to `deizzen.yaml`. The integration plan warns when configured proxy ports
+collide. An inbound that DEIZZEN does not own is left untouched.
 
 The quota settings are optional:
 
@@ -418,7 +425,8 @@ sudo deizzen activate alice --protocol vless
 sudo deizzen delete alice --protocol vless --yes
 sudo deizzen xray status
 sudo deizzen xray verify
-sudo deizzen xray setup vless --restart
+sudo deizzen xray setup vless             # add and activate without disconnecting clients
+sudo deizzen xray setup trojan --port 8443
 sudo deizzen usage                               # server traffic and every account
 sudo deizzen usage sample                        # measure now, lock over-quota accounts
 sudo deizzen schedule status                    # timers, last runs and next run
@@ -441,12 +449,12 @@ sudo deizzen admin list
 sudo deizzen domain check
 sudo deizzen ports check
 sudo deizzen provision plan                     # components, ports and certificates
+sudo deizzen provision xray --download    # pinned release, SHA-256 verified
 sudo deizzen provision xray --archive Xray.zip --sha256 <digest>
 sudo deizzen provision tls                      # find existing certificate pairs
 sudo deizzen ssh-port ws-add 10022 --yes
-sudo deizzen relay status
-sudo deizzen relay install
 sudo deizzen relay set-port 8080
+sudo deizzen relay status
 sudo deizzen relay restart
 sudo deizzen relay remove --yes
 sudo deizzen nginx status
@@ -472,7 +480,11 @@ host. Passwords are never accepted as a command-line argument; use the prompt or
 
 The interactive form asks for the username, password where the protocol uses
 one, expiry in days, bandwidth quota and, for SSH, maximum simultaneous
-connections. Expiry is calculated from the chosen number of days.
+connections. Expiry is calculated from the chosen number of days. Usernames are
+case-sensitive: `Home`, `HomeUser` and `homeuser` are three different candidates
+and DEIZZEN stores exactly what was entered. The account password is shown once
+while it is typed and is not asked for twice; it is still written only to
+`chpasswd` on stdin and never to a log or the database.
 
 SSH receipts contain the account details, the detected public address, the
 configured domain and actual SSH/SSH-WS ports, the `host:port@user:password`

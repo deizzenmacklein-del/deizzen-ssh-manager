@@ -142,6 +142,19 @@ def test_account_detail_flags_a_missing_linux_account(
     assert "missing on this host" in commands.account_detail(context, "alice")
 
 
+def test_a_mixed_case_account_completes_the_lifecycle(
+    context: commands.AppContext, fake_host: FakeHost
+) -> None:
+    receipt = create(context, "HomeUser")
+    assert "Username: HomeUser" in receipt
+    assert "HomeUser" in fake_host.users
+    assert "homeuser" not in fake_host.users
+    assert commands.suspend_ssh_account(context, "HomeUser").status is AccountStatus.SUSPENDED
+    assert commands.activate_ssh_account(context, "HomeUser").status is AccountStatus.ACTIVE
+    commands.delete_ssh_account(context, "HomeUser")
+    assert "HomeUser" not in fake_host.users
+
+
 def test_suspend_and_activate_round_trip(context: commands.AppContext) -> None:
     create(context)
     assert commands.suspend_ssh_account(context, "alice").status is AccountStatus.SUSPENDED
