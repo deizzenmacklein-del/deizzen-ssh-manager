@@ -131,9 +131,10 @@ Do not include passwords, keys or host details in a public report.
   as a `.deizzen-backup`.
 * The installer checks the OS, architecture, Python, venv, timezone data,
   commands, disk, memory, internet access, firewall and watched ports before
-  writing. It does not overwrite an existing configuration, takes a database
-  safety copy on upgrade, and refuses a second non-upgrade install when a
-  database exists. `--install-packages` is the default and installs only the
+  writing. It preserves an existing configuration, adding only missing SSH-WS
+  port keys from real listeners; it takes a database safety copy on upgrade and
+  refuses a second non-upgrade install when a database exists. A differing
+  domain is kept unless the operator confirms the replacement. `--install-packages` is the default and installs only the
   named distribution tools (plus `certbot` when ACME was requested);
   `--no-install-packages` refuses instead. Optional Xray/relay/timer components
   are installed only after an interactive choice or explicit `--with-*` flags.
@@ -166,7 +167,11 @@ Do not include passwords, keys or host details in a public report.
   menu.
 * The first administrator is a deliberate bootstrap; until one exists, the
   existing host sudo gate is the only control. Afterwards an unauthenticated
-  mutation is refused even when run as root.
+  mutation is refused even when run as root. The one-command installer follows
+  the same rule: on an upgrade with an administrator it asks for `deizzen login`
+  before component setup and never treats root alone as an administrator
+  session. `deizzen whoami --check` exposes that decision to the shell with exit
+  codes, and setup checks it once before touching a component.
 * Session files live under `/var/lib/deizzen/sessions` (0700/0600) and expire
   after eight hours. They are keyed by the resolved OS actor, so they identify
   the sudo account rather than a physical person. A root compromise can replace

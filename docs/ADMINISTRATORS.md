@@ -18,6 +18,13 @@ as `scrypt$N$r$p$salt$hash` with a per-password random salt.
 Once any administrator exists, every mutating operation checks the role in the
 backend. The menu is only a front end; a viewer cannot bypass it with the CLI.
 
+The one-command installer follows the same rule. On a fresh host it provisions
+components as root because no administrator exists yet; on an upgrade where an
+administrator is configured it runs `deizzen whoami --check`, prompts for
+`deizzen login` and refuses provisioning without an owner/admin session. The
+setup checks run once before any component is touched, so a declined login does
+not leave a partially configured installation.
+
 ## Roles
 
 | Role | May do |

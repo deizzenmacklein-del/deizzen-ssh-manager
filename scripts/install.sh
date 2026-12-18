@@ -22,6 +22,7 @@ UPGRADE=0
 DRY_RUN=0
 INSTALL_PACKAGES=1
 FORCE_CONFIG=0
+SET_DOMAIN=0
 ASSUME_YES=0
 LAUNCH=1
 COMPONENTS_SET=0
@@ -75,6 +76,7 @@ Other:
   --timezone ZONE      application timezone (default: UTC)
   --upgrade            upgrade an existing install; keeps configuration and data
   --force-config       rewrite deizzen.yaml even when it already exists
+  --set-domain         replace an existing primary domain with --domain (explicit)
   --install-packages   install missing distribution packages (default)
   --no-install-packages
                        fail instead of installing packages
@@ -93,6 +95,7 @@ while [[ $# -gt 0 ]]; do
         --timezone) TIMEZONE="${2:-}"; shift 2 ;;
         --upgrade) UPGRADE=1; shift ;;
         --force-config) FORCE_CONFIG=1; shift ;;
+        --set-domain) SET_DOMAIN=1; shift ;;
         --install-packages) INSTALL_PACKAGES=1; shift ;;
         --no-install-packages) INSTALL_PACKAGES=0; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
@@ -129,6 +132,10 @@ if [[ "${EUID}" -ne 0 ]]; then
     exit 1
 fi
 
+if [[ "${SET_DOMAIN}" -eq 1 ]] && [[ -z "${DOMAIN}" ]]; then
+    echo "error: --set-domain requires --domain NAME" >&2
+    exit 2
+fi
 if [[ -n "${TLS_CERT}" || -n "${TLS_KEY}" ]] && [[ -z "${TLS_CERT}" || -z "${TLS_KEY}" ]]; then
     echo "error: --tls-cert and --tls-key must be supplied together" >&2
     exit 2
@@ -318,7 +325,86 @@ SETUP_ARGS=()
 [[ "${ACME_STANDALONE}" -eq 1 ]] && SETUP_ARGS+=(--acme-standalone)
 
 SETUP_STATUS=0
-if [[ "${#SETUP_ARGS[@]}" -gt 0 ]]; then
+
+# The core tree exists now, so the launcher can read the effective domain.
+DOMAIN_ACTION=0
+if EXISTING_DOMAIN="$("${LAUNCHER}" domain show 2>/dev/null)"; then
+    DOMAIN_READ=1
+else
+    DOMAIN_READ=0
+    EXISTING_DOMAIN=""
+fi
+if [[ "${DOMAIN_READ}" -eq 0 ]]; then
+    echo
+    echo "Could not read the existing primary domain; it will not be changed."
+    if [[ -n "${DOMAIN}" ]]; then
+        echo "The supplied ${DOMAIN} was NOT applied. Run 'deizzen domain show' after fixing the configuration."
+    fi
+elif [[ -n "${DOMAIN}" ]]; then
+    if [[ -z "${EXISTING_DOMAIN}" || "${EXISTING_DOMAIN}" == "No primary domain configured." ]]; then
+        echo
+        echo "No primary domain is configured; ${DOMAIN} will be applied."
+        DOMAIN_ACTION=1
+    elif [[ "${EXISTING_DOMAIN}" != "${DOMAIN}" ]]; then
+        echo
+        echo "The existing configuration uses the primary domain: ${EXISTING_DOMAIN}"
+        echo "The domain supplied for this run is:              ${DOMAIN}"
+        if [[ "${SET_DOMAIN}" -eq 1 ]]; then
+            DOMAIN_ACTION=1
+        elif [[ "${ASSUME_YES}" -eq 0 ]] && [[ -t 0 ]]; then
+            read -r -p "Change the primary domain to ${DOMAIN}? [y/N] " answer
+            case "${answer,,}" in
+                y|yes) DOMAIN_ACTION=1 ;;
+            esac
+        fi
+        if [[ "${DOMAIN_ACTION}" -eq 1 ]]; then
+            echo "The existing domain will be replaced at your explicit request."
+        else
+            echo "KEEPING ${EXISTING_DOMAIN}; the supplied ${DOMAIN} was NOT applied."
+            echo "Change it later with: sudo deizzen domain set ${DOMAIN}"
+        fi
+    fi
+fi
+
+NEEDS_AUTHORIZATION=0
+if [[ "${#SETUP_ARGS[@]}" -gt 0 || "${DOMAIN_ACTION}" -eq 1 ]]; then
+    NEEDS_AUTHORIZATION=1
+fi
+AUTHORIZED=1
+AUTH_DETAIL="$("${LAUNCHER}" whoami --check 2>&1)" || AUTHORIZED=0
+if [[ "${NEEDS_AUTHORIZATION}" -eq 1 ]] && [[ "${AUTHORIZED}" -eq 0 ]]; then
+    echo
+    echo "An administrator account is configured, so this work needs an authorized session."
+    echo "Status: ${AUTH_DETAIL}"
+    if [[ "${ASSUME_YES}" -eq 0 ]] && [[ -t 0 ]]; then
+        if "${LAUNCHER}" login; then
+            AUTH_DETAIL="$("${LAUNCHER}" whoami --check 2>&1)" || AUTHORIZED=0
+            [[ "${AUTHORIZED}" -eq 1 ]] && echo "Authorized: ${AUTH_DETAIL}"
+        fi
+    fi
+    if [[ "${AUTHORIZED}" -eq 0 ]]; then
+        SETUP_STATUS=1
+        echo "FAIL  administrator session: ${AUTH_DETAIL}" >&2
+        if [[ "${#SETUP_ARGS[@]}" -gt 0 ]]; then
+            echo "      Recovery: sudo deizzen login && sudo deizzen setup $(printf '%q ' "${SETUP_ARGS[@]}")" >&2
+        fi
+        if [[ "${DOMAIN_ACTION}" -eq 1 ]]; then
+            echo "      Recovery for the domain: sudo deizzen login && sudo deizzen domain set ${DOMAIN}" >&2
+        fi
+    fi
+fi
+if [[ "${NEEDS_AUTHORIZATION}" -eq 0 ]]; then
+    AUTHORIZED=1
+fi
+
+if [[ "${AUTHORIZED}" -eq 1 ]] && [[ "${DOMAIN_ACTION}" -eq 1 ]]; then
+    if ! "${LAUNCHER}" domain set "${DOMAIN}"; then
+        SETUP_STATUS=1
+        echo "FAIL  primary domain: ${DOMAIN} was not applied." >&2
+    fi
+fi
+
+if [[ "${AUTHORIZED}" -eq 1 ]] && [[ "${#SETUP_ARGS[@]}" -gt 0 ]]; then
     echo
     if ! "${LAUNCHER}" setup "${SETUP_ARGS[@]}"; then
         SETUP_STATUS=1
@@ -329,17 +415,24 @@ echo
 echo "Checking the configured domain (read-only; DEIZZEN never changes DNS)..."
 "${LAUNCHER}" domain check || true
 
+if [[ "${SETUP_STATUS}" -ne 0 ]]; then
+    echo
+    echo "The core installation succeeded, but requested component or domain work did not." >&2
+    if [[ "${#SETUP_ARGS[@]}" -gt 0 ]]; then
+        echo "Requested components: $(printf '%s ' "${SETUP_ARGS[@]}")" >&2
+        echo "Recovery (safe to repeat): sudo deizzen login && sudo deizzen setup $(printf '%q ' "${SETUP_ARGS[@]}")" >&2
+    fi
+    if [[ "${DOMAIN_ACTION}" -eq 1 ]]; then
+        echo "Recovery for the domain: sudo deizzen domain set ${DOMAIN}" >&2
+    fi
+    exit 1
+fi
+
 if [[ "${LAUNCH}" -eq 1 ]] && [[ -t 1 ]]; then
     echo
     "${LAUNCHER}" status || true
     echo
     echo "The console is ready. Run 'deizzen' to open the interactive menu."
-fi
-
-if [[ "${SETUP_STATUS}" -ne 0 ]]; then
-    echo
-    echo "Installation finished with component failures. See the FAIL rows above." >&2
-    exit 1
 fi
 
 echo

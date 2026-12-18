@@ -261,3 +261,70 @@ def test_an_invalid_pair_is_not_published(tmp_path: Path, monkeypatch: pytest.Mo
     assert report.failed
     assert not (context.config.paths.config_file.parent / "tls").exists()
     assert any("do not match" in step.detail for step in report.steps if step.state == "FAIL")
+
+
+def _create_admin(context: commands.AppContext, role: str = "owner") -> None:
+    from deizzen.auth import AdminRepository, Role
+
+    context.database.migrate()
+    with context.database.session() as connection:
+        AdminRepository(connection).create("installer-owner", Role(role), "correct-horse", NOW)
+
+
+def test_an_existing_administrator_blocks_setup_without_a_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = make_context(tmp_path, monkeypatch)
+    _create_admin(context)
+    calls: list[str] = []
+    fake_commands(monkeypatch, calls)
+
+    report = bootstrap.run_setup(context, bootstrap.SetupOptions(xray=True, schedule=True))
+
+    assert report.failed
+    assert calls == []
+    step = next(step for step in report.steps if step.name == "Administrator session")
+    assert step.state == "FAIL"
+    assert "deizzen login" in step.detail
+    assert "Next: run 'deizzen login'" in report.render()
+
+
+def test_an_authenticated_owner_can_still_provision_components(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = make_context(tmp_path, monkeypatch)
+    _create_admin(context)
+    from deizzen import auth
+
+    auth.login(context, "installer-owner", "correct-horse")
+    calls: list[str] = []
+    fake_commands(monkeypatch, calls)
+
+    report = bootstrap.run_setup(context, bootstrap.SetupOptions(xray=True, schedule=True))
+
+    assert not report.failed, report.render()
+    assert calls == [
+        "xray.install",
+        "xray.setup.vless",
+        "xray.setup.vmess",
+        "schedule.install",
+    ]
+
+
+def test_an_operator_role_cannot_provision_components(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = make_context(tmp_path, monkeypatch)
+    _create_admin(context, role="operator")
+    from deizzen import auth
+
+    auth.login(context, "installer-owner", "correct-horse")
+    calls: list[str] = []
+    fake_commands(monkeypatch, calls)
+
+    report = bootstrap.run_setup(context, bootstrap.SetupOptions(relay=True))
+
+    assert report.failed
+    assert calls == []
+    detail = next(step.detail for step in report.steps if step.name == "Administrator session")
+    assert "lacks" in detail

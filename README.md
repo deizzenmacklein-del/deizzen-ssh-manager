@@ -223,9 +223,15 @@ open work by ID so it cannot disappear between phases.
   access, host firewall and watched ports, then creates the directories, virtual
   environment, launcher, configuration and database and calls `deizzen setup`
   for the selected Xray/relay/timer components. The installer chooses free
-  ports from real listeners, asks for the domain once and never overwrites an
-  existing configuration. `--upgrade` takes a database safety copy and keeps
-  accounts, usage history and settings.
+  ports from real listeners and never overwrites an existing configuration.
+  An upgrade adds missing SSH-WS port settings to an older configuration but
+  preserves every existing value. If the preserved domain differs from the one
+  supplied, the installer explains both and asks before replacing it; `--yes`
+  keeps the existing domain unless `--set-domain` is also passed. When an
+  administrator already exists, component setup asks for `deizzen login` instead
+  of bypassing the role check, and a failed component is reported with its exact
+  recovery command. `--upgrade` takes a database safety copy and keeps accounts,
+  usage history and settings.
 
 **Scheduled automation**
 
@@ -301,8 +307,8 @@ open work by ID so it cannot disappear between phases.
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest`: 1030 passed on Python 3.10.22 and 3.12.16 with the three Nginx tests omitted because this sandbox has no `nginx` binary; those three are covered by CI, which installs Nginx. `ruff check`, `ruff format --check` and `mypy --strict` are clean. The Dropbear suite and migration 9 are simulated; a real Dropbear daemon on booted Ubuntu remains ORB-020 |
-| Installer | Ran end to end on official Ubuntu 22.04.5 and 24.04.5 root filesystems in the Phase 7 verification: preflight passed, venv built, the package installed, the launcher and config were written, schema 8 was created, `deizzen diagnose` ran, and a second `--upgrade` kept the configuration and database. The current one-command component setup is covered by `tests/test_installer.py` and `tests/test_bootstrap.py`; the latest container had no Ubuntu/systemd host to boot |
+| Tests, lint, format, strict typing | `pytest`: 1050 passed on Python 3.10.22 and 3.12.16 with Nginx 1.30.7 installed. `ruff check`, `ruff format --check` and `mypy --strict` are clean. The Dropbear suite and migration 9 are simulated; a real Dropbear daemon on booted Ubuntu remains ORB-020 |
+| Installer | Ran end to end on official Ubuntu 22.04.5 and 24.04.5 root filesystems in the Phase 7 verification: preflight passed, venv built, the package installed, the launcher and config were written, schema 8 was created, `deizzen diagnose` ran, and a second `--upgrade` kept the configuration and database. The current one-command component setup, upgrade backfill, administrator authorization and domain decision are covered by `tests/test_installer.py`, `tests/test_bootstrap.py` and `tests/test_cli.py`; the latest container had no Ubuntu/systemd host to boot |
 | Administrator roles | On those Ubuntu trees: the first owner bootstrapped the model, `login` created a `0600` session, `backup create` was refused without a session, a viewer was refused `backup:create` while account reads still worked, and the audit rows were written |
 | Backup and restore | Created, listed, verified and restored on the Ubuntu trees and in the test suite; the restore kept accounts, settings and audit history, wrote a safety archive, migrated schema 8 and reported the files it replaced |
 | Health run | `deizzen health` and the generated `deizzen-health.timer` fired automatically on booted Ubuntu 22.04.5/24.04.3, recorded a `health`/`timer`/`success` row, and fired again after reboot (ORB-019) |

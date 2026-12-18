@@ -815,3 +815,29 @@ def test_cli_parser_accepts_dropbear_management() -> None:
     assert remove.yes is True
     setup = parser.parse_args(["setup", "--dropbear"])
     assert setup.dropbear is True
+
+
+def test_whoami_check_explains_when_component_setup_needs_a_login(
+    installation: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    code, out, _ = run(capsys, "whoami", "--check")
+    assert code == 0
+    assert "root is the gate" in out
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("correct-horse-battery\n"))
+    code, _out, err = run(capsys, "admin", "add", "owner", "--role", "owner", "--password-stdin")
+    assert code == 0, err
+
+    code, out, _ = run(capsys, "whoami", "--check")
+    assert code == 2
+    assert "deizzen login" in out
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("correct-horse-battery\n"))
+    code, _out, err = run(capsys, "login", "--username", "owner", "--password-stdin")
+    assert code == 0, err
+
+    code, out, _ = run(capsys, "whoami", "--check")
+    assert code == 0
+    assert "authorized as owner (Owner)" in out

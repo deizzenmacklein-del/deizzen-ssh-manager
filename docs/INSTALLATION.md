@@ -117,8 +117,20 @@ provider firewall/NAT is outside DEIZZEN and is never changed automatically.
 The completion report prints the effective domain, the chosen ports and the DNS
 reading. DNS is read-only: a missing or mismatched record is a warning, not a
 failed install, because DNS is often configured after the package. The domain is
-saved once and reused by every receipt and payload; an upgrade keeps it. Use
-`deizzen domain set <name>` to change it deliberately.
+saved once and reused by every receipt and payload; an upgrade keeps it.
+
+When an upgrade supplies a different domain, the installer prints both names and
+asks whether to replace the existing one. Keeping it is the default; the supplied
+name is then explicitly reported as **not applied**. A non-interactive run
+(`--yes`) also keeps the existing domain unless `--set-domain` is passed as a
+second, explicit authorization. Changing a domain is audited and re-checks DNS:
+
+```bash
+sudo deizzen domain set bolt.example.com
+```
+
+An existing installation with no configured domain receives the supplied domain
+before component setup, so TLS and receipts use the final name.
 
 ## What `deizzen setup` does
 
@@ -142,7 +154,38 @@ run in dependency order and are safe to repeat:
 6. Install the collector, expiry and health units.
 
 A failed requested component is printed as `FAIL` and the command exits non-zero;
-completed components are kept. The relay's loopback listener is added to the
+completed components are kept. The installer then skips the dashboard, prints the
+requested component list and a recovery command, and exits non-zero. Nothing is
+reported as installed because a configuration file exists: each component step
+checks the service or listener it just created.
+
+### Administrator authorization on an upgrade
+
+The first installation has no administrator row, so host root remains the gate
+for `deizzen setup`, as it does for the rest of the bootstrap. Once an
+administrator exists, setup is an ordinary privileged operation and is **not**
+allowed to bypass the role check. Before touching a component, `scripts/install.sh`
+runs:
+
+```bash
+deizzen whoami --check
+```
+
+Exit `0` means provisioning is allowed (no administrator, or an owner/admin
+session). Exit `2` means a login is required. The installer prompts for that
+login interactively; a non-interactive run with no session refuses component
+setup with a recovery command instead of failing component-by-component:
+
+```bash
+sudo deizzen login
+sudo deizzen setup --all
+```
+
+The check is made once, before any component is touched, so a declined or failed
+login cannot leave a half-configured tree. Operators and viewers cannot provision
+components; the check reports the missing permissions.
+
+The relay's loopback listener is added to the
 managed sshd configuration on a normal `ssh.service` host, or to a managed
 `ssh.socket` drop-in on a socket-activated host (stock Ubuntu 24.04, for
 example). The drop-in adds only a loopback `ListenStream`; the public SSH socket
@@ -183,14 +226,21 @@ old `venv-*` directories manually after a successful upgrade if disk space
 matters; the database and secrets are not inside them.
 
 A second run without `--upgrade` is refused when a database already exists; this
-prevents an accidental reinstall from being mistaken for an upgrade. Re-running
-the component setup is idempotent: an unchanged Xray binary is not replaced and
-an already configured inbound is left alone.
+prevents an accidental reinstall from being mistaken for an upgrade. A preserved
+configuration is never rewritten wholesale. If it predates the relay and has no
+`ssh_ws_port` or `ssh_ws_listener_port`, the installer adds only those two keys
+(choosing free ports from real listeners, or using the ports the administrator
+named) and leaves every other setting, comment and value intact. `--dry-run`
+previews the same addition without writing it.
+
+Re-running the component setup is idempotent: an unchanged Xray binary is not
+replaced and an already configured inbound is left alone.
 
 ## Verification and recovery
 
 ```bash
 deizzen diagnose
+deizzen whoami --check          # 0 = setup allowed, 2 = login required
 deizzen provision plan
 deizzen xray verify
 python3 -m deizzen.installer verify

@@ -586,7 +586,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="read the password from standard input instead of prompting",
     )
     subparsers.add_parser("logout", help="end the administrator session for this actor")
-    subparsers.add_parser("whoami", help="show the active administrator session")
+    whoami_parser = subparsers.add_parser("whoami", help="show the active administrator session")
+    whoami_parser.add_argument(
+        "--check",
+        action="store_true",
+        help="exit 0 when component setup is authorized, 2 when a login is required",
+    )
 
     admin = subparsers.add_parser("admin", help="manage DEIZZEN administrators and roles")
     admin_subparsers = admin.add_subparsers(dest="action", required=True)
@@ -1403,6 +1408,12 @@ def _dispatch(
         return EXIT_OK
 
     if args.command == "whoami":
+        if args.check:
+            from .bootstrap import provisioning_authorization
+
+            authorized, detail = provisioning_authorization(context)
+            print(detail)
+            return EXIT_OK if authorized else EXIT_FAILED_CHECKS
         print(login_status(context))
         return EXIT_OK
 

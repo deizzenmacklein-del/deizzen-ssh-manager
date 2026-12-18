@@ -485,3 +485,255 @@ def test_shell_installer_parses_and_documents_the_component_flags() -> None:
     assert help_text.returncode == 0
     for flag in ("--with-xray", "--with-relay", "--with-schedule", "--acme-email", "--ssh-ws-port"):
         assert flag in help_text.stdout
+
+
+def test_upgrade_adds_missing_relay_ports_without_rewriting_the_config(tmp_path: Path) -> None:
+    paths = temp_paths(tmp_path)
+    runner = FakeInstallRunner()
+    installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, domain="old.example.com"),
+        runner=runner,
+        report=good_preflight(),
+    )
+    legacy = (
+        "\n".join(
+            line
+            for line in paths.config_file.read_text(encoding="utf-8").splitlines()
+            if not line.startswith(("ssh_ws_port:", "ssh_ws_listener_port:"))
+        )
+        + "\n"
+    )
+    paths.config_file.write_text(legacy, encoding="utf-8")
+
+    report = installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, upgrade=True),
+        runner=runner,
+        report=good_preflight(),
+        listeners={},
+    )
+
+    written = paths.config_file.read_text(encoding="utf-8")
+    assert written.count("ssh_ws_port:") == 1
+    assert written.count("ssh_ws_listener_port:") == 1
+    assert "ssh_ws_port: 80\n" in written
+    assert "ssh_ws_listener_port: 10022\n" in written
+    assert 'primary_domain: "old.example.com"' in written
+    assert written.count("timezone:") == 1
+    assert report.ports.ssh_ws == 80
+    assert report.ports.ssh_ws_listener == 10022
+    detail = "\n".join(report.warnings)
+    assert "missing ssh_ws_port, ssh_ws_listener_port" in detail
+    assert "added ssh_ws_port 80, ssh_ws_listener_port 10022" in detail
+
+
+def test_upgrade_dry_run_previews_missing_relay_ports_without_writing(tmp_path: Path) -> None:
+    paths = temp_paths(tmp_path)
+    runner = FakeInstallRunner()
+    installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, domain="old.example.com"),
+        runner=runner,
+        report=good_preflight(),
+    )
+    legacy = (
+        "\n".join(
+            line
+            for line in paths.config_file.read_text(encoding="utf-8").splitlines()
+            if not line.startswith("ssh_ws_")
+        )
+        + "\n"
+    )
+    paths.config_file.write_text(legacy, encoding="utf-8")
+
+    report = installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, upgrade=True, dry_run=True),
+        runner=runner,
+        report=good_preflight(),
+        listeners={},
+    )
+
+    assert paths.config_file.read_text(encoding="utf-8") == legacy
+    assert report.ports.ssh_ws == 80
+    assert "would add ssh_ws_port 80, ssh_ws_listener_port 10022" in "\n".join(report.warnings)
+
+
+def test_upgrade_keeps_existing_relay_ports(tmp_path: Path) -> None:
+    paths = temp_paths(tmp_path)
+    runner = FakeInstallRunner()
+    installer.install(
+        installer.InstallOptions(
+            source=REPO,
+            paths=paths,
+            domain="old.example.com",
+            requested_ports=installer.RequestedPorts(ssh_ws=8080, ssh_ws_listener=10023),
+        ),
+        runner=runner,
+        report=good_preflight(),
+    )
+    before = paths.config_file.read_text(encoding="utf-8")
+
+    report = installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, upgrade=True),
+        runner=runner,
+        report=good_preflight(),
+        listeners={},
+    )
+
+    assert paths.config_file.read_text(encoding="utf-8") == before
+    assert report.ports.ssh_ws == 8080
+    assert report.ports.ssh_ws_listener == 10023
+    assert not any("was missing" in warning for warning in report.warnings)
+
+
+def test_upgrade_explains_a_domain_it_did_not_replace(tmp_path: Path) -> None:
+    paths = temp_paths(tmp_path)
+    runner = FakeInstallRunner()
+    installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, domain="old.example.com"),
+        runner=runner,
+        report=good_preflight(),
+    )
+    report = installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, domain="new.example.com", upgrade=True),
+        runner=runner,
+        report=good_preflight(),
+        listeners={},
+    )
+    detail = "\n".join(report.warnings)
+    assert "keeps primary domain old.example.com" in detail
+    assert "new.example.com was not applied" in detail
+    assert "deizzen domain set new.example.com" in detail
+
+
+def test_upgrade_backfill_uses_a_free_alternative_when_the_preferred_port_is_busy(
+    tmp_path: Path,
+) -> None:
+    paths = temp_paths(tmp_path)
+    runner = FakeInstallRunner()
+    installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, domain="old.example.com"),
+        runner=runner,
+        report=good_preflight(),
+    )
+    legacy = (
+        "\n".join(
+            line
+            for line in paths.config_file.read_text(encoding="utf-8").splitlines()
+            if not line.startswith(("ssh_ws_port:", "ssh_ws_listener_port:"))
+        )
+        + "\n"
+    )
+    paths.config_file.write_text(legacy, encoding="utf-8")
+
+    report = installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, upgrade=True),
+        runner=runner,
+        report=good_preflight(),
+        listeners={80: "nginx", 8080: "other"},
+    )
+
+    assert report.ports.ssh_ws == 2082
+    assert "port 80 is already in use" in "\n".join(report.warnings)
+    assert "ssh_ws_port: 2082" in paths.config_file.read_text(encoding="utf-8")
+
+
+def test_upgrade_backfill_refuses_an_explicitly_busy_relay_port(tmp_path: Path) -> None:
+    paths = temp_paths(tmp_path)
+    runner = FakeInstallRunner()
+    installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, domain="old.example.com"),
+        runner=runner,
+        report=good_preflight(),
+    )
+    legacy = (
+        "\n".join(
+            line
+            for line in paths.config_file.read_text(encoding="utf-8").splitlines()
+            if not line.startswith(("ssh_ws_port:", "ssh_ws_listener_port:"))
+        )
+        + "\n"
+    )
+    paths.config_file.write_text(legacy, encoding="utf-8")
+
+    with pytest.raises(installer.InstallError, match="already in use"):
+        installer.install(
+            installer.InstallOptions(
+                source=REPO,
+                paths=paths,
+                upgrade=True,
+                requested_ports=installer.RequestedPorts(ssh_ws=80),
+            ),
+            runner=runner,
+            report=good_preflight(),
+            listeners={80: "nginx"},
+        )
+
+
+def test_upgrade_backfill_keeps_an_existing_public_port_and_adds_the_listener(
+    tmp_path: Path,
+) -> None:
+    paths = temp_paths(tmp_path)
+    runner = FakeInstallRunner()
+    installer.install(
+        installer.InstallOptions(
+            source=REPO,
+            paths=paths,
+            domain="old.example.com",
+            requested_ports=installer.RequestedPorts(ssh_ws=8081),
+        ),
+        runner=runner,
+        report=good_preflight(),
+    )
+    legacy = (
+        "\n".join(
+            line
+            for line in paths.config_file.read_text(encoding="utf-8").splitlines()
+            if not line.startswith("ssh_ws_listener_port:")
+        )
+        + "\n"
+    )
+    paths.config_file.write_text(legacy, encoding="utf-8")
+
+    report = installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, upgrade=True),
+        runner=runner,
+        report=good_preflight(),
+        listeners={},
+    )
+
+    written = paths.config_file.read_text(encoding="utf-8")
+    assert report.ports.ssh_ws == 8081
+    assert report.ports.ssh_ws_listener == 10022
+    assert "ssh_ws_port: 8081" in written
+    assert "ssh_ws_listener_port: 10022" in written
+
+
+def test_upgrade_preserves_existing_administrators(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    from deizzen.auth import AdminRepository, Role
+
+    paths = temp_paths(tmp_path)
+    runner = FakeInstallRunner()
+    installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, domain="old.example.com"),
+        runner=runner,
+        report=good_preflight(),
+    )
+    database = Database(paths.database_file)
+    with database.session() as connection:
+        AdminRepository(connection).create(
+            "owner", Role.OWNER, "correct-horse", datetime.now(timezone.utc)
+        )
+
+    installer.install(
+        installer.InstallOptions(source=REPO, paths=paths, upgrade=True),
+        runner=runner,
+        report=good_preflight(),
+        listeners={},
+    )
+
+    with database.session() as connection:
+        stored = AdminRepository(connection).get("owner")
+    assert stored is not None
+    assert stored.role is Role.OWNER
+    assert stored.password_hash.startswith("scrypt$")

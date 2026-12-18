@@ -84,6 +84,14 @@ sudo deizzen setup --xray --tls-cert /path/fullchain.pem --tls-key /path/privkey
 sudo deizzen setup --xray --acme-email admin@example.com --acme-standalone
 ```
 
+On an installation that already has an administrator, setup is subject to the
+normal role check. Sign in first, or let `scripts/install.sh` prompt for it:
+
+```bash
+sudo deizzen whoami --check   # 0 = ready, 2 = run 'sudo deizzen login'
+sudo deizzen login
+```
+
 The individual commands below remain the repair/manual path. ORBIT does not
 download an unpinned installer. Install the pinned official release with its
 reviewed digest, or review an archive yourself:

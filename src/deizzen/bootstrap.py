@@ -24,7 +24,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import commands
+from . import auth, commands
+from .auth import Permission
 from .certificates import publish_certificate, validate_pair
 from .config import Config
 from .errors import DeizzenError, ValidationError
@@ -91,6 +92,8 @@ class SetupReport:
                 "Result: one or more requested components failed. Fix the FAIL rows and "
                 "run 'deizzen setup' again; completed components are safe to repeat."
             )
+            if any(step.name == "Administrator session" for step in self.steps):
+                lines.append("Next: run 'deizzen login', then repeat the same setup command.")
         else:
             lines.append("Result: every requested component was configured.")
         return "\n".join(lines)
@@ -120,6 +123,36 @@ class _Collector:
         else:
             self.add(name, "OK", detail or (text[0] if text else "configured"))
         return True
+
+
+def provisioning_authorization(context: commands.AppContext) -> tuple[bool, str]:
+    """Whether this process may install or change the managed components.
+
+    A host with no administrator row is still gated by root, exactly like the
+    rest of the pre-authentication bootstrap. Once an administrator exists the
+    setup commands are ordinary privileged operations, so the installer must
+    establish a session instead of bypassing the role check. The check is made
+    once, before any component is touched, so an upgrade cannot leave a
+    half-configured tree behind.
+    """
+    if context.dry_run:
+        return True, "dry run: no change is made"
+    try:
+        if not auth.configured(context):
+            return True, "no administrator is configured; host root is the gate"
+        admin = auth.current(context)
+    except DeizzenError as exc:
+        return False, str(exc)
+    if admin is None:
+        return False, (
+            "no authenticated administrator session; run 'deizzen login' to authorize "
+            "component setup"
+        )
+    required = (Permission.SETTINGS_WRITE, Permission.MAINTENANCE_WRITE)
+    missing = [permission.value for permission in required if not admin.can(permission)]
+    if missing:
+        return False, (f"{admin.label()} lacks {', '.join(missing)}; sign in as an owner or admin")
+    return True, f"authorized as {admin.label()}"
 
 
 def _reload_config(context: commands.AppContext) -> Config:
@@ -348,6 +381,10 @@ def _install_dropbear(
 def run_setup(context: commands.AppContext, options: SetupOptions) -> SetupReport:
     """Configure every requested component, in dependency order."""
     collector = _Collector(dry_run=context.dry_run)
+    authorized, authorization_detail = provisioning_authorization(context)
+    if not authorized:
+        collector.add("Administrator session", "FAIL", authorization_detail)
+        return SetupReport(tuple(collector.steps), tuple(collector.warnings))
     if context.config.primary_domain is None:
         collector.warnings.append(
             "no primary domain is configured; receipts and payloads cannot use a host name"

@@ -1318,3 +1318,99 @@ that installs Nginx. The suite's other 1030 tests pass on both interpreters.
   UI/status/diagnostics say so instead of pretending.
 
 ORB-020 therefore stays `IMPLEMENTED BUT NOT FULLY VERIFIED`.
+
+## Post-installation component setup fix (2026-12-18)
+
+A real Ubuntu 22.04 installation completed the core tree but failed three
+requested components. The evidence supplied with the report was:
+
+```text
+FAIL  Xray engine       no authenticated administrator for this session; run 'deizzen login'
+FAIL  SSH-WS relay      ssh_ws_listener_port and ssh_ws_port must be set in deizzen.yaml
+FAIL  Automatic timers  no authenticated administrator for this session; run 'deizzen login'
+Installation finished with component failures.
+```
+
+### Root causes
+
+1. **Installer authorization.** `scripts/install.sh` called `deizzen setup`
+   as root, but the preserved database already contained an administrator. The
+   setup commands are ordinary privileged operations and correctly refused to
+   run without a session; the installer had no stage that established one.
+   On a fresh database there is no administrator and root is the gate, which is
+   why the same path works on a clean host.
+2. **Missing relay settings.** An upgrade preserves `deizzen.yaml`. A
+   configuration created before the relay did not contain `ssh_ws_port` or
+   `ssh_ws_listener_port`, and nothing added them before setup. The relay
+   command then refused to guess.
+3. **Domain reporting.** The installer correctly kept the existing
+   `sni.deizzen.net` rather than replacing it with the supplied
+   `bolt.deizzen.net`, but the warning did not name both values or tell the
+   operator how to make the change deliberately. DNS was then checked for the
+   domain that was actually still in force, which read as a failure of the
+   supplied name.
+4. **False completion look.** The installer printed the dashboard and then a
+   component-failure line. The component report was accurate, but the overall
+   order made a failed optional setup look like a successful installation.
+
+### What now happens
+
+| Defect | Fix |
+| --- | --- |
+| Authentication dead end | `deizzen whoami --check` returns `0` when setup is allowed and `2` when a login is required. Setup checks authorization once, before touching a component. An interactive install prompts for `deizzen login`; a non-interactive one refuses with the exact recovery command. Roles are still enforced in the backend. |
+| Missing relay keys | An upgrade adds only missing `ssh_ws_port` / `ssh_ws_listener_port` to the preserved file, choosing from real listeners or from explicitly requested ports. Existing values and comments are untouched. `--dry-run` previews it. |
+| Domain confusion | Both the preserved and supplied names are printed. Keeping the existing name is the default; replacing it needs an interactive `y` or `--set-domain`. The preserved name is explicitly reported as **not applied**. A changed domain is applied through audited `deizzen domain set`, which re-checks DNS. |
+| Misleading completion | On any requested-component failure the installer skips the dashboard, lists the requested components, prints a repeat-safe recovery command and exits non-zero. |
+
+### Tests executed
+
+```bash
+# Amazon Linux 2023 development sandbox, Nginx 1.30.7 installed
+.venv/bin/pytest -o addopts="" -q
+# 1050 passed, 4 pre-existing tarfile warnings
+
+.venv310/bin/pytest -o addopts="" -q
+# 1050 passed on Python 3.10.22
+
+.venv/bin/ruff check .            # clean
+.venv/bin/ruff format --check .   # clean
+.venv/bin/mypy                    # clean (103 source files)
+# The same three checks are clean with .venv310 (Python 3.10.22).
+
+bash -n scripts/install.sh        # clean
+```
+
+An end-to-end temporary-prefix run built the real virtual environment and
+launcher, then upgraded a configuration from before the relay existed while
+port 80 was reported occupied by another service. The upgrade wrote
+`ssh_ws_port: 8080` and `ssh_ws_listener_port: 10022`, kept the existing
+`sni.example.com` domain and printed both domain names with a
+`deizzen domain set bolt.example.com` instruction. The same launcher then
+reported `whoami --check` exit `0` with no administrator, exit `2` after
+`admin add` created one, and exit `0` (`authorized as owner (Owner)`) after a
+real `login`. No host service was installed or changed in that run.
+
+New regression tests:
+
+| Failure | Test |
+| --- | --- |
+| Existing administrator, no session | `tests/test_bootstrap.py::test_an_existing_administrator_blocks_setup_without_a_session` asserts a single `Administrator session` FAIL, no component command is called, and the render names `deizzen login` |
+| Authenticated owner | `test_an_authenticated_owner_can_still_provision_components` |
+| Operator/viewer cannot provision | `test_an_operator_role_cannot_provision_components` |
+| `whoami --check` exit codes | `tests/test_cli.py::test_whoami_check_explains_when_component_setup_needs_a_login` (0 with no administrator, 2 after one is created, 0 after login) |
+| Missing relay keys | `tests/test_installer.py::test_upgrade_adds_missing_relay_ports_without_rewriting_the_config` checks the two keys are added exactly once, the old domain and every other setting survive, and the report names the added ports |
+| Dry-run preview | `test_upgrade_dry_run_previews_missing_relay_ports_without_writing` confirms the file is byte-identical |
+| Existing relay values | `test_upgrade_keeps_existing_relay_ports` confirms 8080/10023 are not changed |
+| Different domain | `test_upgrade_explains_a_domain_it_did_not_replace` asserts both names, "not applied" and the `deizzen domain set` command |
+| Occupied candidate ports | Existing `test_installer.py` port tests and `_pick_port` cover explicit busy-port refusal and fallback for an automatic choice; `test_upgrade_backfill_uses_a_free_alternative_when_the_preferred_port_is_busy` and `test_upgrade_backfill_refuses_an_explicitly_busy_relay_port` cover the upgrade path |
+| Administrators survive upgrade | `test_upgrade_preserves_existing_administrators` stores an owner, upgrades and re-reads the same scrypt hash and role |
+
+### Environment and limits
+
+This run used the Amazon Linux 2023 development sandbox with Python 3.10.22 and
+3.12.16. **No booted Ubuntu 22.04/24.04 host was available this turn**, so the
+new shell integration (login prompt, domain confirmation, final-report branch)
+was syntax-checked and its Python pieces were tested, but not executed against a
+real installer on Ubuntu. The three originally failing components were not
+installed on a live host here. A clean booted Ubuntu one-command install remains
+the release check for ORB-010; this fix does not close it.

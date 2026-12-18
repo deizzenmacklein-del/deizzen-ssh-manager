@@ -29,7 +29,7 @@ import socket
 import sqlite3
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 
@@ -530,6 +530,100 @@ def _ports_from_config(path: Path) -> InstallPorts:
     )
 
 
+def _set_yaml_scalar(text: str, key: str, value: int | str) -> str:
+    """Replace one top-level scalar without parsing the rest of the file.
+
+    The installer runs on the distribution Python before PyYAML exists, so it
+    cannot use the application config writer here. Only the exact top-level key
+    is replaced (a commented ``# key:`` line does not match) and every other
+    line, comment and setting is preserved.
+    """
+    pattern = re.compile(rf"^{re.escape(key)}\s*:.*$", re.MULTILINE)
+    line = f"{key}: {value}"
+    if pattern.search(text):
+        return pattern.sub(line, text, count=1)
+    suffix = "" if text.endswith("\n") else "\n"
+    return text + suffix + line + "\n"
+
+
+def _ensure_relay_settings(
+    path: Path,
+    occupied: Mapping[int, str],
+    requested: RequestedPorts,
+    *,
+    write: bool,
+) -> tuple[dict[str, int], tuple[str, ...]]:
+    """Add missing SSH-WS ports to a configuration created by an older release.
+
+    A preserved configuration must not be rewritten, but leaving the relay keys
+    absent makes ``deizzen setup --relay`` impossible without manual editing.
+    Only the two missing keys are added; existing ports, comments and every
+    other setting stay exactly as they were.
+    """
+    values = _config_settings(path)
+
+    def configured(key: str) -> int | None:
+        text = values.get(key, "")
+        return int(text) if text.isdigit() else None
+
+    public = configured("ssh_ws_port")
+    listener = configured("ssh_ws_listener_port")
+    if public is not None and listener is not None:
+        return {}, ()
+    chosen = {
+        int(value)
+        for key, value in values.items()
+        if key
+        in {
+            "ssh_port",
+            "ssh_ws_port",
+            "ssh_ws_listener_port",
+            "ssh_ws_relay_port",
+            "dropbear_port",
+            "xray_trojan_port",
+            "xray_vless_port",
+            "xray_vmess_port",
+        }
+        and value.isdigit()
+    }
+    assignments: dict[str, int] = {}
+    warnings: list[str] = []
+    if public is None:
+        public, warning = _pick_port(
+            "SSH-WS", SSH_WS_CANDIDATES, occupied, chosen, requested.ssh_ws
+        )
+        assignments["ssh_ws_port"] = public
+        chosen.add(public)
+        if warning:
+            warnings.append(warning)
+    if listener is None:
+        listener, warning = _pick_port(
+            "SSH-WS sshd listener",
+            SSH_WS_LISTENER_CANDIDATES,
+            occupied,
+            chosen,
+            requested.ssh_ws_listener,
+        )
+        assignments["ssh_ws_listener_port"] = listener
+        chosen.add(listener)
+        if warning:
+            warnings.append(warning)
+    if assignments:
+        names = ", ".join(assignments)
+        detail = ", ".join(f"{key} {value}" for key, value in assignments.items())
+        verb = "added" if write else "would add"
+        warnings.append(
+            f"existing configuration was missing {names}; {verb} {detail} for the relay "
+            "(nothing was started)"
+        )
+    if write and assignments:
+        text = path.read_text(encoding="utf-8")
+        for key, value in assignments.items():
+            text = _set_yaml_scalar(text, key, value)
+        _write_file(path, text, 0o600)
+    return assignments, tuple(warnings)
+
+
 def _host_addresses(runner: CommandRunner) -> tuple[str, ...]:
     addresses: list[str] = []
     for reading in (primary_ip(runner), primary_ipv6(runner)):
@@ -833,10 +927,6 @@ def _config_domain(path: Path) -> str | None:
     return None if value in {"", "null", "~"} else value
 
 
-def _config_has_domain(path: Path) -> bool:
-    return _config_domain(path) is not None
-
-
 def _write_file(path: Path, text: str, mode: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
@@ -922,6 +1012,23 @@ def install(
             )
         if existing_config and not options.force_config:
             report_domain = _config_domain(paths.config_file) or domain
+            assignments, relay_warnings = _ensure_relay_settings(
+                paths.config_file,
+                dict(listeners)
+                if listeners is not None
+                else _listening_ports_with_owners(effective_runner),
+                options.requested_ports,
+                write=False,
+            )
+            if assignments:
+                ports = replace(
+                    ports,
+                    ssh_ws=assignments.get("ssh_ws_port", ports.ssh_ws),
+                    ssh_ws_listener=assignments.get("ssh_ws_listener_port", ports.ssh_ws_listener),
+                )
+            dry_relay_warnings = list(relay_warnings)
+        else:
+            dry_relay_warnings = []
         dns = _dns_reading(
             report_domain,
             effective_runner,
@@ -929,6 +1036,7 @@ def install(
             host_addresses=host_addresses,
         )
         dry_warnings = [check.detail for check in preflight.warnings]
+        dry_warnings.extend(dry_relay_warnings)
         dry_warnings.extend(ports.warnings)
         if dns is not None and dns.answer is not Answer.MATCH:
             dry_warnings.append(dns.summary())
@@ -977,12 +1085,30 @@ def install(
         preserved.append(paths.config_file)
         effective_domain = _config_domain(paths.config_file) or domain
         warnings.append("existing configuration was preserved")
-        if domain:
+        assignments, relay_warnings = _ensure_relay_settings(
+            paths.config_file,
+            dict(listeners)
+            if listeners is not None
+            else _listening_ports_with_owners(effective_runner),
+            options.requested_ports,
+            write=True,
+        )
+        warnings.extend(relay_warnings)
+        if assignments:
+            ports = _ports_from_config(paths.config_file)
+        kept = _config_domain(paths.config_file)
+        if domain and kept and kept != domain:
+            warnings.append(
+                f"the existing configuration keeps primary domain {kept}; the supplied "
+                f"{domain} was not applied (run 'deizzen domain set {domain}' to change it "
+                "deliberately)"
+            )
+        elif domain:
             warnings.append(
                 "the supplied domain was not written to the existing configuration; "
-                "use 'deizzen domain set <name>' to change it deliberately"
+                f"use 'deizzen domain set {domain}' to set it deliberately"
             )
-        elif not _config_has_domain(paths.config_file):
+        elif not kept:
             warnings.append(
                 "the existing configuration has no primary domain; set it with "
                 "'deizzen domain set <name>'"
