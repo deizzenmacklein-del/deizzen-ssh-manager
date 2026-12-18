@@ -70,6 +70,8 @@ from .commands import (
     set_admin_disabled,
     set_admin_role,
     set_connection_limit,
+    ssh_port_status_text,
+    ssh_set_port,
     suspend_proxy_account,
     suspend_ssh_account,
     tls_status_text,
@@ -174,6 +176,7 @@ class InteractiveMenu:
             "more.admin": self.admin_menu,
             "more.relay": self.relay_menu,
             "more.nginx": self.nginx_menu,
+            "more.sshport": self.ssh_port_menu,
         }
 
     def admin_actions(self) -> dict[str, Callable[[], object]]:
@@ -242,6 +245,37 @@ class InteractiveMenu:
             return
         self.context.refresh_time()
         self.say(welcome_clear(self.context))
+
+    def ssh_port_actions(self) -> dict[str, Callable[[], object]]:
+        return {
+            "sshport.status": self.show_ssh_port,
+            "sshport.set": self.change_ssh_port,
+        }
+
+    def ssh_port_menu(self) -> None:
+        self._submenu("SSH SERVICE & PORT", navigation.SSH_PORT_MENU, self.ssh_port_actions())
+
+    def show_ssh_port(self) -> None:
+        self.say(ssh_port_status_text(self.context))
+
+    def change_ssh_port(self) -> None:
+        self.say(ssh_port_status_text(self.context))
+        port = _ask("New SSH port: ")
+        if not port:
+            self.say("unchanged")
+            return
+        self.say(
+            "DEIZZEN will back up the current sshd configuration, validate the new file "
+            "with 'sshd -t', reload the SSH service without terminating your session, "
+            "and verify the new listener. A failure restores the previous file. Open the "
+            "new port in the firewall before closing the old one."
+        )
+        if _ask("Change the SSH port? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(ssh_set_port(self.context, port))
+        self.say(ssh_port_status_text(self.context))
 
     def relay_actions(self) -> dict[str, Callable[[], object]]:
         return {

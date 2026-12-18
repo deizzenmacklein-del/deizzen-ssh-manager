@@ -103,6 +103,14 @@ def test_every_more_action_has_a_handler(context: commands.AppContext) -> None:
     assert all(callable(handler) for handler in handlers.values())
 
 
+def test_every_ssh_port_option_has_a_handler(context: commands.AppContext) -> None:
+    menu = InteractiveMenu(context)
+    handlers = menu.ssh_port_actions()
+    expected = {option.action for option in navigation.SSH_PORT_MENU if option.action != "back"}
+    assert set(handlers) == expected
+    assert all(callable(handler) for handler in handlers.values())
+
+
 def test_every_maintenance_option_has_a_handler(context: commands.AppContext) -> None:
     menu = InteractiveMenu(context)
     handlers = menu.maintenance_actions()

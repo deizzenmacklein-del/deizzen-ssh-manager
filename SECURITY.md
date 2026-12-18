@@ -57,6 +57,13 @@ Do not include passwords, keys or host details in a public report.
   mode 0644, every line outside the DEIZZEN block is preserved, a malformed
   block is refused instead of overwritten, and a `maxlogins` rule for the same
   user written elsewhere is treated as a conflict rather than duplicated.
+* `deizzen ssh-port set` changes one active `Port` directive only. It writes a
+  timestamped backup under the state directory, validates the candidate with
+  `sshd -t`, reloads the running SSH unit, reads the new banner, confirms the old
+  port closed and restores the previous file and reload if any step fails. It
+  refuses a port owned by another listener or one assigned to the relay/Xray
+  configuration. A reload does not terminate existing SSH sessions; the
+  operator is still told to open the new port in the firewall first.
 
 ## Privileges
 
@@ -169,10 +176,13 @@ guessing.
   by default, the root-only proxy credential store. The backup directory is
   0700 and each archive/sidecar is 0600. DEIZZEN does not encrypt the archive,
   so the directory must be protected or the archive encrypted before it leaves
-  the host. A restore verifies every checksum, keeps a safety archive and a
-  rollback copy, and refuses a newer schema or a configuration that points at a
-  different database. It cannot recreate a Linux password; it reports active
-  accounts whose user is missing instead of fabricating one.
+  the host; `docs/BACKUP_RESTORE.md` gives a `gpg` recipe and says the archive
+  must be decrypted to a temporary file before verification. A restore verifies
+  every checksum, keeps a safety archive and a rollback copy, and refuses a newer
+  schema or a configuration that points at a different database. It cannot
+  recreate a Linux password; it reports active accounts whose user is missing
+  instead of fabricating one. Restart the Xray unit after a restore that replaced
+  its configuration.
 
 ## Login limits
 
@@ -243,11 +253,11 @@ not erase the record of what happened.
 These are real and must be closed or accepted before the affected feature is
 advertised as fully verified:
 
-1. **Xray on a booted Ubuntu host is unverified.** Systemd timers, SSH usage,
-   quota/expiry state and reboot recovery were proven on booted Ubuntu 22.04.5
-   and 24.04.5 QEMU guests with systemd PID 1. Those guests had no Xray engine,
-   so the Xray systemd unit, engine restart recovery and proxy sampling under
-   systemd still need a disposable booted Ubuntu host (ORB-001/ORB-006).
+1. **Xray systemd startup and recovery are verified.** Xray 26.11.9 ran under
+   systemd on booted Ubuntu 22.04.5/24.04.3: `xray verify` passed, a real VLESS
+   client transferred 4 MiB, a restart then another 4 MiB was counted without
+   replay, and a 100 B quota suspended the client. The remaining proxy gap is
+   the third-party client in item 2.
 2. **No third-party client is tested.** Proxy share links and the SSH quick field
    are documented in `docs/CLIENT_COMPATIBILITY.md`; an Xray client verified the
    protocol and counters, and an OpenSSH client verified the SSH-WebSocket relay,
@@ -269,10 +279,10 @@ advertised as fully verified:
    2023, not in the booted timer guests.** The booted Ubuntu 22.04.5/24.04.5
    guests accepted real SSH logins, but no stored `maxlogins` limit was exercised
    there. Re-check with `deizzen limits` after installation.
-7. **The relay and Nginx were exercised without a live systemd unit.** A real
-   relay process, real sshd and real Nginx passed the Phase 8 tests, but the
-   generated units were not started by systemd on a booted Ubuntu host. Verify
-   `systemctl status deizzen-ssh-ws` and `systemctl status nginx` after install.
+7. **External firewall/NAT and public DNS are not verified.** The relay, Nginx
+   and Xray units were started by systemd on booted Ubuntu and survived reboot;
+   an SSH login through Nginx -> relay -> sshd worked. The guests had no network
+   card, so provider firewall rules, NAT and a public DNS change were not tested.
 8. **No ACME issuance or renewal.** `deizzen tls status` reads and validates a
    supplied certificate; it does not obtain or renew one. The administrator must
    run certbot (or another ACME client) and point the configuration at the
@@ -283,9 +293,11 @@ advertised as fully verified:
    restore does not recreate Linux users (their passwords are not stored) or Xray
    clients automatically; it reports missing Linux users and leaves the operator
    to recreate them deliberately.
-10. **A safe SSH port change is not implemented.** The relay port can be changed
-    with a unit/config rollback; changing sshd's port still requires a recovery
-    session and a disposable host, so DEIZZEN refuses to pretend it is safe.
+10. **The SSH port change is locally verified, not externally.** `ssh-port set`
+    backs up, validates with `sshd -t`, reloads, reads the new banner, confirms
+    the old port closed and rolls back on failure; it was run on booted Ubuntu
+    and an existing session survived a real reload. DEIZZEN cannot open a
+    provider firewall or prove that the new port is reachable from the internet.
 11. **Administrator MFA is not implemented.** The role model, scrypt password
     hashes, eight-hour root-only sessions and backend authorization are in place;
     a second factor would be a new feature, not a completed one.

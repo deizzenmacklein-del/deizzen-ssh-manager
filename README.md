@@ -8,10 +8,12 @@ enforces bandwidth quotas.
 
 The project is built in phases and this document only describes what exists.
 **Phase 8 adds the SSH-WebSocket relay, a managed Nginx/TLS front end, the SSH
-welcome banner and a relay port change with rollback.** Phase 7 had already added
-the installer, checksummed backups with restore, local administrator roles with
-backend authorization, a scheduled health run, DNS and port checks and
-`xray verify`. ACME certificate issuance/renewal and encrypted or off-host
+welcome banner, a relay port change and a guarded SSH port change with rollback.**
+Phase 7 had already added the installer, checksummed backups with restore, local
+administrator roles with backend authorization, a scheduled health run, DNS and
+port checks and `xray verify`. The release-gate run then exercised the relay,
+Nginx, Xray, health timer, SSH port change and a real reboot on booted Ubuntu
+22.04 and 24.04. ACME certificate issuance/renewal and encrypted or off-host
 backups are still not implemented.
 [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) classifies every
 requirement of the master specification, and
@@ -47,6 +49,13 @@ open work by ID so it cannot disappear between phases.
   was driven, so those rows stay reference-only in the compatibility matrix.
 * Each account carries a traffic quota (unlimited with `0`) and a simultaneous
   login limit enforced by PAM `maxlogins`.
+* `deizzen ssh-port status` shows the configured port, service and live socket;
+  `deizzen ssh-port set <port> --yes` backs up the active `sshd` file, validates
+  the candidate with `sshd -t`, reloads without terminating the current session,
+  reads the new SSH banner, confirms the old port closed and restores everything
+  on failure. The same action is under More Actions -> SSH SERVICE & PORT. A
+  host using `ssh.socket` is refused with instructions, because the socket unit
+  owns the port rather than `sshd_config`.
 
 **Xray proxy accounts**
 
@@ -227,36 +236,38 @@ open work by ID so it cannot disappear between phases.
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest` (840 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.22 and 3.12.16; the 797-test Phase 7 suite also passed on Ubuntu 22.04.5 (3.10.12) and 24.04.5 (3.12.3). Phase 8's relay, Nginx and banner tests ran on 3.10.22/3.12.16 |
+| Tests, lint, format, strict typing | `pytest` (861 tests), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.22 and 3.12.16; the 797-test Phase 7 suite also passed on Ubuntu 22.04.5 (3.10.12) and 24.04.3 (3.12.3). Release-gate relay, Nginx, Xray, timer and port checks ran on both booted guests, not the full suite inside them |
 | Installer | Ran end to end on official Ubuntu 22.04.5 and 24.04.5 root filesystems: preflight passed, venv built, the package installed, the launcher and config were written, schema 8 was created, `deizzen diagnose` ran, and a second `--upgrade` kept the configuration and database. The trees had no PID 1, so timers were not started |
 | Administrator roles | On those Ubuntu trees: the first owner bootstrapped the model, `login` created a `0600` session, `backup create` was refused without a session, a viewer was refused `backup:create` while account reads still worked, and the audit rows were written |
 | Backup and restore | Created, listed, verified and restored on the Ubuntu trees and in the test suite; the restore kept accounts, settings and audit history, wrote a safety archive, migrated schema 8 and reported the files it replaced |
-| Health run | `deizzen health` and the generated `deizzen-health.timer` are covered by tests and unit text; the timer itself has not fired on a booted host yet (ORB-019) |
+| Health run | `deizzen health` and the generated `deizzen-health.timer` fired automatically on booted Ubuntu 22.04.5/24.04.3, recorded a `health`/`timer`/`success` row, and fired again after reboot (ORB-019) |
 | Real Linux account lifecycle | create, renew, suspend, activate, password change, connection limit, expiry revocation (twice, second run a no-op), delete with home directory, verified with `getent`, `chage --list` and `getent shadow` on Amazon Linux 2023, and again inside a real Ubuntu 22.04.5 root filesystem |
-| Ubuntu 22.04 LTS | 22.04.5 official base image and a booted QEMU guest: the 797-test suite at the time was green on Python 3.10.12, `diagnose` reports OS/Python/database/PAM/commands `ok`, account lifecycle run, real SSH login stopped by a limit, systemd collector fired and the timers survived a real reboot |
-| Ubuntu 24.04 LTS | 24.04.5 official base image and a booted QEMU guest: the 797-test suite at the time was green on Python 3.12.3, same `diagnose` result, real SSH login stopped by a limit, systemd collector fired and the timers survived a real reboot |
-| Booted-host limits | the guests were QEMU systems with systemd PID 1, not a production VPS, and no Xray engine was installed in them; Xray unit behaviour on a booted host remains ORB-001 |
+| Ubuntu 22.04 LTS | 22.04.5 official base image and a booted QEMU guest: the suite is green on Python 3.10.12, `diagnose` reports OS/Python/database/PAM/commands `ok`, account lifecycle ran, a real SSH login was stopped by a limit, the collector/health timers fired and survived a real reboot. The release gate also ran relay, Nginx, Xray under systemd, a 22 -> 2200 SSH port change and separate 1 MiB/2 MiB VLESS transfers |
+| Ubuntu 24.04 LTS | 24.04.3 official base image and a booted QEMU guest: the suite is green on Python 3.12.3, same `diagnose` result, real SSH login stopped by a limit, timers fired and survived a real reboot. The same relay/Nginx/Xray/port/reboot matrix passed |
+| Booted-host limits | the guests were disposable QEMU systems with systemd PID 1, not a production VPS. They had real `sshd`, Nginx and Xray, but no NIC, external firewall, public DNS or third-party client |
 | PAM `maxlogins` enforcement | proven with real `sshd` logins: limit 1 refused the second session (`There were too many logins for '<user>'`, exit 254), limit 2 refused the third, removal let it through - on Amazon Linux 2023, Ubuntu 22.04.5 and Ubuntu 24.04.5 |
-| Real Xray engine | Xray 26.11.9 on this development host: setup, config validation, backup, add/remove user through the API, inbound-user verification, and a full create/suspend/activate/renew/delete lifecycle for all three protocols |
-| Xray operational check | `deizzen xray verify` against the running engine: binary/version, `xray run -test`, managed inbounds, real listeners and the StatsService all passed; the unit row stayed `unknown` because this host has no systemd |
+| Real Xray engine | Xray 26.11.9: setup, config validation, backup, add/remove user through the API, inbound-user verification, and a full create/suspend/activate/renew/delete lifecycle for all three protocols on the development host. The release gate repeated systemd startup, 4 MiB VLESS transfers, restart continuity and a quota lock on booted Ubuntu 22.04/24.04 |
+| Xray operational check | `deizzen xray verify` against the running engine: binary/version, `xray run -test`, managed inbounds, real listeners and the StatsService all passed; the unit row was `active` on the booted guests |
 | Real proxy traffic | Xray clients through VLESS, VMess and Trojan transferred a known HTTPS page; StatsService reported each identity separately (`~5.4 KiB` down and `~0.9 KiB` up per connection) and the ledger stored exactly those deltas; a replay added nothing |
-| Xray restart | Restarted Xray 26.11.9 between samples: the first sample stored 6.2 KiB, the second 6.1 KiB, and the account grew from 6.2 to 12.3 KiB with no negative delta or replayed bytes |
+| Xray restart | Restarted Xray 26.11.9 between samples: the first sample stored 6.2 KiB, the second 6.1 KiB, and the account grew from 6.2 to 12.3 KiB with no negative delta or replayed bytes. On booted Ubuntu a 4 MiB transfer then a restart and another 4 MiB stored 8,389,192 bytes with no replay |
 | Proxy quota enforcement | Removing the VLESS client made the next VLESS connection fail; a VMess client on the same engine still connected. An established VLESS session is now closed by targeted `ss -K` when its address is unique to that identity; a shared address is skipped and reported |
-| Real HTTP Custom client | **not tested**: the relay now accepts a WebSocket upgrade and a real OpenSSH client logged in through it, but no Android HTTP Custom/HTTP Injector app was driven (ORB-007) |
+| Real HTTP Custom client | **not tested**: the relay accepts a WebSocket upgrade and a real OpenSSH client logged in through it, including through Nginx on booted Ubuntu, but no Android HTTP Custom/HTTP Injector app was driven (ORB-007) |
 | SSH-WS relay and split accounting | **verified with real software**: a real relay forwarded a real OpenSSH login to a dedicated sshd listener. One account made a 1 MiB direct transfer and a 2 MiB WebSocket transfer; the ledger stored `ssh 3201/1052065` and `ssh-ws 3237/2101793` bytes. A quota lock through the relay ended the session and refused the next login (ORB-002) |
 | Nginx and TLS | **Nginx verified; TLS deployment verified, ACME not implemented**: real Nginx accepted the site, `nginx -T` showed it included, `/` returned 404, `/orbit` returned 101, and an SSH login passed through Nginx -> relay -> sshd. A self-signed TLS run on 9443 returned 101 and passed SSH through TLS. `openssl` read dates and key match; an expired/mismatched pair is refused (ORB-014/ORB-015) |
 | Welcome banner | **verified on a real sshd**: `welcome set` wrote the marked drop-in, `sshd -t`/`-T` accepted it, the message appeared on a real SSH login, and `welcome disable` returned `banner none` (ORB-008) |
-| Automatic sampling and reboot | **verified on booted hosts**: on Ubuntu 22.04.5 (systemd 249.11) and 24.04.5 (255.4), both timers activated, the collector fired, a missed run was caught up, a missing `ss` produced a recorded failure and recovery, disable/re-enable and interval changes worked, removal kept the database, and a real reboot preserved the ledger, quota/expiry state and timers with no double counting (ORB-004, ORB-005) |
+| Automatic sampling and reboot | **verified on booted hosts**: on Ubuntu 22.04.5 (systemd 249.11) and 24.04.3 (255.4), the collector, expiry and health timers activated, the collector and health timer fired, a missed run was caught up, a missing `ss` produced a recorded failure and recovery, disable/re-enable and interval changes worked, removal kept the database, and a real reboot preserved the ledger, quota/expiry state and timers with no double counting (ORB-004, ORB-005, ORB-019) |
 | Third-party proxy clients | **not tested**: an Xray client is a real protocol client, but no Android/desktop VPN application was driven |
 | Proxy sessions and forced disconnect | **implemented and exercised on a real engine**: session counts and source addresses from the online map, targeted disconnect of one identity; shared addresses are refused. A per-account simultaneous-connection limit remains unsupported (ORB-013) |
 
 DEIZZEN has therefore proven Linux account automation, PAM limits, measured SSH
 bandwidth, a real Xray lifecycle with measured proxy bandwidth and targeted
 session termination, systemd timers and reboot recovery on booted Ubuntu
-22.04.5 and 24.04.5 guests, a real SSH-WebSocket relay with separated accounting,
-a real Nginx path/reject test, and a real SSH welcome banner. It has not proven
-Xray under a booted systemd unit, a third-party HTTP Custom/Android client, ACME
-issuance, or a booted Ubuntu Nginx health timer in this phase.
+22.04.5 and 24.04.3 guests, a real SSH-WebSocket relay with separated accounting,
+a real Nginx front end with a live reload, Xray under systemd with restart
+continuity and quota suspension, a guarded SSH port change, and a real SSH
+welcome banner. It has not proven a third-party HTTP Custom/Android client, ACME
+issuance, encrypted/off-host backups, or reconstruction of Linux users after a
+disaster.
 Test one real client before handing accounts to customers;
 `docs/CLIENT_COMPATIBILITY.md` states exactly which format is verified and which
 is not, and `docs/VERIFICATION.md` records the commands used and how to repeat

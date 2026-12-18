@@ -94,6 +94,8 @@ installer, these are explicit administrator actions:
 sudo deizzen relay install       # optional SSH-WebSocket unit
 sudo deizzen nginx apply         # optional Nginx front end, requires nginx
 sudo deizzen welcome set --text "..."   # optional SSH login banner
+sudo deizzen ssh-port status     # inspect the SSH listener
+sudo deizzen ssh-port set 2200 --yes    # guarded port change; open 2200 first
 ```
 
 `deizzen relay install` writes and starts `deizzen-ssh-ws.service`; it does not
@@ -102,5 +104,26 @@ bound to loopback. `deizzen nginx apply` validates the generated site with
 `nginx -t` and `nginx -T` before reloading and never edits another site.
 `deizzen welcome set` validates the banner with `sshd -t` and `sshd -T`. None of
 these commands installs a package or obtains a certificate; use the distribution
-package manager and an ACME client for that. The remaining open work is tracked
-in [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md).
+package manager and an ACME client for that.
+
+`deizzen ssh-port set <port> --yes` keeps a timestamped backup of the active
+`sshd` file, validates the candidate with `sshd -t`, reloads the running unit
+without terminating existing sessions, reads the new SSH banner and refuses to
+leave the old port open. A failure restores the previous file and reloads it.
+Open the new port in the firewall/NAT **before** running the command and keep a
+second administrative session open; DEIZZEN can prove the local listener, not the
+provider firewall. Ubuntu 24.04 may enable `ssh.socket` instead of
+`ssh.service`; socket activation owns the port independently of `sshd_config`, so
+DEIZZEN refuses it with instructions. Disable the socket and enable the service
+first if you want the guarded change:
+
+```bash
+sudo systemctl disable --now ssh.socket
+sudo systemctl enable --now ssh.service
+```
+
+The release-gate run installed and exercised relay, Nginx, Xray, the health timer,
+the SSH port change and a real reboot on booted Ubuntu 22.04.5 and 24.04.3. A
+third-party HTTP Custom client, ACME issuance/renewal, encrypted/off-host backups
+and a clean-host disaster restore remain outstanding; see
+[`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md).

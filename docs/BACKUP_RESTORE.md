@@ -60,23 +60,42 @@ limits, home directories, running Xray clients or proxy credentials already on
 the host. It reports active SSH accounts whose Linux user is missing, but it
 cannot restore a password because DEIZZEN never stores one. Restoring an older
 database can therefore leave host accounts that the database no longer knows
-about. Compare `getent passwd`, the account list and `deizzen diagnose` after a
-restore, and reconcile deliberately. A restore is a data recovery operation, not
-an OS snapshot. A clean-host disaster rehearsal has not been performed.
+about. After a restore, restart the Xray unit if the archived configuration was
+replaced, run `deizzen xray verify`, compare `getent passwd`, the account list
+and `deizzen diagnose`, and reconcile deliberately. A restore is a data recovery
+operation, not an OS snapshot. A clean-host disaster rehearsal that recreates
+Linux users and Xray clients has not been performed; that remains ORB-011.
 
 ## Encryption and off-host copy
 
-The Phase 8 investigation considered three options: shelling out to `gpg`, using
-`openssl enc`, or adding a Python cryptography dependency. None was adopted in
-this change. `gpg` is not guaranteed on a minimal Ubuntu image, `openssl enc` is
-easy to misuse as an unauthenticated stream, and a new dependency would need a
-packaging and key-management decision. The recommended host policy is to encrypt
-the archive with `gpg --symmetric --cipher-algo AES256` (or `age`) before copying
-it to another machine, store the passphrase outside the VPS, and keep the
-backup directory `0700`. An encrypted archive must be decrypted to a temporary
-file before `deizzen backup verify`; DEIZZEN does not read an encrypted archive
-directly. No off-host destination is configured, so a backup on the same disk
+The release-gate investigation considered three options: shelling out to `gpg`,
+using `openssl enc`, or adding a Python cryptography dependency. None was adopted
+in this change. `gpg` is not guaranteed on a minimal Ubuntu image, `openssl enc`
+is easy to misuse as an unauthenticated stream, and a new dependency would need
+a packaging and key-management decision.
+
+The supported host policy is to encrypt the archive before it leaves the VPS:
+
+```bash
+# On the VPS: a passphrase-protected copy for off-host storage.
+gpg --symmetric --cipher-algo AES256 --output deizzen-backup.tar.gz.gpg \
+    /var/lib/deizzen/backups/deizzen-<timestamp>.tar.gz
+
+# Copy the .gpg and .sha256 files to another machine, then verify there.
+gpg --decrypt deizzen-backup.tar.gz.gpg > /tmp/deizzen-backup.tar.gz
+deizzen backup verify /tmp/deizzen-backup.tar.gz
+shred -u /tmp/deizzen-backup.tar.gz
+```
+
+`age` or an encrypted filesystem are equivalent alternatives. Keep the
+passphrase outside the VPS, keep the backup directory `0700`, and do not put the
+decrypted archive in a world-readable directory. DEIZZEN does not read an
+encrypted archive directly: decrypt it to a temporary file first, verify it, and
+remove it. No off-host destination is configured, so a backup on the same disk
 still does not survive a lost VPS.
+
+The release gate did not add an in-product encryption format, an automatic
+off-host copy, or a clean-host disaster rehearsal. Those remain ORB-011.
 
 ## Known limits
 

@@ -241,10 +241,17 @@ def _quote(value: str) -> str:
 
 
 def relay_python(executable: str | None = None) -> str:
-    """Interpreter for the unit: the venv Python that is running this code."""
+    """Interpreter for the unit: the venv Python that is running this code.
+
+    ``Path.resolve()`` must not be used here. A virtual environment's
+    ``bin/python`` is normally a symlink to the distribution interpreter, and
+    following it loses the venv's site-packages, so the service starts with
+    ``ModuleNotFoundError: deizzen``. ``sys.executable`` already names the venv
+    path; keep it.
+    """
     if executable:
         return executable
-    return str(Path(sys.executable).resolve())
+    return str(Path(sys.executable))
 
 
 class RelayManager:

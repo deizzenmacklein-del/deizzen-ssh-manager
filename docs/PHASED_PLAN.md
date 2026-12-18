@@ -87,7 +87,7 @@ view by phase.
 | ORB-006 | Xray managed configuration, staged activation and Trojan/VLESS/VMess accounts | 4 (implemented, Ubuntu/client recheck in 7) |
 | ORB-001 | Proxy per-account bandwidth accounting and quota enforcement | 4 (implemented, Ubuntu/client recheck in 7) |
 | ORB-007 | SSH-over-WebSocket relay and real-client payload verification | 4, implemented in 8; third-party client open |
-| ORB-014 | Nginx integration and safe reload | 4, implemented and exercised with real Nginx; live reload open |
+| ORB-014 | Nginx integration and safe reload | 4, implemented and verified on booted Ubuntu 22.04/24.04, including a real reload and reboot |
 | ORB-015 | TLS certificate lifecycle | 4, inspection/deployment implemented; ACME open |
 | ORB-002 | SSH-WS separate accounting | 5, implemented and verified through the Phase 8 relay |
 | ORB-003 | Exact quota cutoff investigation and measurement | 5, measured; still partial |
@@ -99,10 +99,10 @@ view by phase.
 | ORB-010 | Installer, OS preflight, dependency checks and the domain prompt | 6 |
 | ORB-011 | Backup and restore | 6 |
 | ORB-012 | Administrator authentication and permissions | 6 |
-| ORB-016 | Port conflict detection and safe port changes | 6, relay port change implemented; SSH port change open |
+| ORB-016 | Port conflict detection and safe port changes | 6, relay and SSH port changes implemented and verified on booted Ubuntu |
 | ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | 6, blocked on definition |
 | ORB-018 | Update management | 6 |
-| ORB-019 | Scheduled expiry and health runs | 6, expiry timer implemented; health run open |
+| ORB-019 | Scheduled expiry and health runs | 6, health timer fired on booted Ubuntu and recovered after reboot |
 
 The duplicate relay row and stale phase numbers from the previous version are
 gone; every open row above has an ID.
@@ -257,7 +257,8 @@ survived real reboots with the ledger, quota/expiry state and timer state intact
 Still open after Phase 6: the installer (ORB-010), backup/restore (ORB-011),
 administrator authentication (ORB-012), DNS verification (ORB-009), a scheduled
 health run (ORB-019), safe port changes (ORB-016), updates (ORB-018) and the
-optional integrations (ORB-017). Phase 7 implemented most of these; the register
+optional integrations (ORB-017). Phase 7 implemented most of these; the
+release-gate run closed ORB-014, ORB-016 and ORB-019, and the register
 holds the current status.
 
 Exit criteria: automatic sampling runs on a timer and catches up a missed run
@@ -285,12 +286,13 @@ samples (6.2 KiB then 6.1 KiB, total 12.3 KiB, no negative/replayed bytes); a
 1 KiB quota removed the live client from the engine and configuration. The
 797-test suite, `ruff`, `mypy --strict` pass on Python 3.10 and 3.12.
 
-Still open: the health timer has not fired on a booted host (ORB-019); Xray
-under a booted systemd unit and a third-party client remain ORB-001/ORB-006;
-backup encryption/off-host copy and a clean-host disaster restore limit ORB-011;
-safe port changes (ORB-016), a real version-to-version update/rollback (ORB-018),
-welcome messages (ORB-008), the SSH-WebSocket relay (ORB-007), Nginx (ORB-014)
-and TLS (ORB-015) are not implemented.
+Still open at the end of Phase 7: the health timer had not fired on a booted
+host (ORB-019); Xray under a booted systemd unit and a third-party client
+remained ORB-001/ORB-006; backup encryption/off-host copy and a clean-host
+disaster restore limited ORB-011; safe port changes (ORB-016), a real
+version-to-version update/rollback (ORB-018), welcome messages (ORB-008), the
+SSH-WebSocket relay (ORB-007), Nginx (ORB-014) and TLS (ORB-015) were not yet
+implemented. Phase 8 and the release gate later closed ORB-014/016/019.
 
 Exit criteria: every row of `REQUIREMENTS_MAP.md` and
 [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md) is either verified or
@@ -301,37 +303,34 @@ removed to make the phase look complete.
 
 | Feature | Status |
 | --- | --- |
-| Restricted SSH-WebSocket relay and systemd unit | implemented; real relay -> sshd login and split accounting verified |
+| Restricted SSH-WebSocket relay and systemd unit | implemented and verified on booted Ubuntu, including after reboot |
 | Relay status/install/restart/set-port/remove and menu | implemented; port rollback covered by code/tests |
-| Managed Nginx site with `nginx -t`/`-T`, path-only proxy and rollback | implemented; real Nginx path/404/upgrade and SSH-through-Nginx verified |
+| Managed Nginx site with `nginx -t`/`-T`, path-only proxy and rollback | implemented and verified on booted Ubuntu, including a real `systemctl reload nginx` and reboot |
 | TLS certificate dates, key match, chain and deployment checks | implemented; ACME issuance/renewal is external |
 | SSH welcome banner with preview/apply/disable/clear | implemented; real sshd login displayed it and disable restored `banner none` |
+| Safe SSH port change with backup, validation and rollback | implemented; 22 -> 2200 and an existing-session check verified |
 | Third-party HTTP Custom/Android client | not tested (ORB-007) |
-| Booted Ubuntu systemd run of the relay/Nginx/health timer | not tested in Phase 8 (ORB-014/ORB-019) |
+| Booted Ubuntu systemd run of the relay/Nginx/health timer | verified on 22.04.5 and 24.04.3 (ORB-014/ORB-019) |
 
 ## Release-readiness assessment (Phase 8)
 
 **Verdict: CONDITIONALLY READY — specific limitations remain.**
 
-The release is coherent and internally consistent: 840 tests pass on Python
-3.10.22 and 3.12.16, lint/format/strict typing are clean, the real relay and
-Nginx paths were exercised with real SSH, the banner was displayed on a real
-login, and the Phase 7 installer/backup/administrator evidence is unchanged.
+The release is coherent and internally consistent: 861 tests pass on Python
+3.10.22 and 3.12.16, lint/format/strict typing are clean, and the release-gate
+run exercised the real relay, Nginx, Xray under systemd, health timer, SSH port
+change and reboot matrix on booted Ubuntu 22.04.5 and 24.04.3. The Phase 7
+installer/backup/administrator evidence is unchanged.
 
 Conditions before a production release review:
 
-1. Run the installer, relay unit, Nginx reload and health timer on a **booted**
-   Ubuntu 22.04 and 24.04 host. Phase 8 used the development host for relay,
-   Nginx and banner checks; the earlier Ubuntu timer/reboot evidence remains
-   valid but does not cover these new units.
-2. Run `deizzen xray verify` and one proxy lifecycle on that booted host with a
-   systemd Xray unit. The real engine evidence is on the development host.
-3. Drive one real HTTP Custom/HTTP Injector client through the relay and mark
+1. Drive one real HTTP Custom/HTTP Injector client through the relay and mark
    the client matrix rows from evidence, not documentation.
-4. Decide the certificate lifecycle: keep ACME external, or implement and test
+2. Decide the certificate lifecycle: keep ACME external, or implement and test
    issuance/renewal.
-5. Decide backup confidentiality: encrypt with `gpg`/`age` outside DEIZZEN, or
-   add an in-product encryption format and key-management design.
-6. For any host where byte-exact quotas are a contractual promise, replace
+3. Decide backup confidentiality: encrypt with `gpg`/`age` outside DEIZZEN, or
+   add an in-product encryption format and key-management design; rehearse a
+   clean-host disaster restore.
+4. For any host where byte-exact quotas are a contractual promise, replace
    sample-time enforcement with a tested shaping mechanism; otherwise state the
    sample-time guarantee in the customer terms.

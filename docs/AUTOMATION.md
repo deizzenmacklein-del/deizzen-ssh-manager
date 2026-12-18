@@ -152,10 +152,12 @@ SQLite, so they survive a reboot. After boot:
   counted twice. The evidence is in [`VERIFICATION.md`](VERIFICATION.md); a dated
   re-run on 2026-12-17 repeated every step and recorded the run ids, timestamps,
   boot ids and byte totals there.
-* **Xray under a booted systemd unit is not covered by those guests.** No Xray
-  engine was installed there, so Xray sampling and recovery remain ORB-001.
-* The health timer is new in Phase 7. Its units and run rows are tested, but the
-  timer has not yet fired on a booted host; that remains ORB-019.
+* **Xray under a booted systemd unit is covered by the release-gate guests.**
+  Xray 26.11.9 ran under systemd, a real VLESS client transferred 4 MiB, a
+  restart then a second 4 MiB was counted without replay, and a 100 B quota
+  suspended the client (ORB-001/ORB-006).
+* **The health timer fired on booted Ubuntu 22.04.5 and 24.04.3**, recorded a
+  `health`/`timer`/`success` row, and fired again after reboot (ORB-019).
 * The daily expiry timer uses the host clock because systemd 249 rejects a named
   timezone in `OnCalendar`. The app's expiry boundary still uses `timezone`;
   keep the two aligned, and check the new diagnostics warning after changing

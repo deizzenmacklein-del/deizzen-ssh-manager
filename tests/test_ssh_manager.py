@@ -59,6 +59,18 @@ class TestResolvePort:
         assert reading.port == 2222
         assert reading.source.endswith("10-port.conf")
 
+    def test_relative_include_is_resolved_against_the_config_directory(
+        self, tmp_path: Path
+    ) -> None:
+        drop_in = tmp_path / "sshd_config.d"
+        drop_in.mkdir()
+        (drop_in / "10-port.conf").write_text("Port 2222\n", encoding="utf-8")
+        target = tmp_path / "sshd_config"
+        target.write_text("Include sshd_config.d/*.conf\n", encoding="utf-8")
+        reading = resolve_ssh_port(target)
+        assert reading.port == 2222
+        assert reading.source.endswith("10-port.conf")
+
     def test_missing_file_is_reported_not_guessed(self, tmp_path: Path) -> None:
         reading = resolve_ssh_port(tmp_path / "nope")
         assert reading.port is None

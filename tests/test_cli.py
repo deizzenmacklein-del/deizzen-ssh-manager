@@ -703,3 +703,11 @@ def test_scheduled_flag_is_recorded_as_a_timer_run(
         run_record = scheduler.last_run(connection, scheduler.JOB_EXPIRY, scheduler.RUN_SUCCESS)
     assert run_record is not None
     assert run_record.source == "timer"
+
+
+def test_ssh_port_set_requires_explicit_confirmation(
+    installation: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, _out, err = run(capsys, "ssh-port", "set", "2222")
+    assert code == 1
+    assert "--yes" in err

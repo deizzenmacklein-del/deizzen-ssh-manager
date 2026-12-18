@@ -279,21 +279,31 @@ This closes the "new connection is refused but the established one survives"
 gap for a unique source address. It does not promise a disconnect when the
 address is shared or when the engine does not report the client.
 
-### Quota overshoot at a controlled interval
+### Quota overshoot at controlled intervals
 
-A real SSH account with a 2 MiB quota received a 1 MiB/s transfer. A sample ran
-once per second; the sweep locked the account on the first sample that saw it at
-or above the quota. Three runs gave:
+The original 2 MiB / 1-second / ~1 MiB/s run measured about 1.008 MiB over
+quota three times (3,154,266 / 3,154,230 / 3,154,230 bytes at lock). The
+release-gate run used larger quotas so several samples happened before the lock:
 
-| Run | Used at lock | Over quota |
-| --- | --- | --- |
-| 1 | 3,154,266 B | 1,057,114 B |
-| 2 | 3,154,230 B | 1,057,078 B |
-| 3 | 3,154,230 B | 1,057,078 B |
+| Transport | Rate | Interval | Quota | Used at lock | Over quota |
+| --- | --- | --- | --- | --- | --- |
+| SSH | 1 MiB/s | 1 s | 8 MiB | 8,897,214 B | 508,606 B |
+| SSH | 1 MiB/s | 2 s | 8 MiB | 9,525,198 B | 1,136,590 B |
+| SSH | 1 MiB/s | 5 s | 8 MiB | 13,465,458 B | 5,076,850 B |
+| SSH | 4 MiB/s | 1 s | 12 MiB | 13,940,522 B | 1,357,610 B |
+| SSH | 4 MiB/s | 2 s | 12 MiB | 13,098,862 B | 515,950 B |
+| SSH-WS listener | 1 MiB/s | 1 s | 8 MiB | 8,897,214 B | 508,606 B |
 
 The host then had a non-login shell, a locked password and no session. The
-median and maximum were both about 1.008 MiB at that rate and interval; this is a
-measurement, not a guarantee for a different link or a manual sampler.
+spread shows the phase effect: the 4 MiB/s/2 s run happened to take its first
+sample closer to the quota, so its overshoot was smaller than the 1 s run. The
+largest observed overshoot was 4.84 MiB at the 5-second interval. This is a
+measurement, not a guarantee for another link or a manual sampler.
+
+A booted 24.04 Xray run with a server-side 1 MiB/s source measured 4,456,750 B
+over at 1 s and 5,046,423 B at 5 s against an 8 MiB quota. The guest's sampler
+process takes seconds under TCG, so that is a sample-time illustration, not a
+rate guarantee.
 
 ## 7. Operating it
 
@@ -333,11 +343,11 @@ targeted termination. The remaining work is tracked by ID in
 
 | ID | Item | Current state |
 | --- | --- | --- |
-| ORB-001 | Trojan, VLESS and VMess accounting | Implemented and exercised on a real Xray engine: per-user counters, restart handling, quota revocation and targeted session termination. Not verified on a booted Ubuntu host or with third-party clients; shared addresses are not disconnected |
+| ORB-001 | Trojan, VLESS and VMess accounting | Implemented and exercised on a real engine and under systemd on booted Ubuntu: per-user counters, restart handling, quota revocation and targeted session termination. A third-party client remains; shared addresses are not disconnected |
 | ORB-002 | SSH-WS separated from direct SSH | Implemented and verified end to end: a real relay forwards to the dedicated `ssh_ws_listener_port`, direct 1 MiB and WebSocket 2 MiB produced separate rows, and neither counted the public framing twice |
-| ORB-003 | Exact quota cutoff | Enforcement is at sample time, not at the byte limit. A controlled 1-second, ~1 MiB/s run measured 1,057,114 bytes of overshoot; the guarantee is still the first sample at or above the quota |
-| ORB-004 | Automatic sampling | Implemented and verified on booted Ubuntu 22.04.5/24.04.5: timer firing, `Persistent` catch-up, failure recovery, disable/re-enable, interval change and removal |
-| ORB-005 | Reboot recovery | Implemented and verified with real reboots on both booted Ubuntu releases: ledger, baselines, quota/expiry state and timers survived; no double counting |
+| ORB-003 | Exact quota cutoff | Enforcement is at sample time, not at the byte limit. Measured 0.50-4.84 MiB over on SSH at 1/2/5 s and 1/4 MiB/s; the guarantee is still the first sample at or above the quota |
+| ORB-004 | Automatic sampling | Implemented and verified on booted Ubuntu 22.04.5/24.04.3: timer firing, `Persistent` catch-up, failure recovery, disable/re-enable, interval change and removal, including Xray samples |
+| ORB-005 | Reboot recovery | Implemented and verified with real reboots on both booted Ubuntu releases: ledger, Xray counters, baselines, quota/expiry state and timers survived; no double counting |
 
 ### What the current enforcement guarantees
 
@@ -354,14 +364,13 @@ taken, so:
 
 If the collector timer is disabled, `T` is whatever the operator chooses, so
 there is no standing maximum overshoot. The timer supplies a fixed `T`, but the
-overshoot at its default 60-second interval has not yet been measured on a
-booted host. A controlled run on this development host used a
-1-second sampling loop while an SSH transfer ran at about 1 MiB/s against a
-2 MiB quota. Three runs stored 3,154,230 to 3,154,266 bytes when the lock
-happened, i.e. **1,057,078 to 1,057,114 bytes over quota** (about 1.008 MiB),
-with the kernel confirming the account then had a non-login shell, a locked
-password and no open session. That is a measurement at that rate and interval,
-not a promise for another link.
+overshoot at its default 60-second interval was not saturated. The release-gate
+measurements at 1/2/5 s and 1/4 MiB/s ranged from **0.49 to 4.84 MiB** over
+quota; the original 2 MiB / 1-second / ~1 MiB/s run measured about 1.008 MiB
+three times. Each lock was real: the host had a non-login shell, a locked
+password and no open session. These are measurements at those rates and
+intervals, not a promise for another link. At ~1 MiB/s and the 60-second default
+the worst case is about 60 MiB, so a contract must not call this byte-exact.
 
 The only general guarantee remains: the account is locked on the first sample
 that observes it at or above its quota. The lock is real - the host shell,
@@ -372,17 +381,18 @@ the documentation must not describe it as one.
 
 The collector, identity mapping, replay protection, restart handling, online
 session counts and targeted disconnect exist and were exercised against a real
-engine (see section 6). What remains is a booted Ubuntu host with Xray, a
+engine and under systemd on booted Ubuntu (see section 6). What remains is a
 third-party client check and a per-account simultaneous-connection limit (Xray
-exposes no such limit in the selected API). Sharing a source address correctly causes the
-disconnect to be refused rather than risking another account; that is ORB-013.
+exposes no such limit in the selected API). Sharing a source address correctly
+causes the disconnect to be refused rather than risking another account; that is
+ORB-013.
 
 ### What automatic sampling changes
 
 The collector timer replaces the operator cron line with a fixed, persistent
 interval (60 seconds by default). That narrows the lost tail and makes the
 `R x T` bound meaningful: at ~1 MiB/s and a 60-second interval the worst case is
-about 60 MiB, far larger than the 1-second lab run. The timer itself now fires
-on booted Ubuntu hosts (ORB-004), but the overshoot at the default interval has
-not been measured there; ORB-003 remains partial. A fixed interval does not turn
-sampling into an exact cutoff.
+about 60 MiB, far larger than the measured points. The timer itself fires on
+booted Ubuntu hosts (ORB-004), but the overshoot at the default interval was not
+saturated; ORB-003 remains partial. A fixed interval does not turn sampling into
+an exact cutoff.

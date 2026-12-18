@@ -76,6 +76,8 @@ from .commands import (
     set_admin_disabled,
     set_admin_role,
     set_connection_limit,
+    ssh_port_status_text,
+    ssh_set_port,
     suspend_proxy_account,
     suspend_ssh_account,
     tls_status_text,
@@ -268,6 +270,19 @@ def build_parser() -> argparse.ArgumentParser:
         "set-port", help="change the public SSH-WS port with rollback"
     )
     relay_port_parser.add_argument("port", type=int)
+
+    ssh_port_parser = subparsers.add_parser(
+        "ssh-port", help="inspect or change the SSH listener port safely"
+    )
+    ssh_port_subparsers = ssh_port_parser.add_subparsers(dest="action", required=True)
+    ssh_port_subparsers.add_parser("status", help="show the configured port, service and listener")
+    ssh_port_set_parser = ssh_port_subparsers.add_parser(
+        "set", help="validate, apply and verify a new SSH port with rollback"
+    )
+    ssh_port_set_parser.add_argument("port", type=int)
+    ssh_port_set_parser.add_argument(
+        "--yes", action="store_true", help="confirm the change without a prompt"
+    )
 
     welcome = subparsers.add_parser("welcome", help="manage the static SSH login banner")
     welcome_subparsers = welcome.add_subparsers(dest="action", required=True)
@@ -789,6 +804,23 @@ def _dispatch_relay(args: argparse.Namespace, context: AppContext) -> int:
     raise ValidationError(f"unknown relay action {args.action!r}")
 
 
+def _dispatch_ssh_port(args: argparse.Namespace, context: AppContext) -> int:
+    if args.action == "status":
+        print(ssh_port_status_text(context))
+        return EXIT_OK
+    if args.action == "set":
+        if not context.dry_run and not args.yes:
+            print(
+                "deizzen: changing the SSH port can interrupt access; re-run with --yes "
+                "after confirming the new port is open in the firewall.",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+        print(ssh_set_port(context, str(args.port)))
+        return EXIT_OK
+    raise ValidationError(f"unknown ssh-port action {args.action!r}")
+
+
 def _dispatch(
     parser: argparse.ArgumentParser, args: argparse.Namespace, context: AppContext
 ) -> int:
@@ -815,6 +847,8 @@ def _dispatch(
 
     if args.command == "relay":
         return _dispatch_relay(args, context)
+    if args.command == "ssh-port":
+        return _dispatch_ssh_port(args, context)
 
     if args.command == "welcome":
         return _dispatch_welcome(args, context)

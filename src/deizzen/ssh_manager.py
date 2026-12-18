@@ -14,16 +14,25 @@ a shell history file.
 
 from __future__ import annotations
 
+import fnmatch
 import glob
+import os
 import pwd
-from collections.abc import Callable, Iterable
+import shutil
+import tempfile
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
-from .errors import BackendError, VerificationError
+from . import netcheck
+from .config import Config
+from .errors import BackendError, ValidationError, VerificationError
 from .logsetup import get_logger
 from .run import Command, CommandRunner
+from .services import ServiceProbe, ServiceSpec, ServiceState
+from .timeutil import utcnow
 from .validation import validate_password, validate_username
 
 LOGIN_SHELL = "/bin/bash"
@@ -217,7 +226,7 @@ def _resolve_ssh_port(config_path: Path, depth: int) -> SshPortReading:
                 break
             if parts[0].lower() == "include" and len(parts) == 2:
                 for pattern in parts[1].split():
-                    for included in sorted(glob.glob(pattern)):
+                    for included in sorted(_include_matches(pattern, config_path)):
                         reading = _resolve_ssh_port(Path(included), depth + 1)
                         if reading.available:
                             return reading
@@ -227,6 +236,607 @@ def _resolve_ssh_port(config_path: Path, depth: int) -> SshPortReading:
         source=str(config_path),
         detail="no Port directive found; sshd falls back to its compiled-in default",
     )
+
+
+# --------------------------------------------------------------------------- #
+# Safe SSH port change
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class PortDirective:
+    """One active global ``Port`` line found in sshd's included configuration."""
+
+    path: Path
+    line_index: int
+    port: int
+    line: str
+
+
+@dataclass(frozen=True)
+class SshPortStatus:
+    """What the configuration, service and live socket say about the SSH port."""
+
+    port: int | None
+    source: str
+    service_unit: str | None
+    service_state: ServiceState
+    listening: bool
+    detail: str = ""
+
+    @property
+    def state_label(self) -> str:
+        if self.service_state is ServiceState.RUNNING and self.listening:
+            return "ACTIVE"
+        if self.service_state is ServiceState.UNKNOWN:
+            return "UNKNOWN"
+        if self.service_state is ServiceState.NOT_INSTALLED:
+            return "NOT INSTALLED"
+        if self.service_state is ServiceState.RUNNING:
+            return "LISTENER MISSING"
+        return "INACTIVE"
+
+
+@dataclass(frozen=True)
+class SshPortChange:
+    """Result of a validated port change, including its rollback copy."""
+
+    old_port: int
+    new_port: int
+    changed: tuple[Path, ...]
+    backup_dir: Path | None
+    reloaded_unit: str | None
+    banner: str | None = None
+    notes: tuple[str, ...] = ()
+    dry_run: bool = False
+
+    def summary(self) -> str:
+        lines: list[str] = []
+        if self.dry_run:
+            lines.append("DRY RUN: no sshd file was written and the service was not reloaded.")
+        lines.append(f"SSH port : {self.old_port} -> {self.new_port}")
+        for path in self.changed:
+            lines.append(f"changed  : {path}")
+        if self.backup_dir is not None:
+            lines.append(f"backup   : {self.backup_dir}")
+        if self.reloaded_unit:
+            lines.append(f"reloaded : {self.reloaded_unit}")
+        lines.append(f"banner   : {self.banner}" if self.banner else "banner   : not read")
+        lines.extend(f"note     : {note}" for note in self.notes)
+        return "\n".join(lines)
+
+
+def find_port_directives(config_path: Path) -> tuple[PortDirective, ...]:
+    """Every active global ``Port`` line, following includes like sshd does.
+
+    A ``Match`` block ends the global section of that file, exactly as it does
+    in the resolver above. Relative include patterns are resolved against the
+    including file's directory, which is how sshd treats them on Ubuntu.
+    """
+    return _find_port_directives(config_path, depth=0, seen=set())
+
+
+def _find_port_directives(
+    config_path: Path, depth: int, seen: set[Path]
+) -> tuple[PortDirective, ...]:
+    try:
+        resolved = config_path.resolve()
+    except OSError:
+        resolved = config_path
+    if resolved in seen:
+        return ()
+    seen.add(resolved)
+    try:
+        text = config_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ()
+    found: list[PortDirective] = []
+    for index, raw in enumerate(text.splitlines()):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        keyword = parts[0].lower()
+        if keyword == "match":
+            break
+        if keyword == "port" and len(parts) == 2:
+            value = parts[1].strip()
+            if value.isdigit() and 1 <= int(value) <= 65535:
+                found.append(PortDirective(config_path, index, int(value), raw))
+        if keyword == "include" and len(parts) == 2 and depth < MAX_INCLUDE_DEPTH:
+            for pattern in parts[1].split():
+                for included in sorted(_include_matches(pattern, config_path)):
+                    found.extend(_find_port_directives(Path(included), depth + 1, seen))
+    return tuple(found)
+
+
+def _include_matches(pattern: str, including: Path) -> list[str]:
+    if os.path.isabs(pattern):
+        return glob.glob(pattern)
+    return glob.glob(str(including.parent / pattern))
+
+
+def _pattern_matches(target: Path, pattern: str, including: Path) -> bool:
+    """Match an include pattern even when the target file does not exist yet."""
+    if os.path.isabs(pattern):
+        return fnmatch.fnmatchcase(str(target), pattern)
+    try:
+        relative = target.relative_to(including.parent)
+    except ValueError:
+        return False
+    return fnmatch.fnmatchcase(str(relative), pattern)
+
+
+def _has_include_for(config_path: Path, target: Path, depth: int = 0) -> bool:
+    """Whether sshd's Include lines would read ``target``."""
+    try:
+        text = config_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        keyword = parts[0].lower()
+        if keyword == "match":
+            break
+        if keyword != "include" or len(parts) != 2 or depth >= MAX_INCLUDE_DEPTH:
+            continue
+        for pattern in parts[1].split():
+            if _pattern_matches(target, pattern, config_path):
+                return True
+            for candidate in _include_matches(pattern, config_path):
+                path = Path(candidate)
+                if path.resolve() == target.resolve():
+                    return True
+                if path.is_file() and _has_include_for(path, target, depth + 1):
+                    return True
+    return False
+
+
+def _atomic_write(path: Path, text: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        dir=str(path.parent), prefix=".deizzen-sshd-", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    except Exception:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+class SshdPortManager:
+    """Change one SSH listener port with validation, backup and rollback.
+
+    The live daemon is never restarted. The candidate file is written, checked
+    with ``sshd -t`` and only then reloaded. If the reload or the post-reload
+    listener check fails, the previous files are put back and the service is
+    reloaded again. An existing administrative session is not terminated by a
+    reload, which is why this is safer than restarting sshd.
+    """
+
+    def __init__(
+        self,
+        config: Config,
+        runner: CommandRunner,
+        *,
+        dry_run: bool = False,
+        probe: ServiceProbe | None = None,
+        listen_ports: Callable[[], Mapping[int, str]] | None = None,
+        banner: Callable[[int], str | None] | None = None,
+        binary: str | None = None,
+        clock: Callable[[], datetime] = utcnow,
+        timeout: float = 5.0,
+    ) -> None:
+        self.config = config
+        self.runner = runner
+        self.dry_run = dry_run
+        self._probe = probe or ServiceProbe(runner)
+        self._listen_ports = listen_ports or netcheck.listening_ports
+        self._banner = banner or netcheck.ssh_banner
+        self._binary = binary
+        self.clock = clock
+        self.timeout = timeout
+
+    @property
+    def config_path(self) -> Path:
+        return self.config.paths.sshd_config
+
+    def _sshd(self) -> str:
+        if self._binary:
+            return self._binary
+        found = shutil.which("sshd")
+        if found:
+            return found
+        for candidate in ("/usr/sbin/sshd", "/usr/local/sbin/sshd"):
+            if Path(candidate).is_file():
+                return candidate
+        raise BackendError(
+            "the sshd binary was not found; install the OpenSSH server or put sshd on PATH"
+        )
+
+    def _service(self) -> tuple[str | None, ServiceState, str]:
+        statuses = [
+            self._probe.status(ServiceSpec(unit, "OpenSSH server")) for unit in ("ssh", "sshd")
+        ]
+        for status in statuses:
+            if status.state is ServiceState.RUNNING:
+                return status.unit, status.state, status.detail
+        for status in statuses:
+            if status.state not in (ServiceState.NOT_INSTALLED, ServiceState.NOT_CONFIGURED):
+                return None, status.state, status.detail
+        return None, ServiceState.NOT_INSTALLED, "no ssh or sshd unit was found"
+
+    def _socket_activation(self) -> ServiceState:
+        return self._probe.status(ServiceSpec("ssh.socket", "OpenSSH socket")).state
+
+    def status(self) -> SshPortStatus:
+        reading = resolve_ssh_port(self.config_path)
+        unit, state, detail = self._service()
+        if self._socket_activation() is ServiceState.RUNNING and state is not ServiceState.RUNNING:
+            detail = (
+                "ssh.socket is active; this host uses socket activation, so the "
+                "sshd_config Port directive is not the listening socket"
+            )
+        listening = False
+        if reading.port is not None:
+            try:
+                listening = reading.port in self._listen_ports()
+            except OSError as exc:  # pragma: no cover - /proc is always present
+                detail = f"{detail}; cannot read listeners: {exc}".strip("; ")
+        messages = [message for message in (detail, reading.detail) if message]
+        return SshPortStatus(
+            port=reading.port,
+            source=reading.source,
+            service_unit=unit,
+            service_state=state,
+            listening=listening,
+            detail="; ".join(dict.fromkeys(messages)),
+        )
+
+    def change(self, value: str | int) -> SshPortChange:
+        port = _parse_port(value)
+        if self._socket_activation() is ServiceState.RUNNING:
+            raise ValidationError(
+                "this host uses OpenSSH socket activation (ssh.socket), which owns the "
+                "listening port independently of sshd_config. Disable it first with "
+                "'systemctl disable --now ssh.socket' and enable ssh.service, or change "
+                "the socket unit manually; DEIZZEN will not edit it silently."
+            )
+        if self.config.ssh_ws_listener_port == port:
+            raise ValidationError(
+                f"port {port} is the dedicated SSH-WebSocket listener; changing SSH to it "
+                "would destroy the transport split"
+            )
+        for label, other in (
+            ("SSH-WS public", self.config.ssh_ws_port),
+            ("SSH-WS relay", self.config.ssh_ws_relay_port),
+            ("Trojan", self.config.xray_trojan_port),
+            ("VLESS", self.config.xray_vless_port),
+            ("VMess", self.config.xray_vmess_port),
+        ):
+            if other == port:
+                raise ValidationError(f"port {port} is already assigned to {label}")
+        status = self.status()
+        old_port = status.port
+        if old_port is None:
+            old_port = self._effective_port()
+        if old_port == port:
+            return SshPortChange(
+                old_port,
+                port,
+                changed=(),
+                backup_dir=None,
+                reloaded_unit=status.service_unit,
+                notes=(f"sshd already listens on port {port}; nothing changed",),
+            )
+        listening = self._listen_ports()
+        if port in listening:
+            raise ValidationError(
+                f"port {port} is already listening ({listening[port]}); stop that service "
+                "or choose another port"
+            )
+        unit = status.service_unit
+        if unit is None:
+            raise ValidationError(
+                "sshd is not running under a systemd unit, so DEIZZEN cannot reload it "
+                "safely; start the OpenSSH service first"
+            )
+        directives = find_port_directives(self.config_path)
+        if len(directives) > 1:
+            raise ValidationError(
+                "sshd_config contains more than one active Port directive; edit it to one "
+                "port first. Multiple listeners cannot be changed safely in one step."
+            )
+        drop_in = self.config_path.parent / "sshd_config.d" / "99-deizzen-port.conf"
+        previous: dict[Path, tuple[str, int] | None] = {}
+        changed: tuple[Path, ...]
+        if directives:
+            directive = directives[0]
+            target = directive.path
+            saved_target = _read_with_mode(target)
+            if saved_target is None:
+                raise BackendError(f"cannot read {target}: the file disappeared")
+            previous[target] = saved_target
+            lines = saved_target[0].splitlines(keepends=True)
+            original = lines[directive.line_index]
+            lines[directive.line_index] = _replace_port_line(original, port)
+            candidate = "".join(lines)
+            changed = (target,)
+        elif _has_include_for(self.config_path, drop_in):
+            target = drop_in
+            previous[target] = _read_with_mode(target)
+            candidate = (
+                f"# Managed by DEIZZEN ORBIT. Change it with 'deizzen ssh-port set'.\nPort {port}\n"
+            )
+            changed = (target,)
+        else:
+            target = self.config_path
+            saved_target = _read_with_mode(target)
+            if saved_target is None:
+                raise BackendError(f"cannot read {target}: the file disappeared")
+            previous[target] = saved_target
+            current = saved_target[0]
+            block = (
+                "# BEGIN DEIZZEN ORBIT managed SSH port\n"
+                + f"Port {port}\n"
+                + "# END DEIZZEN ORBIT managed SSH port\n"
+            )
+            lines = current.splitlines(keepends=True)
+            match_index = _first_active_match_line(lines)
+            if match_index is None:
+                separator = "" if current.endswith("\n") else "\n"
+                candidate = current + separator + block
+            else:
+                prefix = "".join(lines[:match_index])
+                if prefix and not prefix.endswith("\n"):
+                    prefix += "\n"
+                candidate = prefix + block + "".join(lines[match_index:])
+            changed = (target,)
+        if self.dry_run:
+            return SshPortChange(
+                old_port,
+                port,
+                changed=changed,
+                backup_dir=None,
+                reloaded_unit=unit,
+                notes=(
+                    f"would write {target.name}, run 'sshd -t', reload {unit}, "
+                    f"verify {port} and restore the previous file on failure",
+                ),
+                dry_run=True,
+            )
+        backup_dir = self._backup(previous)
+        reloaded = False
+        try:
+            saved_target = previous.get(target)
+            mode = saved_target[1] if saved_target is not None else 0o644
+            _atomic_write(target, candidate, mode)
+            self._validate()
+            self._reload(unit)
+            reloaded = True
+            self._verify_listener(port, old_port)
+        except Exception as exc:
+            self._restore(previous)
+            if reloaded:
+                try:
+                    self._reload(unit)
+                except BackendError as rollback_error:
+                    raise BackendError(
+                        f"port change failed ({exc}); the previous configuration was restored "
+                        f"but reloading {unit} also failed: {rollback_error}"
+                    ) from exc
+            if isinstance(exc, (ValidationError, BackendError)):
+                raise
+            raise BackendError(f"SSH port change failed and was rolled back: {exc}") from exc
+        banner = self._read_banner(port)
+        notes: list[str] = [
+            "existing SSH sessions are not terminated by a reload",
+            "open the new port in the firewall/NAT before closing the old one; "
+            "DEIZZEN cannot verify an external firewall",
+        ]
+        if banner is None:
+            notes.append(
+                "the new port is listening but an SSH banner was not readable from "
+                "loopback; check ListenAddress and the firewall"
+            )
+        return SshPortChange(
+            old_port,
+            port,
+            changed=changed,
+            backup_dir=backup_dir,
+            reloaded_unit=unit,
+            banner=banner,
+            notes=tuple(notes),
+        )
+
+    def _effective_port(self) -> int:
+        result = self.runner.run(
+            Command.of(
+                self._sshd(),
+                "-T",
+                "-f",
+                str(self.config_path),
+                description="read the effective SSH port",
+                env={"LC_ALL": "C"},
+            )
+        )
+        if not result.ok:
+            raise BackendError(
+                "cannot determine the effective SSH port: " + (result.output() or "sshd -T failed")
+            )
+        ports: list[int] = []
+        for raw in result.stdout.splitlines():
+            fields = raw.split()
+            if len(fields) == 2 and fields[0].lower() == "port" and fields[1].isdigit():
+                value = int(fields[1])
+                if value not in ports:
+                    ports.append(value)
+        if not ports:
+            raise BackendError("sshd -T did not report an effective port")
+        if len(ports) > 1:
+            raise BackendError(
+                "sshd reports more than one effective port ("
+                + ", ".join(str(item) for item in ports)
+                + "); change them manually"
+            )
+        return ports[0]
+
+    def _validate(self) -> None:
+        result = self.runner.run(
+            Command.of(
+                self._sshd(),
+                "-t",
+                "-f",
+                str(self.config_path),
+                description="validate the SSH configuration",
+                env={"LC_ALL": "C"},
+            )
+        )
+        if not result.ok:
+            raise BackendError(
+                "sshd rejected the candidate configuration: "
+                + (result.output() or "sshd -t failed")
+            )
+
+    def _reload(self, unit: str) -> None:
+        result = self.runner.run(
+            Command.of(
+                "systemctl",
+                "reload",
+                unit,
+                description=f"reload {unit}",
+                env={"LC_ALL": "C"},
+            )
+        )
+        if not result.ok:
+            raise BackendError(
+                f"systemctl reload {unit} failed: "
+                + (result.output() or "the service did not reload")
+            )
+
+    def _verify_listener(self, port: int, old_port: int) -> None:
+        deadline = time.monotonic() + self.timeout
+        while True:
+            ports = self._listen_ports()
+            if port in ports and (old_port == port or old_port not in ports):
+                return
+            if time.monotonic() >= deadline:
+                if port not in ports:
+                    raise BackendError(
+                        f"sshd reloaded but no listener appeared on port {port}; the "
+                        "previous configuration will be restored"
+                    )
+                raise BackendError(
+                    f"port {port} is listening but the old port {old_port} is still open; "
+                    "the reload did not take effect and the previous configuration will "
+                    "be restored"
+                )
+            time.sleep(0.25)
+
+    def _read_banner(self, port: int) -> str | None:
+        deadline = time.monotonic() + min(self.timeout, 3.0)
+        while True:
+            try:
+                banner = self._banner(port)
+            except OSError:
+                banner = None
+            if banner:
+                return banner
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.25)
+
+    def _backup(self, previous: Mapping[Path, tuple[str, int] | None]) -> Path:
+        stamp = self.clock().strftime("%Y%m%dT%H%M%SZ")
+        root = self.config.paths.state_dir / "backups" / f"sshd-port-{stamp}"
+        counter = 1
+        while root.exists():
+            counter += 1
+            root = self.config.paths.state_dir / "backups" / f"sshd-port-{stamp}-{counter}"
+        try:
+            root.mkdir(parents=True, mode=0o700)
+            manifest: list[str] = []
+            for index, path in enumerate(sorted(previous, key=str), start=1):
+                if not path.is_file():
+                    continue
+                destination = root / f"{index:02d}-{path.name}"
+                shutil.copy2(path, destination)
+                os.chmod(destination, 0o600)
+                manifest.append(f"{path} -> {destination.name}")
+            (root / "manifest.txt").write_text(
+                "SSH port change backup\n" + "\n".join(manifest) + "\n", encoding="utf-8"
+            )
+            os.chmod(root / "manifest.txt", 0o600)
+        except OSError as exc:
+            shutil.rmtree(root, ignore_errors=True)
+            raise BackendError(f"cannot write the SSH port backup in {root}: {exc}") from exc
+        return root
+
+    def _restore(self, previous: Mapping[Path, tuple[str, int] | None]) -> None:
+        for path, saved in previous.items():
+            try:
+                if saved is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    _atomic_write(path, saved[0], saved[1])
+            except OSError as exc:  # pragma: no cover - rollback is best effort
+                log.error("cannot restore %s: %s", path, exc)
+
+
+def _first_active_match_line(lines: Sequence[str]) -> int | None:
+    """Index of the first active ``Match`` line, before which global settings belong."""
+    for index, raw in enumerate(lines):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.split(None, 1)[0].lower() == "match":
+            return index
+    return None
+
+
+def _parse_port(value: str | int) -> int:
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("the SSH port must be a number between 1 and 65535") from exc
+    if not 1 <= port <= 65535:
+        raise ValidationError("the SSH port must be between 1 and 65535")
+    return port
+
+
+def _read_with_mode(path: Path) -> tuple[str, int] | None:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except UnicodeDecodeError as exc:
+        raise BackendError(f"cannot read {path}: it is not valid UTF-8: {exc}") from exc
+    except OSError as exc:
+        raise BackendError(f"cannot read {path}: {exc}") from exc
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError:
+        mode = 0o644
+    return text, mode
+
+
+def _replace_port_line(line: str, port: int) -> str:
+    ending = ""
+    body = line
+    if body.endswith("\r\n"):
+        body, ending = body[:-2], "\r\n"
+    elif body.endswith("\n"):
+        body, ending = body[:-1], "\n"
+    code, separator, comment = body.partition("#")
+    indentation = code[: len(code) - len(code.lstrip())]
+    trailing = f"  #{comment}" if separator else ""
+    return f"{indentation}Port {port}{trailing}{ending}"
 
 
 # --------------------------------------------------------------------------- #

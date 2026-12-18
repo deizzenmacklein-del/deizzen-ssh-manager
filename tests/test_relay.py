@@ -418,3 +418,17 @@ def test_set_port_dry_run_reports_without_touching_the_config(
     text = commands.relay_set_port(context, str(free_port()))
     assert "DRY RUN" in text
     assert configured.paths.config_file.read_text(encoding="utf-8").startswith("ssh_ws_port: 8080")
+
+
+def test_relay_python_does_not_follow_the_venv_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "python3.12"
+    base.write_text("", encoding="utf-8")
+    venv = tmp_path / "venv" / "bin" / "python"
+    venv.parent.mkdir(parents=True)
+    venv.symlink_to(base)
+    import sys
+
+    monkeypatch.setattr(sys, "executable", str(venv))
+    assert relay.relay_python() == str(venv)

@@ -92,7 +92,7 @@ result instead of a guessed value:
 | `accounts.py` | Repositories for accounts, usage counters and the SSH account mapping |
 | `audit.py` | Operation tracking and the audit trail |
 | `run.py` | Command objects, real runner, dry-run and recording runners |
-| `ssh_manager.py` | sshd port detection, the Linux account backend, session processes |
+| `ssh_manager.py` | sshd port detection/change with backup and rollback, the Linux account backend, session processes |
 | `provisioning.py` | Create, renew, suspend, activate, expire, delete, set login limit for SSH |
 | `proxy_provisioning.py` | The same lifecycle for Xray clients, with config/engine rollback |
 | `xray.py` | Engine discovery, config staging/validation/backup, API users and statistics, credential store |
@@ -421,11 +421,11 @@ the build.
 | --- | --- |
 | Real Linux account lifecycle | Amazon Linux 2023 and a real Ubuntu 22.04.5 root filesystem, verified with `getent`, `chage --list`, `getent shadow` and a real SSH login |
 | Login-limit file and PAM-chain check | both Ubuntu releases plus the development machine, with real `sshd` logins; see "Login limits" above |
-| Ubuntu 22.04 / 24.04 | official Ubuntu base images (22.04.5, 24.04.5): full test suite on their own Python (797 tests at the time; 840 now), `deizzen diagnose`, account lifecycle and PAM enforcement. Booted QEMU guests with systemd PID 1 also ran the collector timer and expiry oneshot, `Persistent` catch-up, a recorded failure and recovery, disable/re-enable/interval/removal, and a real reboot that preserved the SSH ledger, quota/expiry state and timers. Xray under a booted unit remains unverified |
+| Ubuntu 22.04 / 24.04 | official Ubuntu base images (22.04.5, 24.04.3): the then-current test suite (797 tests at the time; 861 now on the development host) on their own Python, `deizzen diagnose`, account lifecycle and PAM enforcement. Booted QEMU guests with systemd PID 1 also ran the collector/expiry/health timers, `Persistent` catch-up, a recorded failure and recovery, disable/re-enable/interval/removal, the relay, Nginx, Xray under systemd, a safe SSH port change, and a real reboot that preserved the SSH ledger, quota/expiry state and timers with no double count |
 | Per-account bandwidth and quota enforcement | a real Ubuntu 22.04.5 root filesystem with a real `sshd` and client: byte-exact attribution, an idempotent second sample, and a quota lock that removed the shell, locked the password, terminated the open sessions and refused the next login |
-| Xray integration | Xray 26.11.9 on the development host: validated setup for all three protocols, real clients, distinct StatsService counters, replay, engine restart, quota revocation, targeted session termination and the full lifecycle; see `docs/VERIFICATION.md` |
+| Xray integration | Xray 26.11.9 on the development host and under systemd on booted Ubuntu: validated setup, real clients, distinct StatsService counters, replay, engine restart, quota revocation, targeted session termination and the full lifecycle; see `docs/VERIFICATION.md` |
 | Client connection formats | proxy links exercised with an Xray client; the SSH-WebSocket relay exercised with a real OpenSSH client; no third-party HTTP Custom app. See `docs/CLIENT_COMPATIBILITY.md` |
-| Unit, integration and rendering tests | `pytest` (840 tests), on Python 3.10 and 3.12 |
+| Unit, integration and rendering tests | `pytest` (861 tests), on Python 3.10 and 3.12 |
 | Lint, format, strict typing | `ruff check`, `ruff format --check`, `mypy` |
 
 ## Adding another protocol

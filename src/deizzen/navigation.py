@@ -132,6 +132,19 @@ MORE_ACTIONS_MENU: tuple[MenuOption, ...] = (
         "more.nginx",
         "Managed reverse proxy and certificate state",
     ),
+    MenuOption(
+        "14",
+        "SSH SERVICE & PORT",
+        "more.sshport",
+        "Inspect or safely change the SSH listener port",
+    ),
+    BACK,
+)
+
+#: A port change is a guarded operation: validate, reload, verify and roll back.
+SSH_PORT_MENU: tuple[MenuOption, ...] = (
+    MenuOption("1", "SSH LISTENER STATUS", "sshport.status", "Configured port and live socket"),
+    MenuOption("2", "CHANGE SSH PORT", "sshport.set", "Backup, validate, reload and verify"),
     BACK,
 )
 

@@ -57,7 +57,14 @@ from .receipt import (
 from .run import Command, CommandRunner, SubprocessRunner
 from .services import ServiceProbe, ServiceSpec, ServiceState
 from .sessions import SessionReading, read_sessions
-from .ssh_manager import PROC_ROOT, LookupFn, passwd_lookup, read_session_process, resolve_ssh_port
+from .ssh_manager import (
+    PROC_ROOT,
+    LookupFn,
+    SshdPortManager,
+    passwd_lookup,
+    read_session_process,
+    resolve_ssh_port,
+)
 from .system_monitor import (
     SystemSnapshot,
     collect_snapshot,
@@ -2261,6 +2268,65 @@ def relay_remove(context: AppContext) -> str:
                 detail="unit stopped and removed; accounts and usage records were kept",
                 when=context.now,
             )
+    return change.summary()
+
+
+def ssh_port_manager(context: AppContext) -> SshdPortManager:
+    return SshdPortManager(context.config, context.runner, dry_run=context.dry_run)
+
+
+def ssh_port_status_text(context: AppContext) -> str:
+    status = ssh_port_manager(context).status()
+    lines = ["SSH LISTENER"]
+    lines.append(f"Port       : {status.port if status.port is not None else 'not detected'}")
+    lines.append(f"Source     : {status.source}")
+    lines.append(f"Service    : {status.service_unit or 'not found'}")
+    lines.append(f"State      : {status.state_label}")
+    if status.detail:
+        lines.append(f"Detail     : {status.detail}")
+    lines.append("")
+    lines.append(
+        "Change it with 'deizzen ssh-port set <port>' or More Actions -> SSH SERVICE & PORT. "
+        "The current SSH session is not terminated by the reload."
+    )
+    return "\n".join(lines)
+
+
+def ssh_set_port(context: AppContext, value: str) -> str:
+    """Change the SSH listener with validation, backup and automatic rollback."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    manager = ssh_port_manager(context)
+    change = manager.change(value)
+    if context.dry_run or change.old_port == change.new_port:
+        return change.summary()
+    if context.config.ssh_port is not None:
+        try:
+            write_setting(context.config, "ssh_port", change.new_port)
+        except Exception as exc:
+            # Do not leave receipts pointing at a port sshd no longer uses. The
+            # manager can still reach the old port because the new one just
+            # started, so put the daemon back before reporting the write error.
+            with contextlib.suppress(Exception):
+                manager.change(change.old_port)
+            raise DeizzenError(
+                f"the SSH port was changed but deizzen.yaml could not be updated ({exc}); "
+                "the previous port was restored"
+            ) from exc
+        context.config = Config.load(context.config.paths.config_file)
+    with context.database.session() as connection:
+        backup = str(change.backup_dir) if change.backup_dir else "none"
+        AuditLog(connection, context.config.environment).record(
+            actor=context.actor,
+            action="ssh.set_port",
+            target=str(change.new_port),
+            outcome="success",
+            detail=(
+                f"SSH port changed from {change.old_port} to {change.new_port}; "
+                f"backup={backup}; reloaded={change.reloaded_unit or 'none'}"
+            ),
+            when=context.now,
+        )
     return change.summary()
 
 

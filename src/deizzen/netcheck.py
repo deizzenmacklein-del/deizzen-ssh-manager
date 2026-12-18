@@ -122,3 +122,27 @@ def check_ports(
 
 def conflicts(checks: Iterable[PortCheck]) -> tuple[PortCheck, ...]:
     return tuple(check for check in checks if check.in_use)
+
+
+def ssh_banner(
+    port: int,
+    hosts: Iterable[str] = ("127.0.0.1", "::1"),
+    timeout: float = 1.0,
+) -> str | None:
+    """Read the SSH identification banner from one local listener.
+
+    A listening TCP port is not proof that sshd is behind it. This helper opens a
+    short-lived connection, reads the first line and returns it only when it
+    starts with the SSH protocol marker. It never authenticates and never sends
+    data, so it cannot change host state.
+    """
+    for host in hosts:
+        try:
+            with socket.create_connection((host, port), timeout=timeout) as connection:
+                connection.settimeout(timeout)
+                data = connection.recv(255)
+        except OSError:
+            continue
+        if data.startswith(b"SSH-"):
+            return data.decode("ascii", errors="replace").strip()
+    return None

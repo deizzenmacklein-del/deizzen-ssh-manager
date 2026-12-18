@@ -20,7 +20,7 @@ row names the check that was run.
 
 | Item | Fact |
 | --- | --- |
-| Machine used for real-host testing | **Amazon Linux 2023** (kernel 6.18), real **Ubuntu 22.04.5** / **24.04.5** root filesystems from the official Ubuntu base images, and booted QEMU guests of both Ubuntu releases with systemd as PID 1 |
+| Machine used for real-host testing | **Amazon Linux 2023** (kernel 6.18), real **Ubuntu 22.04.5** / **24.04.3** root filesystems from the official Ubuntu base images, and booted QEMU guests of both Ubuntu releases with systemd as PID 1. The release-gate guests ran real relay, Nginx, sshd and Xray 26.11.9 |
 | Interpreter | Python 3.10.12 (Ubuntu 22.04.5) and 3.12.3 (Ubuntu 24.04.5); both were used for the whole test suite, the lint/type checks and the real-host runs |
 | Real host, exercised with root | `useradd`, `chpasswd`, `chage`, `usermod`, `userdel` through DEIZZEN: create, renew, suspend, activate, password change, connection-limit write/remove, expiry revocation, delete |
 | Login limit enforcement | Real `sshd` + `pam_limits` on all three hosts: limit 1 refused the second login (`There were too many logins for '<user>'`, exit 254), limit 2 refused the third, removal let it through. A host without `/run/utmp` enforces nothing, so DEIZZEN refuses to store a limit there |
@@ -29,11 +29,11 @@ row names the check that was run.
 | Quota enforcement | Same host: quota 1 MiB, sample -> `1 suspended`; shell `/usr/sbin/nologin`, password locked, both open sessions terminated, next login refused (`Permission denied`, exit 5); raising the quota plus `activate` restored login |
 | Real host, verified independently | `getent passwd`, `getent shadow`, `chage --list` after every step; `/home/<user>` gone after delete |
 | Simulated | systemd unit states and the simulated host used by the test suite when a real host is not needed |
-| Booted QEMU guests | Ubuntu 22.04.5 and 24.04.5 ran systemd as PID 1: timers fired, a missed run was caught up, a failure was recorded, disable/re-enable/interval/removal worked, and both guests were rebooted with the SSH ledger, quota/expiry state and timers intact. Those guests had no Xray engine |
-| Ubuntu 22.04 / 24.04 LTS | **Tested** (22.04.5, 24.04.5 userspaces and booted QEMU guests): full 797-test suite at the time on the distro Python, `deizzen diagnose`, account lifecycle, live PAM-enforced login, real bandwidth measurement, a live quota lock, systemd timers, `Persistent` catch-up, failure recovery and real reboots |
-| Xray proxy integration | **Tested on the development host** with Xray 26.11.9: setup for all three protocols, real Xray clients, distinct StatsService counters, replay, engine restart, quota revocation and the full lifecycle. Not run on a booted Ubuntu host or with a third-party client |
+| Booted QEMU guests | Ubuntu 22.04.5 and 24.04.3 ran systemd as PID 1: timers fired, a missed run was caught up, a failure was recorded, disable/re-enable/interval/removal worked, and both guests were rebooted with the SSH ledger, quota/expiry state and timers intact. The release-gate guests also ran relay, Nginx and Xray under systemd, transferred via VLESS, suspended on quota, and survived reboot with no double count |
+| Ubuntu 22.04 / 24.04 LTS | **Tested** (22.04.5, 24.04.3 userspaces and booted QEMU guests): the 797-test suite at the time on the distro Python, `deizzen diagnose`, account lifecycle, live PAM-enforced login, real bandwidth measurement, live quota locks, systemd timers, `Persistent` catch-up, failure recovery, relay/Nginx/Xray under systemd, safe SSH port change and real reboots |
+| Xray proxy integration | **Tested** with Xray 26.11.9: setup for all three protocols, real Xray clients, distinct StatsService counters, replay, engine restart, quota revocation and the full lifecycle on the development host; systemd, 4 MiB VLESS transfers, restart continuity and quota suspension were repeated on booted Ubuntu 22.04.5/24.04.3. A third-party client was not driven |
 | Ubuntu 22.04 LTS specifically for bandwidth | **Tested**: the bandwidth and quota verification ran inside 22.04.5 with its own `iproute2` 5.15, whose `ss` output is the one the parser is tested against |
-| What is still not covered by the booted Ubuntu guests | Xray under a booted systemd unit, third-party VPN clients and the SSH-WebSocket relay; the timer and reboot checks ran without an Xray engine |
+| What is still not covered by the booted Ubuntu guests | Third-party VPN/HTTP Custom clients, ACME issuance/renewal, external firewall/NAT, encrypted/off-host backups and a clean-host disaster restore. The relay, Nginx, Xray unit, health timer and reboot did run |
 | Browser QA | Not applicable: the interface is a terminal application |
 
 The earlier discrepancy is resolved: the first lifecycle ran on the development
@@ -69,11 +69,11 @@ as ORB-008 and ORB-009.
 | Requirement | Status | Evidence / next step |
 | --- | --- | --- |
 | SSH management | `IMPLEMENTED AND VERIFIED` | Real Linux lifecycle on the sandbox host (table above) |
-| SSH-WS management | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `deizzen-ssh-ws.service` accepts one restricted WebSocket path and forwards to the dedicated sshd listener; a real OpenSSH login through the relay succeeded. A third-party HTTP Custom/HTTP Injector client was not driven (ORB-007); the account lifecycle remains the SSH lifecycle because SSH-WS shares the Linux account |
+| SSH-WS management | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `deizzen-ssh-ws.service` accepts one restricted WebSocket path and forwards to the dedicated sshd listener; a real OpenSSH login through the relay succeeded, including through Nginx on booted Ubuntu and after reboot. A third-party HTTP Custom/HTTP Injector client was not driven (ORB-007); the account lifecycle remains the SSH lifecycle because SSH-WS shares the Linux account |
 | Trojan / VLESS / VMess management | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `proxy_provisioning.py` creates genuine Xray clients and manages their lifecycle; exercised against Xray 26.11.9 on the development host. A booted Ubuntu unit and a third-party client remain (ORB-006) |
 | Independent records per protocol | `IMPLEMENTED AND VERIFIED` | `accounts` is unique per `(protocol, username)`; `xray_account_map` maps one account to one engine identity; the same label can exist in different families |
 | Preferred default ports (22/80/443) | `IMPLEMENTED AND VERIFIED` | `protocols.port_for` + unit tests; SSH port is read from `sshd_config`, never assumed |
-| Detect listeners and avoid conflicts | `PARTIALLY IMPLEMENTED` | `ports check` reports listeners, `xray setup` refuses a conflicting inbound, `relay set-port` checks and verifies the relay port; a safe SSH port change is still absent (ORB-016) |
+| Detect listeners and avoid conflicts | `IMPLEMENTED AND VERIFIED` | `ports check` reports listeners, `xray setup` refuses a conflicting inbound, `relay set-port` checks and verifies the relay port, and `ssh-port set` backs up/validates/reloads/verifies with rollback. The SSH change 22 -> 2200 ran on booted Ubuntu 22.04/24.04 (ORB-016) |
 | Show a protocol as INACTIVE when not installed | `IMPLEMENTED AND VERIFIED` | `ProtocolStatus.state_label` distinguishes ACTIVE / INACTIVE / UNKNOWN; `tests/test_protocols.py` |
 | No automatic protocol installation | `IMPLEMENTED AND VERIFIED` | DEIZZEN runs no package manager at all |
 
@@ -114,6 +114,7 @@ as ORB-008 and ORB-009.
 | Expired accounts | `IMPLEMENTED AND VERIFIED` | Filter over the account records |
 | Bandwidth usage | `IMPLEMENTED AND VERIFIED` for SSH | Server-wide from interface counters, per-account from kernel per-connection counters; the bandwidth screen keeps them in separate panels |
 | Connection limits | `IMPLEMENTED AND VERIFIED` | `login_limits.py` writes PAM `maxlogins`; the limits screen compares the record with the host. Ubuntu 22.04/24.04 ship `session required pam_limits.so` in `/etc/pam.d/sshd`, and a real second login is refused while the limit is 1. It counts sessions with a terminal; see the limits screen and README |
+| Safe SSH port change | `IMPLEMENTED AND VERIFIED` | `ssh-port set` keeps a backup, edits the active `Port`, validates with `sshd -t`, reloads without terminating an existing session, reads the new SSH banner and refuses to leave the old port open; 22 -> 2200 ran on booted Ubuntu 22.04/24.04 (ORB-016) |
 | Account history | `IMPLEMENTED AND VERIFIED` | `operations` and `audit_events` rendered by the log screen, plus the daily usage history per account |
 | Account-level bandwidth actions (view usage, day/month/lifetime, change quota, reset usage) | `IMPLEMENTED AND VERIFIED` | `deizzen usage show\|set\|reset` and SSH menu entries 14-16; a reset is audited and keeps the history |
 | Pagination for large lists | `IMPLEMENTED AND VERIFIED` | 10 rows per page, `N`/`P`/`B`, tested with 12 accounts (`tests/test_menu.py`) |
@@ -147,8 +148,8 @@ as ORB-008 and ORB-009.
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Create / edit / enable / preview / apply | `NOT IMPLEMENTED` | ORB-008, Phase 5. The screen reports the real facts it can read (`/etc/motd`, `/etc/issue`, `/etc/issue.net`) and states that DEIZZEN has not modified them |
-| Document clients that cannot show a banner | `NOT IMPLEMENTED` | ORB-008, Phase 5 |
+| Create / edit / enable / preview / apply | `IMPLEMENTED BUT NOT FULLY VERIFIED` | ORB-008. `welcome set/preview/disable/clear` manages a marked `sshd_config.d` banner; it was applied, validated with `sshd -t/-T`, displayed on a real SSH login and removed. No third-party SSH app was driven |
+| Document clients that cannot show a banner | `IMPLEMENTED BUT NOT FULLY VERIFIED` | ORB-008. Proxy clients do not display an SSH banner; the screen and `docs/CLIENT_COMPATIBILITY.md` say so. No third-party SSH app was driven |
 
 ## §9 Trojan, VLESS, VMess accounts
 
@@ -172,7 +173,7 @@ as ORB-008 and ORB-009.
 | Per-account proxy connection limit | `NOT IMPLEMENTED` | Xray exposes online counts but no per-account simultaneous-connection enforcement in the selected API; DEIZZEN refuses to store a limit it cannot enforce (ORB-013) |
 | Quota state and thresholds | `IMPLEMENTED AND VERIFIED` | `quotas.QuotaReading`: NORMAL/WARNING/EXHAUSTED/UNKNOWN with configurable 80%/90% defaults; an unmeasured protocol is `UNKNOWN`, never exhausted |
 | Quota enforcement | `IMPLEMENTED AND VERIFIED` for SSH; `IMPLEMENTED BUT NOT FULLY VERIFIED` for proxies | SSH locks the account and ends its sessions (`ssh.quota_suspend`). Proxy removes the Xray client, verifies it is gone, then closes the identity's established TCP sockets when its source address is unique (`<protocol>.quota_suspend`); a shared address is refused and reported. `UNKNOWN` usage is never locked; unlimited accounts are never restricted |
-| Quota measurement vs. hard limit | `PARTIALLY IMPLEMENTED` | ORB-003. Enforcement happens at sampling time, so a protocol without a source has no hard limit. A controlled 1-second run at ~1 MiB/s measured about 1.008 MiB of overshoot against a 2 MiB quota, three times; a session closing between samples still loses its tail. This is not an exact cutoff |
+| Quota measurement vs. hard limit | `PARTIALLY IMPLEMENTED` | ORB-003. Enforcement happens at sampling time. An 8 MiB quota at 1 MiB/s measured 0.50 MiB over at 1 s, 1.08 MiB at 2 s and 4.84 MiB at 5 s; 12 MiB at 4 MiB/s measured 1.29 MiB at 1 s. Xray measured 4.4-5.0 MiB over an 8 MiB quota on a slow booted guest. A session closing between samples still loses its tail. This is not an exact cutoff |
 | Usage survives restart / reboot | `IMPLEMENTED AND VERIFIED` | The SQLite ledger was proven across separate application processes and across real reboots of booted Ubuntu 22.04.5/24.04.5 guests. The boot id separated pre-reboot baselines; the day total grew only by new traffic (ORB-005) |
 
 ## §11 More Actions
@@ -183,7 +184,7 @@ as ORB-008 and ORB-009.
 | Change Server Domain (validate, confirm, apply, audit) | `IMPLEMENTED AND VERIFIED` | `commands.domain_set` + audit event; the confirmation step is in the menu |
 | DNS checked after a domain change | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `domain set` resolves the new name and `domain check` compares it with the host address; match, mismatch and unresolved are distinct. No public DNS record was changed, so real propagation is not proven |
 | Welcome message, server/protocol/port configuration | `IMPLEMENTED BUT NOT FULLY VERIFIED` | ORB-008. `welcome set/preview/disable/clear` manages a marked `sshd_config.d` banner; it was applied, validated with `sshd -t/-T`, displayed on a real SSH login and removed. Proxy clients do not display it |
-| Scheduled maintenance and expiry scheduler | `IMPLEMENTED AND VERIFIED` | `deizzen schedule install` writes and enables the collector, expiry and health timers; the sweep is idempotent and each run is recorded. On booted Ubuntu 22.04.5/24.04.5 the collector fired on schedule and caught up a missed run; the collector and expiry timers were active after a real reboot, and the expiry oneshot produced a timer-source sweep. The health timer is new and has not fired on a booted host (ORB-019) |
+| Scheduled maintenance and expiry scheduler | `IMPLEMENTED AND VERIFIED` | `deizzen schedule install` writes and enables the collector, expiry and health timers; the sweep is idempotent and each run is recorded. On booted Ubuntu 22.04.5/24.04.3 the collector fired on schedule and caught up a missed run; the collector, expiry and health timers were active after a real reboot, the expiry oneshot produced a timer-source sweep, and the health timer fired before and after reboot (ORB-019). |
 | System / audit logs | `IMPLEMENTED AND VERIFIED` | Recent audit events and operations, plus the log file paths |
 | Database management | `IMPLEMENTED AND VERIFIED` | Path, size, schema version, integrity, migration state |
 | Backup and restore | `IMPLEMENTED AND VERIFIED` | `backup create/list/verify/restore`, the Backup & Restore submenu and the status screen. Archives are checksummed, restore is verified and rollback-protected; exercised on Ubuntu 22.04.5/24.04.5 filesystems |
@@ -196,7 +197,7 @@ as ORB-008 and ORB-009.
 | --- | --- | --- |
 | Installer for Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` | `scripts/install.sh` + `deizzen.installer`; end-to-end on Ubuntu 22.04.5 and 24.04.5 base filesystems, preflight refuses 26.04/other releases, the tree verifies, and `--upgrade` keeps data |
 | Domain prompt during installation | `IMPLEMENTED AND VERIFIED` | `--domain` is validated by the installer and written once; an existing configuration is preserved. The installer warns when no domain was supplied |
-| Protocol installation, port-conflict checks | `PARTIALLY IMPLEMENTED` | DEIZZEN still never installs Xray/Nginx/relay; `ports check`, the protocol screen and `xray setup` detect a listening port and refuse a conflicting inbound. `relay set-port` changes the relay port with unit/config rollback; a safe SSH port change is still absent (ORB-016) |
+| Protocol installation, port-conflict checks | `PARTIALLY IMPLEMENTED` | DEIZZEN still never installs Xray/Nginx/relay; `ports check`, the protocol screen and `xray setup` detect a listening port and refuse a conflicting inbound. `relay set-port` and `ssh-port set` change their ports with backup, validation, verification and rollback (ORB-016) |
 
 ## §13 Automated daily management
 
@@ -206,7 +207,7 @@ as ORB-008 and ORB-009.
 | Timezone consistency between the host clock and `timezone` | `IMPLEMENTED AND VERIFIED` | `diagnostics.check_timezone` reads `/etc/localtime` first, accepts `/etc/timezone` for a copied localtime only when the bytes match, reports an unknown zone when localtime is missing, falls back to the current offset, prints both zones and warns on a mismatch. Unit tests cover aliases, corrupt files, missing/broken localtime and copied-localtime disagreement; a booted 22.04.5/24.04.5 host showed `UTC`/`Etc/UTC` as OK and `Europe/Berlin` vs `Etc/UTC` as WARN |
 | Reliable scheduler (systemd timer) | `IMPLEMENTED AND VERIFIED` | `scheduler.py` generates and installs the collector and expiry units, runs them as oneshot services with `Persistent=true`, and records each run. On booted Ubuntu 22.04.5 (systemd 249.11) and 24.04.5 (255.4) the timers fired, caught up a missed run, recorded a failure and recovery, survived disable/re-enable and interval changes, and resumed after a real reboot (ORB-004/ORB-005) |
 | Bandwidth quota checks in the daily run | `IMPLEMENTED AND VERIFIED` | `deizzen usage sample` measures and enforces in one idempotent run; the collector timer runs it on a fixed interval. On booted Ubuntu the timer fired without a manual command, and a quota-suspended account remained suspended across a reboot |
-| Health monitoring and maintenance logs | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `deizzen health` runs the read-only diagnostics and records a `health` run with pass/warn/fail counts and failed check names; the generated `deizzen-health.timer` runs it daily with `Persistent=true`. The timer has not yet fired on a booted host (ORB-019) |
+| Health monitoring and maintenance logs | `IMPLEMENTED AND VERIFIED` | `deizzen health` runs the read-only diagnostics and records a `health` run with pass/warn/fail counts and failed check names; the generated `deizzen-health.timer` fired automatically on booted Ubuntu 22.04.5/24.04.3, recorded a `health`/`timer`/`success` row, and fired again after reboot (ORB-019) |
 
 ## §14 Administrative security
 
@@ -226,7 +227,7 @@ as ORB-008 and ORB-009.
 | --- | --- | --- |
 | Migrations without destroying records | `IMPLEMENTED AND VERIFIED` | Migration 2 added the traffic tables; migration is idempotent (`tests/test_migrations.py`) |
 | Account, protocol, expiry, quota, connection limit, audit, maintenance records | `IMPLEMENTED AND VERIFIED` | `accounts` (migration 3 adds `max_connections`), `ssh_account_map`, `operations`, `audit_events` |
-| Domain, welcome-message and service settings stored | `PARTIALLY IMPLEMENTED` | Domain and ports live in `deizzen.yaml`, not the database; a welcome message is not stored at all (ORB-008) |
+| Domain, welcome-message and service settings stored | `PARTIALLY IMPLEMENTED` | Domain, ports and the saved welcome message live in `deizzen.yaml`, not the database; the applied banner is a marked `sshd_config.d` file (ORB-008) |
 | Bandwidth records | `IMPLEMENTED AND VERIFIED` | `traffic_daily`, `traffic_counters` (server) and `usage_daily`, `usage_sockets`, `usage_samples` (per account); migration 4 upgrades an existing database without losing a record. Migration 5 adds `xray_account_map` and `xray_counters` and preserves Phase 3 data (`tests/test_migrations.py`) |
 | Usage history survives account deletion | `IMPLEMENTED AND VERIFIED` | `usage_daily` is keyed by account id with no foreign key, so removing a tombstone keeps the traffic history |
 | Rollback of partially completed operations | `IMPLEMENTED AND VERIFIED` | A failed database write deletes the fresh Linux account |
@@ -238,18 +239,18 @@ as ORB-008 and ORB-009.
 | Consistent database + configuration + credentials archive | `IMPLEMENTED AND VERIFIED` | `backup.py` uses SQLite's online backup API; one archive holds the database, config, root-only credential store and Xray config. Created, listed and verified on Ubuntu 22.04.5/24.04.5 trees |
 | Manifest, checksums and integrity validation | `IMPLEMENTED AND VERIFIED` | JSON manifest with size/SHA-256/mode per member, sidecar checksum, path-traversal rejection, archived DB `integrity_check` and schema match (`tests/test_backup.py`) |
 | Safe restore with rollback and safety copy | `IMPLEMENTED AND VERIFIED` | Verify first, automatic safety archive, rollback copies, atomic database replace, migration and quick_check, previous files restored on failure. Round trip preserved accounts, settings and audit history on the Ubuntu trees and in tests |
-| Protect secrets in backups | `PARTIALLY IMPLEMENTED` | Archive/directory are 0600/0700 and `--no-secrets` exists; DEIZZEN does not encrypt the archive, so host-side encryption is required for off-host copies |
+| Protect secrets in backups | `PARTIALLY IMPLEMENTED` | Archive/directory are 0600/0700 and `--no-secrets` exists; DEIZZEN does not encrypt the archive. `docs/BACKUP_RESTORE.md` gives the gpg/age/openssl recipe and says an encrypted archive must be decrypted before `backup verify` |
 | Rehearsed on a clean host | `IMPLEMENTED AND VERIFIED` | Restore ran inside disposable Ubuntu 22.04.5 and 24.04.5 root filesystems installed by the new installer (not a booted VPS) |
 
 ## §17 Compatibility and testing
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 → 431 → 563 → 616 → 660 → 724 → 734 (Phase 6) → 797 (Phase 7) → 840 (Phase 8); every previous assertion kept except ones whose specified behaviour changed (six timers instead of four, schema 8) |
-| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | 840-test suite on 3.10.22 and 3.12.16 (development host); the 797-test Phase 7 suite also passed on 3.10.12 (Ubuntu 22.04.5) and 3.12.3 (Ubuntu 24.04.5). Phase 8 added relay/nginx/welcome tests; no new Ubuntu userspace run was made |
+| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 → 431 → 563 → 616 → 660 → 724 → 734 (Phase 6) → 797 (Phase 7) → 840 (Phase 8) → 861 (release gate); every previous assertion kept except ones whose specified behaviour changed (six timers instead of four, schema 8) |
+| Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | 861-test suite on 3.10.22 and 3.12.16 (development host); the 797-test Phase 7 suite also passed on 3.10.12 (Ubuntu 22.04.5) and 3.12.3 (Ubuntu 24.04.3). The release-gate relay/Nginx/Xray/port checks ran on both booted guests, not the full suite inside them |
 | Lint, format, strict typing | `IMPLEMENTED AND VERIFIED` | `ruff check`, `ruff format --check`, `mypy --strict` |
 | SSH lifecycle on a real host | `IMPLEMENTED AND VERIFIED` | See the verification record |
-| Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` through Phase 7: the 797-test suite at the time, lint, format and strict typing passed in both official base images; booted QEMU guests with systemd 249/255 ran the collector timer and expiry service, `Persistent` catch-up, failure recovery and real reboots. Phase 8 did not boot a new Ubuntu guest; Xray under a booted systemd unit remains ORB-001/ORB-006 |
+| Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` through the release gate: the suite, lint, format and strict typing passed in both official base images; booted QEMU guests with systemd 249/255 ran the collector/expiry/health timers, `Persistent` catch-up, failure recovery, relay, Nginx, Xray under systemd, a safe SSH port change and real reboots with no double count |
 | Dashboard rendering tests | `IMPLEMENTED AND VERIFIED` | `tests/test_dashboard.py`, `tests/test_console.py` |
 | Login-limit file tests | `IMPLEMENTED AND VERIFIED` | `tests/test_login_limits.py`: PAM chain, atomic write, malformed block, external conflict, dry run, permissions |
 | Receipt/connection-format tests | `IMPLEMENTED AND VERIFIED` | `tests/test_dashboard.py`: quick field, both payloads, inactive relay warning, IPv6 bracket |
@@ -273,7 +274,7 @@ as ORB-008 and ORB-009.
 | --- | --- |
 | README describing implemented functionality only | `IMPLEMENTED AND VERIFIED` |
 | SECURITY, ARCHITECTURE, PHASED_PLAN updated | `IMPLEMENTED AND VERIFIED` |
-| Ubuntu claims matching verified results | `IMPLEMENTED AND VERIFIED` — the documents distinguish userspace runs, booted Ubuntu timer/reboot runs, and Xray/relay work that is still unverified |
+| Ubuntu claims matching verified results | `IMPLEMENTED AND VERIFIED` — the documents distinguish userspace runs, booted Ubuntu timer/reboot runs, and the release-gate relay/Nginx/Xray/port run. Third-party clients, ACME and encrypted/off-host backups are marked unverified |
 | Outstanding requirements register | `IMPLEMENTED AND VERIFIED` — [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md) tracks the carried items by ID |
 | This requirement map | `IMPLEMENTED AND VERIFIED` |
 
@@ -284,11 +285,11 @@ as ORB-008 and ORB-009.
 | 1 — Foundation and corrections | `IMPLEMENTED AND VERIFIED` |
 | 2 — SSH account experience | `IMPLEMENTED BUT NOT FULLY VERIFIED` — credentials, expiry, receipts, formats, paging and PAM limits are in place and a live blocked login is proven; a real client connection is still open (ORB-007) |
 | 3 — Measured bandwidth and quotas (owner numbering) | `IMPLEMENTED AND VERIFIED` for SSH; proxy accounting is ORB-001 and SSH-WS separation is ORB-002 |
-| 4 — Protocol integrations and proxy accounting | `PARTIALLY IMPLEMENTED` — ORB-001 and ORB-006 are implemented and exercised on a real Xray engine; Xray on a booted Ubuntu host and third-party client checks remain. ORB-007 and ORB-014 are implemented and exercised with real SSH/Nginx; ORB-015 has inspection/deployment but no ACME issuance |
+| 4 — Protocol integrations and proxy accounting | `PARTIALLY IMPLEMENTED` — ORB-001 and ORB-006 are implemented and exercised on a real Xray engine and under systemd on booted Ubuntu; a third-party client remains. ORB-007 and ORB-014 are implemented and exercised with real SSH/Nginx on booted Ubuntu; ORB-015 has inspection/deployment but no ACME issuance |
 | 5 — Connection experience and monitoring remainder | `PARTIALLY IMPLEMENTED` — ORB-002 accounting split and ORB-003 overshoot measurement are done, ORB-013 monitoring/disconnect is done, ORB-008 welcome banner is implemented and displayed on a real login; a third-party UI and per-account proxy limits remain |
-| 6 — Automation and administration | `PARTIALLY IMPLEMENTED` — ORB-004 and ORB-005 are verified on booted Ubuntu; ORB-010 (installer), ORB-011 (backup/restore), ORB-012 (administrators) and the health command/timer are implemented. The health timer has not fired on a booted host (ORB-019); ORB-016 safe port changes, ORB-017 and ORB-018 remain open |
+| 6 — Automation and administration | `PARTIALLY IMPLEMENTED` — ORB-004, ORB-005, ORB-010, ORB-012, ORB-016 and ORB-019 are verified; ORB-011 (backup/restore) is implemented but still lacks encryption/off-host copy and host reconstruction; ORB-017 and ORB-018 remain open |
 | 7 — Installer, backup, administrators and operational verification | `PARTIALLY IMPLEMENTED` — installer, backup restore, roles and a real Xray engine/restart are implemented. Booted systemd Xray, third-party clients, encrypted/off-host backups and safe SSH port changes remain |
-| 8 — Relay, Nginx/TLS and welcome banner | `IMPLEMENTED BUT NOT FULLY VERIFIED` — real relay login and split accounting, real Nginx path/404/include tests, TLS inspection/deployment and a real SSH banner. A live systemd/Ubuntu host, third-party HTTP Custom client, ACME issuance and an encrypted/off-host backup remain |
+| 8 — Relay, Nginx/TLS and welcome banner | `IMPLEMENTED BUT NOT FULLY VERIFIED` — real relay login and split accounting, real Nginx path/404/reload on booted Ubuntu, TLS inspection/deployment and a real SSH banner; an existing SSH session survives a port change. A third-party HTTP Custom client, ACME issuance and an encrypted/off-host backup remain |
 
 ## What Phase 8 delivered in this change
 

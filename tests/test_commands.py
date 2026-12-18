@@ -658,3 +658,27 @@ def test_database_migration_command_requires_a_session_once_configured(
     commands.add_admin(context, "owner", "owner", "migration-password")
     with pytest.raises(AuthenticationRequired):
         commands.migrate(context)
+
+
+def test_ssh_set_port_audits_and_updates_the_override(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deizzen.ssh_manager import SshPortChange
+
+    class FakeManager:
+        def change(self, value: str) -> SshPortChange:
+            assert value == "2222"
+            return SshPortChange(
+                old_port=22,
+                new_port=2222,
+                changed=(),
+                backup_dir=None,
+                reloaded_unit="ssh",
+                banner="SSH-2.0-OpenSSH_test",
+            )
+
+    monkeypatch.setattr(commands, "ssh_port_manager", lambda ctx: FakeManager())
+    text = commands.ssh_set_port(context, "2222")
+    assert "SSH port : 22 -> 2222" in text
+    assert "ssh.set_port" in commands.recent_audit(context)
+    assert "ssh_port: 2222" in context.config.paths.config_file.read_text(encoding="utf-8")

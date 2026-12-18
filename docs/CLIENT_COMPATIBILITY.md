@@ -7,9 +7,10 @@ The rule is simple: generating a string is not proof that a client can connect
 with it. A format is only marked *tested* here when a real client was driven
 against a real server. Xray share links were exercised with a real Xray client
 and the SSH-WebSocket relay was exercised with a real OpenSSH client through a
-small WebSocket bridge; no third-party phone application was driven. The relay
-is implemented; the HTTP Custom/Injector test is still tracked as ORB-007 in
-[`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md).
+small WebSocket bridge, including through the managed Nginx site on booted
+Ubuntu 22.04/24.04 and after reboot; no third-party phone application was
+driven. The relay is implemented; the HTTP Custom/Injector test is still tracked
+as ORB-007 in [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md).
 
 ## What DEIZZEN prints
 
@@ -37,7 +38,7 @@ credential is invented.
 | Format | Target client | Status | Evidence / limitation |
 | --- | --- | --- | --- |
 | `host:port@username:password` | HTTP Custom (Android) | **Documented format, not tested by DEIZZEN** | Independent setup guides (listed below) describe this exact field for HTTP Custom's SSH screen. The values DEIZZEN puts in it (host, port, username, password) were confirmed against a real SSH login; the app's own parsing path was not exercised. |
-| WebSocket payload with `[crlf]` | HTTP Custom (Android) | **Relay-verified with OpenSSH, app not tested** | The relay accepts this upgrade on the configured path and forwards it to a dedicated sshd listener; a real OpenSSH client logged in through a WebSocket bridge. HTTP Custom itself was not driven, so the app row stays unverified. |
+| WebSocket payload with `[crlf]` | HTTP Custom (Android) | **Relay-verified with OpenSSH, app not tested** | The relay accepts this upgrade on the configured path and forwards it to a dedicated sshd listener; a real OpenSSH client logged in through a WebSocket bridge, including through Nginx on booted Ubuntu and after reboot. HTTP Custom itself was not driven, so the app row stays unverified. |
 | `CONNECT host:port HTTP/1.1` + `Host: host:port` | Nginx / HTTP relay | **Constructed from the project specification, not tested** | The managed Nginx site serves the WebSocket GET path, not this CONNECT form; no request was tested against a server that accepts CONNECT. |
 | Importable `.hc` profile | HTTP Custom | **Not offered** | No profile format has been verified. DEIZZEN does not generate one. |
 | Any format for HTTP Injector, Dark Tunnel or another client | Those clients | **Not verified** | No client was tested. No format is claimed for them. |

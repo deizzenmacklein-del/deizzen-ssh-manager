@@ -212,6 +212,17 @@ On the development host with Xray 26.11.9:
 * A shared address is refused, and a per-account simultaneous-connection limit is
   still not offered because the selected Xray API has no such enforcement.
 
-What is **not** verified: a booted Ubuntu 22.04/24.04 host with a systemd Xray
-unit, a third-party Android/desktop client, and a connection through a real
-SSH-WebSocket relay. Xray is not installed on a production VPS by this work.
+Release-gate run, booted Ubuntu 22.04.5 and 24.04.3 with Xray 26.11.9 under
+systemd:
+
+* `deizzen xray verify` passed for the binary, `xray run -test`, managed
+  inbounds, listener and StatsService; the unit row was `ACTIVE`.
+* A real VLESS client transferred 4 MiB (4,194,596 bytes stored); after
+  `systemctl restart deizzen-xray` another 4 MiB took the account to 8,389,192
+  bytes with no replay.
+* A 100 B quota suspended the live client; the account and usage row were
+  byte-identical after reboot, and the first post-boot sample added 0.
+
+What is **not** verified: a third-party Android/desktop client, ACME certificate
+issuance, and a production VPS. Xray is not installed on a production VPS by this
+work.

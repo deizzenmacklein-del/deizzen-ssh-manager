@@ -29,25 +29,25 @@ holds the row-by-row status of the master specification, and
 
 | ID | Requirement | Status today | Planned phase | Verification | Dependency / blocker |
 | --- | --- | --- | --- | --- | --- |
-| ORB-001 | Trojan, VLESS and VMess per-account bandwidth accounting | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 | Real Xray: three clients, distinct counters, replay, restart, quota revocation, targeted session termination; still needs a booted Ubuntu host with Xray and third-party clients | A source address shared with another identity is not disconnected; UDP/QUIC cannot be closed this way |
+| ORB-001 | Trojan, VLESS and VMess per-account bandwidth accounting | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7/8 | Real Xray: three clients, distinct counters, replay, restart, quota revocation, targeted session termination; a booted Ubuntu 22.04/24.04 run now has Xray under systemd, 4 MiB transfers, restart continuity and quota suspension. A third-party client remains untested | A source address shared with another identity is not disconnected; UDP/QUIC cannot be closed this way |
 | ORB-002 | SSH-WS accounting separated from direct SSH | `IMPLEMENTED AND VERIFIED` | 5, relay in 8 | Real relay -> real sshd: direct 1 MiB and WebSocket 2 MiB produced separate `ssh` and `ssh-ws` rows with no duplicate bytes | Public WebSocket framing is not counted; only the sshd-side byte source is authoritative |
-| ORB-003 | Exact quota cutoff instead of sample-time enforcement | `PARTIALLY IMPLEMENTED` | 5, overshoot recheck in 7 | Controlled saturation measured ~1.008 MiB overshoot at 1 s and ~1 MiB/s; the collector timer now provides a fixed interval, but the default-interval overshoot is not measured and enforcement is still not byte-exact | Shaping/accounting mechanism not selected; requires a booted host at the documented interval |
-| ORB-004 | Automatic bandwidth sampling | `IMPLEMENTED AND VERIFIED` | 6 | Booted Ubuntu 22.04.5 (systemd 249.11) and 24.04.5 (255.4): install, timer firing, `Persistent` catch-up, recorded failure and recovery, disable/re-enable, interval change and removal all observed; removal kept the ledger and accounts | None for the timer; Xray-specific sampling on a booted host remains ORB-001 |
-| ORB-005 | Reboot recovery of accounting, quotas and timers | `IMPLEMENTED AND VERIFIED` | 6 | Real reboots on booted Ubuntu 22.04.5 and 24.04.5: schema, SSH usage, ledger, account/quota/expiry state and enabled timers survived; sampling resumed, old baselines were not reused, no bytes were double counted and a stale `running` row was recovered | Xray counter recovery on a booted host is still part of ORB-001 |
-| ORB-006 | Trojan, VLESS and VMess account lifecycle | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 | Real Xray engine: create, suspend, activate, renew, delete, API verification and config rollback | Booted Ubuntu unit and a third-party client connection are still to be checked |
-| ORB-007 | SSH-WS relay and real client connection formats | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, relay in 8 | Relay accepts a restricted WebSocket path and forwards to a dedicated sshd listener; a real OpenSSH client logged in through it | A third-party HTTP Custom/HTTP Injector client was not driven |
+| ORB-003 | Exact quota cutoff instead of sample-time enforcement | `PARTIALLY IMPLEMENTED` | 5, rechecked in 8 | 8 MiB quota at 1 MiB/s: 0.50 MiB over at 1 s, 1.08 MiB at 2 s, 4.84 MiB at 5 s; 12 MiB at 4 MiB/s: 1.29 MiB at 1 s. Xray measured 4.4-5.0 MiB over 8 MiB on a slow booted guest. Enforcement is still at sample time, not byte-exact | No shaping mechanism selected; the 60 s default interval was not saturated |
+| ORB-004 | Automatic bandwidth sampling | `IMPLEMENTED AND VERIFIED` | 6/8 | Booted Ubuntu 22.04.5 (systemd 249.11) and 24.04.3 (255.4): install, timer firing, `Persistent` catch-up, recorded failure and recovery, disable/re-enable, interval change and removal all observed; removal kept the ledger and accounts. The release gate also ran the collector with a real Xray unit and VLESS traffic | None for the timer |
+| ORB-005 | Reboot recovery of accounting, quotas and timers | `IMPLEMENTED AND VERIFIED` | 6/8 | Real reboots on booted Ubuntu 22.04.5 and 24.04.3: schema, SSH/Xray usage, ledger, account/quota/expiry state and enabled timers survived; sampling resumed, old baselines were not reused, no bytes were double counted and a stale `running` row was recovered. The Xray account and counters also survived the release-gate reboot with a post-boot sample of 0 | None for the ledger/timer; third-party clients remain ORB-007 |
+| ORB-006 | Trojan, VLESS and VMess account lifecycle | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7/8 | Real Xray engine: create, suspend, activate, renew, delete, API verification and config rollback; create, quota suspension and restart were repeated on booted Ubuntu with the Xray unit | A third-party client connection is still to be checked |
+| ORB-007 | SSH-WS relay and real client connection formats | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, relay in 8 | Relay accepts a restricted WebSocket path and forwards to a dedicated sshd listener; a real OpenSSH client logged in through it, including through Nginx on booted Ubuntu and after reboot | A third-party HTTP Custom/HTTP Injector client was not driven |
 | ORB-008 | Welcome message management | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 5, implemented in 8 | A managed `sshd_config.d` banner was applied, validated with `sshd -t/-T`, displayed on a real SSH login and removed again | Proxy clients do not display an SSH banner; no third-party SSH app was driven |
 | ORB-009 | DNS verification after a domain change | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7 | `domain set` and `domain check` resolve the name and distinguish match, mismatch and unresolved | A real public DNS change/propagation was not performed |
-| ORB-010 | Installer, OS preflight, dependency checks and the domain prompt | `IMPLEMENTED AND VERIFIED` | 7 | End-to-end on Ubuntu 22.04.5 and 24.04.5 filesystems; preflight, install, schema, launcher and upgrade verified | None for filesystem install; booted systemd timers remain ORB-004 |
+| ORB-010 | Installer, OS preflight, dependency checks and the domain prompt | `IMPLEMENTED AND VERIFIED` | 7 | End-to-end on Ubuntu 22.04.5 and 24.04.5 filesystems; preflight, install, schema, launcher and upgrade verified | None for filesystem install; booted timers are ORB-004/ORB-005 |
 | ORB-011 | Backup and restore with integrity checks | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7 | Create/list/verify/restore on Ubuntu 22.04.5/24.04.5 and in tests; manifest, checksums, safety copy, rollback and migration | No built-in encryption or off-host copy; a clean-host disaster restore was not performed |
 | ORB-012 | Administrator authentication, roles and permissions | `IMPLEMENTED AND VERIFIED` | 7 | Backend role checks, scrypt hashes, eight-hour root-only sessions, audited login; viewer refusal and bootstrap exercised on Ubuntu 22.04.5/24.04.5 trees | Sessions identify the OS actor; no MFA or sudoers split |
 | ORB-013 | Proxy session monitoring, forced disconnect and proxy connection limits | `PARTIALLY IMPLEMENTED` | 5 | Real proxy sessions observed and one identity disconnected with unrelated clients untouched (done); per-account connection limit still unsupported | Xray exposes online counts/IPs but no per-account simultaneous-connection limit; a shared source address cannot be disconnected safely |
-| ORB-014 | Nginx integration: managed sites, reverse proxy and safe reload | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, implemented in 8 | Real Nginx accepted the generated site, `nginx -T` confirmed inclusion, `/` returned 404, `/orbit` upgraded to WebSocket and an SSH login passed through Nginx -> relay -> sshd | Nginx `systemctl reload` ran through a simulated service; a booted Nginx unit remains unverified |
+| ORB-014 | Nginx integration: managed sites, reverse proxy and safe reload | `IMPLEMENTED AND VERIFIED` | 4, implemented in 8 | Real Nginx on booted Ubuntu 22.04.5/24.04.3: `nginx -t`/`-T`, `systemctl reload nginx`, `/` 404, `/orbit` 400 without Upgrade, a real SSH login through Nginx -> relay -> sshd, and the same after reboot | None for the managed-site scope; ACME is ORB-015 |
 | ORB-015 | TLS certificate lifecycle: issue, renew, validate, deploy, verify, roll back | `PARTIALLY IMPLEMENTED` | 4, implemented in 8 | Certificate dates, key match and chain are read with `openssl`; the managed Nginx site deploys a supplied certificate and refuses an expired or mismatched one | No ACME issuance/renewal is performed; the operator supplies and renews the certificate |
-| ORB-016 | Port conflict detection and safe port changes | `PARTIALLY IMPLEMENTED` | 7, relay change in 8 | `ports check` and `xray setup` already refuse a conflict; `relay set-port` now checks the new port, rewrites/restarts the unit, verifies the listener and restores the old config/unit on failure | A safe SSH port change with an administrative recovery session is still absent |
-| ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | `BLOCKED` | 6 | Definition agreed before any code; then a real protocol test | Scope and protocol definitions are unconfirmed |
+| ORB-016 | Port conflict detection and safe port changes | `IMPLEMENTED AND VERIFIED` | 7, relay/SSH in 8 | `relay set-port` checks/rewrites/verifies with rollback; `ssh-port set` backs up, validates with `sshd -t`, reloads, verifies the new banner and old-port closure, and restores on failure. Changed 22 -> 2200 on booted Ubuntu 22.04/24.04; an existing SSH session survived a 2222 -> 2223 change on a real sshd. A host using `ssh.socket` is refused with instructions because the socket unit owns the port | External firewall/NAT is not verifiable by DEIZZEN |
+| ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | `BLOCKED` | 6 | Define the protocol, authentication, client and accounting first; then a real protocol test | Scope and protocol definitions are unconfirmed; do not add menu-only code |
 | ORB-018 | Update management | `PARTIALLY IMPLEMENTED` | 6 | The versioned-venv upgrade and database safety copy exist; a real version-to-version update, health gate and rollback are still missing | No staged update/rollback workflow exists |
-| ORB-019 | Scheduled expiry and health runs | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7 | Expiry timer is installed, survived reboot and recorded a `source=timer` sweep on booted Ubuntu 24.04.5; `deizzen health` records pass/warn/fail runs and the health timer is generated | The health timer has not fired on a booted host in this phase |
+| ORB-019 | Scheduled expiry and health runs | `IMPLEMENTED AND VERIFIED` | 7/8 | Expiry timer installed, survived reboot and recorded a `source=timer` sweep; the health timer fired automatically on booted Ubuntu 22.04.5/24.04.3, recorded a `health`/`timer`/`success` row, and fired again after reboot (1 -> 2) | None for the timer; the health checks are read-only diagnostics |
 
 The detailed sections below cover the five items that were explicitly carried
 into this register. The remaining rows are the other unfinished requirements from
@@ -96,11 +96,33 @@ under their existing IDs.
 | ORB-016 | Relay public port change with a unit/config rollback | `relay set-port` checks the target port, rewrites the unit, restarts it, verifies the listener, persists the setting only after that, and rebuilds the old unit if the configuration write or restart fails |
 | ORB-019 | Health timer generation remains as before | The health command and unit are tested; the timer did not fire on a booted guest in this phase |
 
-The Phase 8 relay and Nginx runs used the development host (Amazon Linux 2023)
-with real `sshd`, real Nginx and real OpenSSH clients. No booted Ubuntu guest,
-third-party HTTP Custom/Android client or production VPS was used. The Ubuntu
-22.04/24.04 claims are therefore from earlier phases and the filesystem test
-suite, not from a Phase 8 booted guest.
+Those Phase 8 initial checks used the development host (Amazon Linux 2023) with
+real `sshd`, real Nginx and real OpenSSH clients. The booted Ubuntu rerun is the
+release-gate section below; it was run after this table was written.
+
+## Phase 8 release-gate update (2026-12-18)
+
+The release-gate run used disposable booted Ubuntu 22.04.5 and 24.04.3 QEMU
+guests with real `sshd`, Nginx, the relay unit and Xray 26.11.9 under systemd.
+Both guests were rebooted. The first relay run exposed a real defect: the unit
+used `/usr/bin/python3.12` instead of the venv interpreter because
+`relay_python()` followed the venv symlink. The function now keeps
+`sys.executable`; a regression test pins it, and the full matrix was re-run and
+passed after the fix.
+
+| ID | What changed | Evidence |
+| --- | --- | --- |
+| ORB-001 | Xray ran under systemd on a booted Ubuntu host; a real VLESS client transferred 4 MiB, the engine was restarted, another 4 MiB was counted (8,389,192 B total), and a 100 B quota suspended the client | Booted Ubuntu 22.04.5 and 24.04.3; `deizzen xray verify` passed; the account and usage were unchanged after reboot and the next sample added 0 |
+| ORB-006 | The proxy account create/quota/restart path was repeated on the booted unit | Same guests; a third-party client remains |
+| ORB-007 | A real OpenSSH login through Nginx -> relay -> sshd worked before and after reboot; `/orbit` without Upgrade returned 400 and `/` returned 404 | Booted Ubuntu 22.04.5 and 24.04.3 |
+| ORB-014 | Nginx started and reloaded through real systemd on both guests; the managed site was included and served the path, and the login path survived reboot | `nginx -t`, `nginx -T`, `systemctl reload nginx`, `/` 404, `/orbit` 400/101, relay login |
+| ORB-016 | Added `deizzen ssh-port set` with a backup, `sshd -t`, reload, new-banner and old-port checks and rollback; changed 22 -> 2200 on both booted Ubuntu guests, then added the dedicated 10022 listener. An existing SSH session survived a 2222 -> 2223 change on a real sshd | Booted Ubuntu 22.04.5/24.04.3; existing-session check on Amazon Linux 2023; `tests/test_ssh_port.py` |
+| ORB-019 | The health timer fired without a manual command on both booted guests and fired again after reboot (1 -> 2 successful `health`/`timer` rows) | Booted Ubuntu 22.04.5 and 24.04.3 |
+
+The release-gate run did **not** test a third-party HTTP Custom/Android client, an
+ACME issuance/renewal, an encrypted or off-host backup, a clean-host disaster
+recovery that recreates Linux users/Xray clients, or an external firewall/NAT.
+Those gaps are recorded below and in [`VERIFICATION.md`](VERIFICATION.md).
 
 ## ORB-001 - Trojan, VLESS and VMess bandwidth accounting
 
@@ -130,25 +152,30 @@ socket and its next connection; two VLESS clients behind one address were both
 left online and the shared address was reported. Commands are in
 [`VERIFICATION.md`](VERIFICATION.md).
 
+**Release-gate recheck (2026-12-18).** Xray 26.11.9 ran under systemd on booted
+Ubuntu 22.04.5 and 24.04.3. `deizzen xray verify` passed; a real VLESS client
+transferred 4 MiB (4,194,596 bytes stored), `systemctl restart deizzen-xray`
+then a second 4 MiB took the account to 8,389,192 bytes with no replay, and a
+100 B quota suspended the live client. The account and usage were unchanged
+after reboot and the first post-boot sample added 0.
+
 **Remaining.**
 
-1. Repeat the lifecycle and accounting on booted Ubuntu 22.04 and 24.04 hosts
-   with a real systemd Xray unit (no booted host was available).
-2. Test with at least one third-party VLESS/VMess/Trojan client; an Xray client
+1. Test with at least one third-party VLESS/VMess/Trojan client; an Xray client
    proves the protocol and the counters, not another vendor's app.
-3. An established proxy connection is closed with a targeted `ss -K` when its
+2. An established proxy connection is closed with a targeted `ss -K` when its
    source address belongs to that identity alone. A shared address is left alone
    and reported, a UDP/QUIC session has no TCP socket to close, and a hidden
    engine client not in the online map cannot be ruled out as a sharer. The
    cutoff is still at sample time, not byte-exact.
 
-**Phase and dependencies.** The implementation is Phase 4; the Ubuntu/client
-recheck is Phase 7. The remaining work depends on disposable booted Ubuntu hosts
-and a third-party client.
+**Phase and dependencies.** The implementation is Phase 4; the booted Ubuntu
+recheck was Phase 8. The remaining work depends on a third-party client and an
+explicit decision on the established-session limitation.
 
-**What closes it.** Both remaining checks have observed results on both Ubuntu
-targets and with a real third-party client, and the established-session
-limitation is either solved without collateral impact or accepted explicitly.
+**What closes it.** A real third-party client has an observed result on both
+Ubuntu targets, and the established-session limitation is either solved without
+collateral impact or accepted explicitly.
 
 ## ORB-002 - SSH-WS accounting separated from direct SSH
 
@@ -197,18 +224,22 @@ added zero, and the public relay socket was not double counted.
 ## ORB-003 - Exact quota cutoff
 
 **Status:** `PARTIALLY IMPLEMENTED`. Enforcement happens when a sample runs, so
-traffic can overshoot between samples. A controlled run measured that overshoot
-(about 1.008 MiB at 1 s and ~1 MiB/s); the guarantee is still sample-time, not
-byte-exact.
+traffic can overshoot between samples. The release gate measured 0.50 MiB at
+1 s, 1.08 MiB at 2 s and 4.84 MiB at 5 s for a 1 MiB/s SSH transfer; the
+guarantee is still sample-time, not byte-exact.
 
 **What exists today.** `deizzen usage sample` reads the kernel counters, stores
 the delta, and then `quotas.enforce` locks an account whose measured usage has
 reached its quota. Open sessions of that account are terminated. The audit detail
 now records the measured overshoot and the time since the previous sample. A
-controlled 1-second, ~1 MiB/s run against a 2 MiB quota stored 3,154,230 to
-3,154,266 bytes at lock time, i.e. 1,057,078 to 1,057,114 bytes (about 1.008 MiB)
-over quota, three times. This is real enforcement, but it is **not** a byte-exact
-cutoff:
+release-gate run used an 8 MiB quota at 1 MiB/s: 0.50 MiB over at 1 s,
+1.08 MiB at 2 s and 4.84 MiB at 5 s; 12 MiB at 4 MiB/s measured 1.29 MiB over
+at 1 s. The SSH-WS listener measured the same 0.50 MiB at 1 MiB/s/1 s. The
+earlier 2 MiB/1 s run stored 3,154,230 to 3,154,266 bytes (about 1.008 MiB over)
+three times. A booted Xray run with a server-side 1 MiB/s source measured
+4.4-5.0 MiB over an 8 MiB quota; the guest's slow sampler makes that a
+sample-time illustration, not a rate guarantee. This is real enforcement, but it
+is **not** a byte-exact cutoff:
 
 * an open session can transfer more after the sample that saw it below the
   quota and before the sample that locks it;
@@ -223,7 +254,7 @@ cutoff:
    the overshoot of an open session is at most `R x T`; a session closing
    between samples can also lose up to `R x T` after its last sample. The
    collector timer gives a fixed `T` (60 seconds by default), but the overshoot
-   at that interval has not been measured on a booted host; the current
+   at that interval was not saturated; the measured points stop at 5 s and the
    guarantee is still "at sample time", not a byte limit.
 2. Evaluate mechanisms that could enforce closer to the byte limit on Linux:
    per-session cgroup accounting with an eBPF drop/count hook, `nftables` quota
@@ -235,8 +266,9 @@ cutoff:
    trail, avoid unrelated users, and be recovered after a restart. Otherwise keep
    sampling enforcement and state the best achievable guarantee.
 4. Measure the real overshoot on a disposable host at a documented interval and
-   link rate; report the maximum and median observed overshoot, not a
-   theoretical promise.
+   link rate; report the observed points (done for SSH at 1/2/5 s and 1/4 MiB/s,
+   and for Xray at a slow booted guest), not a theoretical promise. The 60 s
+   default remains unmeasured.
 
 **Phase and dependencies.** Phase 5, rechecked in Phase 7. The proxy design in
 Phase 4 uses the same conclusion: removing the engine client is a credential
@@ -306,9 +338,10 @@ single catch-up run (id 11, 23:10:39), run 13 `failed` then run 15 `success`,
 and the same interval and removal results. The readings are listed in
 [`VERIFICATION.md`](VERIFICATION.md#phase-6-re-run-timer-and-reboot-evidence-2026-12-17).
 
-**Remaining.** Xray-specific sampling has not been exercised on a booted Ubuntu
-host because no Xray engine was installed in the test guests; that is part of
-ORB-001, not a gap in the timer itself.
+**Release-gate recheck.** The 2026-12-18 guests had a real Xray 26.11.9 unit and
+a VLESS client. The collector sampled the Xray counters, the account grew to
+8,389,192 bytes, and a post-reboot sample added 0. The timer itself is complete;
+the remaining Xray/client gap is ORB-001/ORB-006, not this timer.
 
 **Phase and dependencies.** Phase 6. No blocker remains for the timer. The unit
 installer does not replace the app installer (ORB-010); it only writes DEIZZEN's
@@ -359,9 +392,10 @@ as `failed ... interrupted before it reported a result` by the next run at
 23:14:03. Full readings are in
 [`VERIFICATION.md`](VERIFICATION.md#phase-6-re-run-timer-and-reboot-evidence-2026-12-17).
 
-**Remaining.** The reboot matrix covered SSH accounting. Xray counter recovery
-after an engine restart on a booted Ubuntu host is still part of ORB-001, which
-needs an installed engine and a third-party client.
+**Remaining.** The Phase 6 reboot matrix covered SSH accounting. The release
+gate repeated it with a real Xray unit: the account and usage row were
+byte-identical after reboot, Xray restarted under systemd, and the first
+post-boot sample added 0. Only third-party clients remain (ORB-007).
 
 **Phase and dependencies.** Phase 6. No blocker remains for the SSH ledger,
 quota/expiry state or the timer. The reboot evidence comes from disposable QEMU
@@ -371,6 +405,34 @@ guests, not a production VPS.
 every check above has an observed result. A process restart is still reported
 separately and is not used as reboot evidence.
 
+## ORB-017 - DNS plugin, UMS, Shadowsocks and multi-server profiles
+
+**Status:** `BLOCKED`. This is a scope/definition blocker, not a code defect.
+
+**Why it is blocked.**
+
+* "DNS plugin" and "UMS" are names without a defined protocol, authentication
+  method, server component, client application, identity or usage source. The
+  master specification explicitly says not to invent them. A menu entry without
+  a real service behind it would be the fake functionality the project forbids.
+* Shadowsocks is named in the reference document but not in the final supported
+  set (SSH, SSH-WS, Trojan, VLESS and VMess). Whether it belongs in ORBIT, which
+  engine would own it, and how its traffic would be attributed are undecided.
+* Multi-server profiles conflict with the current single-VPS, local-root
+  architecture. They would need remote transport and authentication, per-server
+  identity and conflict handling, a separate database scope, and a disposable
+  second host. None of that is authorised or specified.
+
+**What resolves it.** A written protocol definition for each family (server,
+authentication, client, identity, accounting source and quota/connection-limit
+behaviour), an explicit owner decision on Shadowsocks and multi-server, and a
+disposable test environment with the real services. Until then it stays blocked
+and no menu entry is added.
+
+**Release impact.** None for the single-VPS SSH/Xray scope delivered by v0.8.0.
+It becomes a release blocker only if the owner requires these integrations in
+the same release.
+
 ## Carried open work
 
 The following rows are also unfinished. They stay in this register so the five
@@ -378,29 +440,31 @@ items above do not become the only visible backlog.
 
 | ID | Requirement | Status | Phase | Required next step |
 | --- | --- | --- | --- | --- |
-| ORB-006 | Trojan, VLESS and VMess account lifecycle (create, renew, suspend, activate, delete, client configuration) | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7 | Real Xray engine lifecycle passed, including config validation, rollback and API verification; booted Ubuntu and a third-party client remain |
-| ORB-007 | SSH-WebSocket relay and the Nginx/HTTP Custom payload verification | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, implemented in 8 | Relay and real SSH login through it are proven; a real HTTP Custom client remains, and both payloads stay reference-only until that test passes |
+| ORB-006 | Trojan, VLESS and VMess account lifecycle (create, renew, suspend, activate, delete, client configuration) | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, rechecked in 7/8 | Real Xray engine lifecycle passed, including config validation, rollback and API verification; the Xray unit, create and quota suspension were repeated on booted Ubuntu. A third-party client remains |
+| ORB-007 | SSH-WebSocket relay and the Nginx/HTTP Custom payload verification | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, implemented in 8 | Relay and real SSH login through it are proven on booted Ubuntu, including after reboot; a real HTTP Custom client remains, and both payloads stay reference-only until that test passes |
 | ORB-008 | Welcome message management with preview, apply and per-client support notes | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 5, implemented in 8 | Managed banner applied and displayed on a real SSH login; proxy clients cannot show it, and no third-party SSH app was driven |
 | ORB-009 | DNS check after a domain change (does the domain resolve to this host?) | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7 | Resolving, matching and mismatch reporting are implemented; a real public DNS change is still the verification step |
 | ORB-010 | Installer with OS preflight, dependency checks and the domain prompt | `IMPLEMENTED AND VERIFIED` | 7 | Installed end to end on Ubuntu 22.04.5 and 24.04.5 filesystems; no remaining filesystem step |
 | ORB-011 | Backup and restore with manifest, checksum, safe restore and rollback | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7 | Archive, verify, safety copy and rollback restore are done; add archive encryption/off-host copy and a clean-host disaster rehearsal |
 | ORB-012 | Administrator authentication, roles and backend permissions | `IMPLEMENTED AND VERIFIED` | 7 | Backend roles, sessions and audit are proven; optional MFA or a sudoers split would be a new requirement, not a gap in this one |
 | ORB-013 | Proxy session monitoring, forced disconnect and per-account proxy connection limits | `PARTIALLY IMPLEMENTED` | 5 | Real sessions are read and a unique-address identity is disconnected; a shared address is refused. A per-account connection limit is still unsupported by the selected Xray API |
-| ORB-014 | Nginx integration and safe reload | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 4, implemented in 8 | Real Nginx accepted and included the site; `/` was 404, `/orbit` upgraded, and SSH passed through; a live `systemctl reload nginx` remains |
+| ORB-014 | Nginx integration and safe reload | `IMPLEMENTED AND VERIFIED` | 4, implemented in 8 | Real Nginx accepted and included the site, `/` was 404, `/orbit` refused a plain GET, a real SSH login passed through, `systemctl reload nginx` ran on booted Ubuntu, and the service survived reboot |
 | ORB-015 | TLS certificate lifecycle | `PARTIALLY IMPLEMENTED` | 4, implemented in 8 | Dates, key match, chain and deployment are implemented; ACME issuance/renewal is still external |
-| ORB-016 | Port conflict detection and safe port changes | `PARTIALLY IMPLEMENTED` | 7, relay in 8 | Relay port change with rollback is implemented; a safe SSH port change with a recovery session is still missing |
+| ORB-016 | Port conflict detection and safe port changes | `IMPLEMENTED AND VERIFIED` | 7, relay/SSH in 8 | Relay and SSH port changes both check the target, back up, validate, reload, verify the listener/banner and roll back; 22 -> 2200 was run on booted Ubuntu, and an existing SSH session survived a real reload. Socket-activated hosts are refused with clear instructions |
 | ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | `BLOCKED` | 6 | Agree the protocol, authentication and scope first; do not add a menu entry without a real service behind it |
 | ORB-018 | Update management | `PARTIALLY IMPLEMENTED` | 7 | The versioned-venv upgrade and database safety copy exist; a real version-to-version update, health gate and rollback are still missing |
-| ORB-019 | Scheduled expiry and health runs | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 7 | The health command and timer are implemented; the timer has not fired on a booted host |
+| ORB-019 | Scheduled expiry and health runs | `IMPLEMENTED AND VERIFIED` | 7/8 | The health timer fired automatically on booted Ubuntu 22.04.5/24.04.3, recorded a `health`/`timer`/`success` row, and fired again after reboot; the expiry sweep stayed idempotent |
 
 ## What this register does not do
 
 It does not install a protocol engine, create a systemd unit, or mark a phase
 complete. It records the work and the evidence that will be required. The current
 implementation is the Phase 8 state described in
-[`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md). ORB-002, ORB-004, ORB-005, ORB-010
-and ORB-012 are closed on the evidence named above. ORB-001 and ORB-006 remain
-open until the Xray engine is run on a booted Ubuntu host and a third-party client
-is tested. ORB-007 is implemented and exercised with a real SSH client but still
-needs a real HTTP Custom/HTTP Injector run. ORB-014 is implemented and exercised
-with real Nginx; ORB-015 still lacks ACME issuance/renewal.
+[`REQUIREMENTS_MAP.md`](REQUIREMENTS_MAP.md). ORB-002, ORB-004, ORB-005, ORB-010,
+ORB-012, ORB-014, ORB-016 and ORB-019 are closed on the evidence named above.
+ORB-001 and ORB-006 now have booted Ubuntu Xray evidence but stay open until a
+third-party client is tested. ORB-007 is implemented and exercised with a real
+SSH client through Nginx and the relay but still needs a real HTTP Custom/HTTP
+Injector run. ORB-011 still lacks encryption/off-host copy and host
+reconstruction; ORB-015 still lacks ACME issuance/renewal; ORB-017 remains
+blocked on scope definitions.
