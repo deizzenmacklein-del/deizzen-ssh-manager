@@ -12,7 +12,7 @@ only "verified" when the check ran and its result was seen.
 | A stored limit is enforced by PAM at login | second `ssh` session refused with `There were too many logins for '<user>'` (exit status 254); limit 2 refused the third session; removing the limit let the next session through | Amazon Linux 2023, Ubuntu 22.04.5, Ubuntu 24.04.5 |
 | The password on the receipt is the real one | the printed password authenticated a real `ssh` login | all three hosts |
 | Detection follows the distribution's PAM chain | Ubuntu ships `session required pam_limits.so` in `/etc/pam.d/sshd`; the Red Hat family reaches it through `session include password-auth`; both are detected, a non-session include is not | unit tests plus the three hosts |
-| Ubuntu 22.04 and 24.04 compatibility | 978-test suite on Python 3.10.22/3.12.16 (864 at the previous release gate); the 797-test Phase 7 suite also passed on the distro Pythons. `deizzen diagnose`, account lifecycle, PAM enforcement, systemd 249/255 validation, and booted systemd runs with relay, Nginx, Xray, timers, port change and reboots | Ubuntu base images and booted QEMU guests, 22.04.5/24.04.3; the booted guests ran scripted operational checks, not the full suite |
+| Ubuntu 22.04 and 24.04 compatibility | 1000-test suite on Python 3.10.22/3.12.16 with Nginx 1.30.7 (996 passed with 3 Nginx-test failures before the correction); the 797-test Phase 7 suite also passed on the distro Pythons. `deizzen diagnose`, account lifecycle, PAM enforcement, systemd 249/255 validation, and booted systemd runs with relay, Nginx, Xray, timers, port change and reboots | Ubuntu base images and booted QEMU guests, 22.04.5/24.04.3; the booted guests ran scripted operational checks, not the full suite |
 | No password reaches a log, the database or a command line | `grep` over `application.log` and `audit.log` after a full lifecycle | development host |
 | Per-account bandwidth is measured, not estimated | a real 4 MiB transfer attributed to the right account to the byte (`bytes_acked:5681942` stored as `5681942`), a second sample adding `0 B`, unrelated connections excluded | Ubuntu 22.04.5 with a real `sshd` and client |
 | An exhausted SSH quota really stops the account | quota 1 MiB -> `1 suspended`; `/usr/sbin/nologin`, locked password, both open sessions terminated, next login `Permission denied` (exit 5); raise quota + `activate` restored login | Ubuntu 22.04.5 |
@@ -1101,3 +1101,79 @@ mypy --strict                 # clean
 The previous booted-Ubuntu evidence for relay, Nginx, Xray, timers and reboot
 remains the reference for those components; the new installer orchestration is
 covered by unit tests and the tree run above, not by a new guest boot.
+
+
+## Final Nginx and CI correction (2026-12-18)
+
+This pass investigated the three CI failures, fixed them, and re-ran the
+complete suite with Nginx installed.
+
+### Root cause
+
+`tests/test_nginx.py` deliberately execs the real `/usr/sbin/nginx`. The two
+release images used for the previous checks had Nginx, but the CI runner and
+the final development container did not. The tests therefore failed before they
+could validate the generated site, not because the site was invalid. The
+earlier log-path defect (`/var/log/nginx/access.log` opened by `nginx -t`) had
+already been fixed by writing access and error logs under pytest's temporary
+directory.
+
+### Code and test changes
+
+* `.github/workflows/ci.yml` installs the distribution `nginx` package before
+  running pytest. The tests remain unskipped and still use real Nginx.
+* `NginxManager.status()` now catches a missing Nginx binary and reports
+  `config_valid=False` with the underlying reason. Previously `deizzen nginx
+  status` exited non-zero with only the backend error when the binary was
+  missing; it now prints the full status report. `apply()` still raises,
+  because it must not claim a site was activated.
+* `tests/test_nginx.py` adds a regression test for that missing-binary status.
+  Of the eight tests, three exercise the real Nginx binary (site acceptance,
+  include check and reload rollback), one simulates the missing binary, and four
+  cover rendering, certificate/key refusal and TLS reading without Nginx.
+
+### Commands and results
+
+```bash
+# Amazon Linux 2023, nginx 1.30.7
+pytest -q tests/test_nginx.py
+# 8 passed on Python 3.10.22 and 3.12.16
+
+pytest
+# 1000 passed on Python 3.10.22 and 3.12.16
+
+ruff check .                  # clean
+ruff format --check .         # clean
+mypy --strict                 # clean (100 source files)
+```
+
+The four remaining warnings are the pre-existing `tarfile` extraction warnings
+in the backup tests; they are unrelated to Nginx and do not fail the suite.
+
+### Installer smoke run (not Ubuntu)
+
+A current-tree temporary-root install used a real venv and real pip:
+
+```
+schema 8
+domain : panel.example.com
+ports  : SSH-WS public 8080, SSH-WS sshd 127.0.0.1:10023,
+         Trojan 8443, VLESS 8444, VMess 8445, Xray API 127.0.0.1:10085
+verify : 4/4 PASS
+config mode 0600, secrets mode 0700, launcher mode 0755
+```
+
+The simulated listeners on 80 and 10022 produced the expected warnings and
+free replacements; a deliberately mismatched DNS answer was reported as a
+warning, not an install failure. The installed launcher rendered the dashboard,
+including the saved domain.
+
+### Still not proven by this pass
+
+* No booted Ubuntu 22.04 or 24.04 guest was available, so the full one-command
+  package + Xray + relay + timer installation on a clean boot remains ORB-010.
+  The temporary-root run above is not a substitute for that.
+* GitHub Actions was not observable from this sandbox; the workflow now installs
+  Nginx, but the first real CI run is the proof.
+* No third-party HTTP Custom/Android client, public ACME issuance, or production
+  VPS was used.

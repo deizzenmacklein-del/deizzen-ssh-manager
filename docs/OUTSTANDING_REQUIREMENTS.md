@@ -538,3 +538,18 @@ does not hide the others.
 | ORB-015 | `--acme-standalone` was added to `tls issue`; `deizzen setup --acme-email` uses it (or a supplied webroot), then publishes the key into `/etc/deizzen/tls` with group read for `deizzen-xray`; `tls renew` republishes when the configured paths are in that store | `tests/test_acme.py` and `tests/test_certificates.py` cover the standalone argv, busy-port refusal, publication modes and the engine group. No public CA was contacted |
 | ORB-001 / ORB-006 / ORB-007 | The setup path uses the existing Xray, relay and lifecycle commands; it does not change their accounting or termination rules | The real Xray 26.11.9 download/configuration run is recorded in `VERIFICATION.md`; a third-party client and the booted systemd unit remain outstanding |
 | ORB-003 | Unchanged: enforcement is still at sample time | No new overshoot claim |
+
+## Final Nginx and CI correction (2026-12-18)
+
+This pass corrected the three CI test failures without changing any requirement
+status.
+
+| ID | What changed | Evidence / remaining gap |
+| --- | --- | --- |
+| ORB-010 | No installer behaviour changed. The CI workflow now installs Nginx before pytest, and the current-tree temporary-root install was repeated with a real venv and pip | 1000 tests pass on Python 3.10.22/3.12.16 with Nginx 1.30.7; temporary-root install reached schema 8, saved the domain and selected ports, and `installer verify` returned 4/4 PASS. The status stays `IMPLEMENTED BUT NOT FULLY VERIFIED` because the full package + Xray + relay + timer path was not run on a booted Ubuntu 22.04/24.04 host |
+| ORB-014 | `deizzen nginx status` now reports a missing Nginx binary as an unavailable configuration instead of exiting with only the backend error; `apply` still refuses to claim success | All eight tests in `tests/test_nginx.py` pass: three exercise real Nginx (site acceptance, include check, rollback), one simulates the missing binary, and four cover rendering/TLS without Nginx. ORB-014 remains `IMPLEMENTED AND VERIFIED` for the managed-site scope |
+| Others | No status change | ORB-001/003/006/007/008/009/011/013/015/018 keep their recorded gaps; ORB-002/004/005/012/016/019 remain verified; ORB-017 remains blocked |
+
+GitHub Actions was not observable from the sandbox, so this section does not
+claim that CI is green. It records that the workflow now supplies the binary the
+tests require and that the suite passes locally on both supported Pythons.

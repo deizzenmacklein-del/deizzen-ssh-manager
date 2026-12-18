@@ -112,6 +112,18 @@ def test_apply_writes_a_site_that_nginx_accepts_and_includes(
     assert not settings.enabled.exists()
 
 
+def test_status_reports_a_missing_nginx_binary_as_unavailable(
+    config: Config, tmp_path: Path
+) -> None:
+    configured = make_config(config, tmp_path)
+    configured = replace(configured, nginx_binary=tmp_path / "missing-nginx")
+    status = nginx.NginxManager(configured, HybridRunner()).status()
+    assert status.config_valid is False
+    assert status.included is False
+    assert "not installed" in status.detail
+    assert status.state_label != "ACTIVE"
+
+
 def test_apply_rolls_back_when_the_site_is_not_included(config: Config, tmp_path: Path) -> None:
     configured = make_config(config, tmp_path)
     # Replace the include with a different directory, so nginx accepts its own
