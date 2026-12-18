@@ -76,7 +76,8 @@ class PortRunner:
                 )
             if action == "is-failed":
                 return CommandResult(command=command, returncode=1, stdout="inactive\n")
-            if action == "reload":
+            unit = command.argv[-1] if len(command.argv) > 1 else ""
+            if action == "reload" or (action == "restart" and unit == "ssh.socket"):
                 if self.fail_reload:
                     return CommandResult(command=command, returncode=1, stderr="reload failed")
                 if self.new_port is not None:
@@ -99,6 +100,7 @@ def make_config(tmp_path: Path, text: str) -> Config:
         config_file=tmp_path / "deizzen.yaml",
         state_dir=tmp_path / "state",
         log_dir=tmp_path / "log",
+        systemd_dir=tmp_path / "systemd",
         sshd_config=sshd,
     )
     return Config(paths=paths, timezone="UTC", environment="lab")
@@ -321,6 +323,100 @@ def test_ws_listener_is_refused_when_it_equals_the_main_port(tmp_path: Path) -> 
     with pytest.raises(ValidationError, match="main SSH listener"):
         manager(config, runner).add_ws_listener(22)
     assert config.paths.sshd_config.read_text(encoding="utf-8") == original
+
+
+def test_the_effective_port_is_read_when_no_port_directive_exists(tmp_path: Path) -> None:
+    """Stock Ubuntu comments out "Port"; sshd still reports its default."""
+    config = make_config(tmp_path, "#Port 22\n")
+    runner = PortRunner(ports={22: "tcp"})
+    assert manager(config, runner).effective_port() == 22
+
+
+def test_status_reports_the_daemon_port_when_the_file_has_no_port(tmp_path: Path) -> None:
+    config = make_config(tmp_path, "#Port 22\n")
+    runner = PortRunner(ports={22: "tcp"})
+    status = manager(config, runner).status()
+    assert status.port == 22
+    assert status.source == "sshd -T"
+    assert status.listening is True
+
+
+def test_add_ws_listener_uses_ssh_socket_when_socket_activation_is_active(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path, "#Port 22\n")
+    runner = PortRunner(
+        ports={22: "tcp"},
+        socket_activation=True,
+        ssh_active=False,
+        new_port=10022,
+        keep_old_listener=True,
+    )
+    change = manager(config, runner).add_ws_listener(10022)
+    drop_in = config.paths.systemd_dir / "ssh.socket.d" / ssh_manager.WS_SOCKET_FILE
+    assert drop_in.is_file()
+    assert "ListenStream=127.0.0.1:10022" in drop_in.read_text(encoding="utf-8")
+    assert change.action == "add"
+    assert change.reloaded_unit == "ssh.socket"
+    assert 22 in runner.ports and 10022 in runner.ports
+    assert any(command.argv[:2] == ("systemctl", "restart") for command in runner.commands)
+    assert any(command.argv[:2] == ("systemctl", "daemon-reload") for command in runner.commands)
+    assert "Port 10022" not in config.paths.sshd_config.read_text(encoding="utf-8")
+
+
+def test_remove_ws_listener_removes_the_ssh_socket_dropin(tmp_path: Path) -> None:
+    config = make_config(tmp_path, "#Port 22\n")
+    runner = PortRunner(
+        ports={22: "tcp"},
+        socket_activation=True,
+        ssh_active=False,
+        new_port=10022,
+        keep_old_listener=True,
+    )
+    manager(config, runner).add_ws_listener(10022)
+    drop_in = config.paths.systemd_dir / "ssh.socket.d" / ssh_manager.WS_SOCKET_FILE
+    runner.new_port = None
+    runner.remove_port = 10022
+    change = manager(config, runner).remove_ws_listener(10022)
+    assert change.action == "remove"
+    assert not drop_in.exists()
+    assert 22 in runner.ports and 10022 not in runner.ports
+
+
+def test_an_unmanaged_ssh_socket_dropin_is_not_overwritten(tmp_path: Path) -> None:
+    config = make_config(tmp_path, "#Port 22\n")
+    drop_in = config.paths.systemd_dir / "ssh.socket.d" / ssh_manager.WS_SOCKET_FILE
+    drop_in.parent.mkdir(parents=True)
+    drop_in.write_text("[Socket]\nListenStream=0.0.0.0:2222\n", encoding="utf-8")
+    runner = PortRunner(ports={22: "tcp"}, socket_activation=True, ssh_active=False)
+    with pytest.raises(ValidationError, match="not managed"):
+        manager(config, runner).add_ws_listener(10022)
+    assert "0.0.0.0:2222" in drop_in.read_text(encoding="utf-8")
+
+
+def test_a_socket_listener_on_a_busy_port_is_refused(tmp_path: Path) -> None:
+    config = make_config(tmp_path, "#Port 22\n")
+    runner = PortRunner(ports={22: "tcp", 10022: "nginx"}, socket_activation=True, ssh_active=False)
+    with pytest.raises(ValidationError, match="already listening"):
+        manager(config, runner).add_ws_listener(10022)
+    drop_in = config.paths.systemd_dir / "ssh.socket.d" / ssh_manager.WS_SOCKET_FILE
+    assert not drop_in.exists()
+
+
+def test_a_failed_ssh_socket_restart_rolls_the_dropin_back(tmp_path: Path) -> None:
+    config = make_config(tmp_path, "#Port 22\n")
+    runner = PortRunner(
+        ports={22: "tcp"},
+        socket_activation=True,
+        ssh_active=False,
+        new_port=10022,
+        keep_old_listener=True,
+        fail_reload=True,
+    )
+    with pytest.raises(BackendError, match="restart ssh.socket"):
+        manager(config, runner).add_ws_listener(10022)
+    drop_in = config.paths.systemd_dir / "ssh.socket.d" / ssh_manager.WS_SOCKET_FILE
+    assert not drop_in.exists()
 
 
 def test_socket_activation_is_refused_with_an_explanation(tmp_path: Path) -> None:

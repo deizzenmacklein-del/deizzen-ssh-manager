@@ -12,7 +12,7 @@ only "verified" when the check ran and its result was seen.
 | A stored limit is enforced by PAM at login | second `ssh` session refused with `There were too many logins for '<user>'` (exit status 254); limit 2 refused the third session; removing the limit let the next session through | Amazon Linux 2023, Ubuntu 22.04.5, Ubuntu 24.04.5 |
 | The password on the receipt is the real one | the printed password authenticated a real `ssh` login | all three hosts |
 | Detection follows the distribution's PAM chain | Ubuntu ships `session required pam_limits.so` in `/etc/pam.d/sshd`; the Red Hat family reaches it through `session include password-auth`; both are detected, a non-session include is not | unit tests plus the three hosts |
-| Ubuntu 22.04 and 24.04 compatibility | 1000-test suite on Python 3.10.22/3.12.16 with Nginx 1.30.7 (996 passed with 3 Nginx-test failures before the correction); the 797-test Phase 7 suite also passed on the distro Pythons. `deizzen diagnose`, account lifecycle, PAM enforcement, systemd 249/255 validation, and booted systemd runs with relay, Nginx, Xray, timers, port change and reboots | Ubuntu base images and booted QEMU guests, 22.04.5/24.04.3; the booted guests ran scripted operational checks, not the full suite |
+| Ubuntu 22.04 and 24.04 compatibility | 1011-test suite on Python 3.10.22/3.12.16 with Nginx 1.30.7 (996 passed with 3 Nginx-test failures before the correction); the 797-test Phase 7 suite also passed on the distro Pythons. `deizzen diagnose`, account lifecycle, PAM enforcement, systemd 249/255 validation, and booted systemd runs with relay, Nginx, Xray, timers, port change and reboots | Ubuntu base images and booted QEMU guests, 22.04.5/24.04.3; the booted guests ran scripted operational checks, not the full suite |
 | No password reaches a log, the database or a command line | `grep` over `application.log` and `audit.log` after a full lifecycle | development host |
 | Per-account bandwidth is measured, not estimated | a real 4 MiB transfer attributed to the right account to the byte (`bytes_acked:5681942` stored as `5681942`), a second sample adding `0 B`, unrelated connections excluded | Ubuntu 22.04.5 with a real `sshd` and client |
 | An exhausted SSH quota really stops the account | quota 1 MiB -> `1 suspended`; `/usr/sbin/nologin`, locked password, both open sessions terminated, next login `Permission denied` (exit 5); raise quota + `activate` restored login | Ubuntu 22.04.5 |
@@ -165,9 +165,11 @@ identity that appears on a later sample.
   recreates Linux users or Xray clients (ORB-011).
 * A production-like network, external firewall/NAT behaviour and a public DNS
   change (ORB-009/ORB-016).
-* OpenSSH socket activation (`ssh.socket`). `ssh-port set` refuses it with an
-  explanation because the socket unit owns the port; the verified path is
-  `ssh.service`.
+* A booted socket-activated guest for the relay drop-in. `ssh-port set` refuses
+  a main-port change because the socket unit owns that listener. The relay's
+  separate loopback listener is now written to a managed `ssh.socket` drop-in
+  and covered by simulated tests, but no socket-activated Ubuntu guest was
+  booted in this pass.
 
 ## Phase 7 evidence (2026-12-17)
 
@@ -467,9 +469,11 @@ listener:
 5. Repeat on both Ubuntu targets and record the listeners before and after a
    reboot. A second `Port` directive for the relay listener is a separate,
    deliberate step; `ssh-port set` refuses more than one active `Port` so it
-   cannot silently remove the dedicated SSH-WS listener. A host using
-   `ssh.socket` is refused because the socket unit, not `sshd_config`, owns the
-   listening port; the recipe above assumes `ssh.service`.
+   cannot silently remove the dedicated SSH-WS listener. On `ssh.socket` the
+   main port is refused because the socket unit, not `sshd_config`, owns that
+   listener; the relay's loopback listener is added to a managed
+   `ssh.socket.d/99-deizzen-ssh-ws.conf` drop-in instead, so this recipe works
+   on both service and socket-activated hosts.
 
 ### ORB-004: automatic sampler (run on booted Ubuntu; result recorded above)
 
@@ -1140,7 +1144,7 @@ pytest -q tests/test_nginx.py
 # 8 passed on Python 3.10.22 and 3.12.16
 
 pytest
-# 1000 passed on Python 3.10.22 and 3.12.16
+# 1011 passed on Python 3.10.22 and 3.12.16
 
 ruff check .                  # clean
 ruff format --check .         # clean
@@ -1177,3 +1181,76 @@ including the saved domain.
   Nginx, but the first real CI run is the proof.
 * No third-party HTTP Custom/Android client, public ACME issuance, or production
   VPS was used.
+
+
+## Final installation repair (2026-12-18)
+
+The preceding follow-up reported a 12-file fix for four defects found by a
+genuine booted-Ubuntu install. That working tree was never committed: this
+repository at `320b661` still had all four defects and `git status` was clean,
+so the claimed fix could not be re-verified or preserved. The four were
+re-implemented here, each with a regression test.
+
+### Defects and corrections
+
+1. **Installer deadline.** Every command inherited the 60-second default, so a
+   slow `python -m venv` or pip download could be killed mid-install. `Command`
+   now carries an optional `timeout`; only the venv and pip steps get the
+   installer's 900-second deadline. A hung `ss` or `systemctl` still stops after
+   the short default.
+2. **Setup did not install the relay.** `deizzen setup --relay` called
+   `relay set-port <configured port>`. The installer had just written that same
+   port to `deizzen.yaml`, and `set-port` returned "nothing changed" before
+   writing or starting `deizzen-ssh-ws.service`. Setup now calls
+   `relay install`, which writes, enables, starts and verifies the unit.
+3. **Socket-activated hosts.** `ssh-port ws-add` refused every host running
+   `ssh.socket` (stock Ubuntu 24.04). It now writes a managed
+   `ssh.socket.d/99-deizzen-ssh-ws.conf` containing one loopback
+   `ListenStream`, reloads systemd, restarts `ssh.socket`, verifies that both
+   the public and loopback listeners exist, and restores the previous drop-in
+   on failure. The public SSH socket is untouched and a main-port change still
+   refuses socket activation.
+4. **SSH port on stock Ubuntu.** There is no active `Port` line in the shipped
+   `sshd_config`, so receipts and the dashboard showed "SSH port: not
+   configured". `resolved_ssh_port` now asks `sshd -T` when the file has no
+   directive, excluding the dedicated relay listener. If the daemon cannot be
+   read the value stays `None`, never a guess.
+
+### Commands and results
+
+```bash
+# Amazon Linux 2023, nginx 1.30.7, Python 3.10.22 and 3.12.16
+pytest
+# 1011 passed on both (1000 before; 11 new regression tests)
+ruff check .                  # clean
+ruff format --check .         # clean
+mypy --strict                 # clean (101 source files)
+```
+
+A real CLI check on this Amazon Linux host used a temporary `deizzen.yaml`, a
+comment-only `sshd_config` (`#Port 22`) and a generated host key:
+
+```bash
+DEIZZEN_CONFIG=/tmp/orbit-smoke/deizzen.yaml deizzen ssh-port status
+# Port       : 22
+# Source     : sshd -T
+```
+
+New tests cover a per-command timeout and the enforced default
+(`tests/test_run.py`), the long venv/pip deadline (`tests/test_installer.py`),
+setup installing rather than re-setting the relay
+(`tests/test_bootstrap.py`), the `sshd -T` port fallback
+(`tests/test_commands.py`, `tests/test_ssh_port.py`), and the socket drop-in
+add/remove, unmanaged-file refusal, busy-port refusal and restart rollback
+(`tests/test_ssh_port.py`). No test uses a real `ssh.socket`; the socket runner
+is simulated.
+
+### Still not proven by this pass
+
+* A booted Ubuntu 22.04/24.04 guest with `ssh.socket` active for the new relay
+  drop-in, and a full clean one-command install that includes it. ORB-010 stays
+  `IMPLEMENTED BUT NOT FULLY VERIFIED`.
+* A public-CA ACME issuance, a third-party HTTP Custom/Android client, an
+  encrypted or off-host backup, and a clean-host restore.
+* The owner's production VPS. It was not accessed, and nothing was merged,
+  pushed or deployed from the development sandbox.

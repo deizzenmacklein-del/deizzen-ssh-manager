@@ -7,6 +7,7 @@ themselves with real provisioning against a fake machine, so behaviour such as
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -93,6 +94,15 @@ def add_process(context: commands.AppContext, pid: int, uid: int, name: str = "s
 
 def create(context: commands.AppContext, username: str = "alice") -> str:
     return commands.create_ssh_account(context, username, PASSWORD, "30d", "10G")
+
+
+def test_the_ssh_port_falls_back_to_the_daemon_when_the_config_has_none(
+    context: commands.AppContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context.config = replace(context.config, ssh_port=None)
+    context.config.paths.sshd_config.write_text("#Port 22\n", encoding="utf-8")
+    monkeypatch.setattr("deizzen.ssh_manager.shutil.which", lambda name: "sshd")
+    assert commands.resolved_ssh_port(context) == (22, "sshd -T")
 
 
 def test_create_returns_a_receipt_with_server_details(context: commands.AppContext) -> None:

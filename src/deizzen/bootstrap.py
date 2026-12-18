@@ -299,7 +299,7 @@ def _install_relay(
         return
     collector.run(
         "SSH-WS relay",
-        lambda: commands.relay_set_port(context, str(public)),
+        lambda: commands.relay_install(context),
         f"public port {public} -> 127.0.0.1:{listener}",
     )
 

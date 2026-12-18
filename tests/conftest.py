@@ -64,6 +64,7 @@ class FakeHost:
             "chage": self._chage,
             "userdel": self._userdel,
             "ss": self._ss,
+            "sshd": self._sshd,
             "kill": self._kill,
             "systemctl": self._systemctl,
         }
@@ -83,6 +84,11 @@ class FakeHost:
         )
 
     # -- command handlers -------------------------------------------------- #
+
+    def _sshd(self, command: Command) -> CommandResult:
+        if "-T" in command.argv:
+            return CommandResult(command=command, returncode=0, stdout="port 22\n")
+        return CommandResult(command=command, returncode=0)
 
     def _useradd(self, command: Command) -> CommandResult:
         argv = list(command.argv[1:])

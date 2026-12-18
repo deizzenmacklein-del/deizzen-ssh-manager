@@ -309,13 +309,16 @@ def resolved_ssh_port(context: AppContext) -> tuple[int | None, str]:
     """The SSH port sshd uses, and where the number came from."""
     if context.config.ssh_port is not None:
         return context.config.ssh_port, "deizzen.yaml"
-    reading = resolve_ssh_port(
-        context.config.paths.sshd_config,
-        exclude=(context.config.ssh_ws_listener_port,)
-        if context.config.ssh_ws_listener_port
-        else (),
-    )
-    return reading.port, (reading.source if reading.port else "")
+    excluded = (context.config.ssh_ws_listener_port,) if context.config.ssh_ws_listener_port else ()
+    reading = resolve_ssh_port(context.config.paths.sshd_config, exclude=excluded)
+    if reading.port is not None:
+        return reading.port, reading.source
+    # Stock Ubuntu ships no active "Port" line; sshd still listens on its
+    # compiled-in default. Ask the daemon instead of showing no port at all.
+    effective = SshdPortManager(context.config, context.runner).effective_port(excluded)
+    if effective is not None:
+        return effective, "sshd -T"
+    return None, ""
 
 
 def scan_sessions(context: AppContext) -> SessionReading:

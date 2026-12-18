@@ -297,6 +297,12 @@ WS_LISTENER_BEGIN = "# BEGIN DEIZZEN ORBIT managed SSH-WebSocket listener"
 WS_LISTENER_END = "# END DEIZZEN ORBIT managed SSH-WebSocket listener"
 WS_LISTENER_FILE = "99-deizzen-ssh-ws.conf"
 
+#: Socket-activated hosts ignore ``sshd_config`` listeners, so the relay
+#: listener lives in a managed drop-in for ``ssh.socket`` instead.
+WS_SOCKET_BEGIN = "# BEGIN DEIZZEN ORBIT managed SSH-WebSocket socket listener"
+WS_SOCKET_END = "# END DEIZZEN ORBIT managed SSH-WebSocket socket listener"
+WS_SOCKET_FILE = "99-deizzen-ssh-ws.conf"
+
 
 @dataclass(frozen=True)
 class SshWsListenerChange:
@@ -559,6 +565,47 @@ def _remove_managed_block(text: str) -> str | None:
     return text[:begin] + text[end:]
 
 
+def _ws_socket_block(port: int) -> str:
+    """One loopback socket listener added to the existing public one."""
+    return (
+        "\n".join(
+            [
+                WS_SOCKET_BEGIN,
+                "[Socket]",
+                f"ListenStream=127.0.0.1:{port}",
+                WS_SOCKET_END,
+            ]
+        )
+        + "\n"
+    )
+
+
+def _replace_socket_block(text: str, block: str) -> str | None:
+    begin = text.find(WS_SOCKET_BEGIN)
+    if begin < 0:
+        return None
+    end = text.find(WS_SOCKET_END, begin)
+    if end < 0:
+        return None
+    end += len(WS_SOCKET_END)
+    while end < len(text) and text[end] in "\r\n":
+        end += 1
+    return text[:begin] + block + text[end:]
+
+
+def _remove_socket_block(text: str) -> str | None:
+    begin = text.find(WS_SOCKET_BEGIN)
+    if begin < 0:
+        return None
+    end = text.find(WS_SOCKET_END, begin)
+    if end < 0:
+        return None
+    end += len(WS_SOCKET_END)
+    while end < len(text) and text[end] in "\r\n":
+        end += 1
+    return text[:begin] + text[end:]
+
+
 class SshdPortManager:
     """Change one SSH listener port with validation, backup and rollback.
 
@@ -625,10 +672,17 @@ class SshdPortManager:
         return self._probe.status(ServiceSpec("ssh.socket", "OpenSSH socket")).state
 
     def status(self) -> SshPortStatus:
-        reading = resolve_ssh_port(
-            self.config_path,
-            exclude=(self.config.ssh_ws_listener_port,) if self.config.ssh_ws_listener_port else (),
-        )
+        excluded = (self.config.ssh_ws_listener_port,) if self.config.ssh_ws_listener_port else ()
+        reading = resolve_ssh_port(self.config_path, exclude=excluded)
+        port = reading.port
+        source = reading.source
+        if port is None:
+            # Stock Ubuntu has no active Port line; report the daemon's value
+            # rather than claiming the port is not configured.
+            effective = self.effective_port(excluded)
+            if effective is not None:
+                port = effective
+                source = "sshd -T"
         unit, state, detail = self._service()
         if self._socket_activation() is ServiceState.RUNNING and state is not ServiceState.RUNNING:
             detail = (
@@ -636,15 +690,15 @@ class SshdPortManager:
                 "sshd_config Port directive is not the listening socket"
             )
         listening = False
-        if reading.port is not None:
+        if port is not None:
             try:
-                listening = reading.port in self._listen_ports()
+                listening = port in self._listen_ports()
             except OSError as exc:  # pragma: no cover - /proc is always present
                 detail = f"{detail}; cannot read listeners: {exc}".strip("; ")
         messages = [message for message in (detail, reading.detail) if message]
         return SshPortStatus(
-            port=reading.port,
-            source=reading.source,
+            port=port,
+            source=source,
             service_unit=unit,
             service_state=state,
             listening=listening,
@@ -816,6 +870,10 @@ class SshdPortManager:
     def ws_listener_path(self) -> Path:
         return self.config_path.parent / "sshd_config.d" / WS_LISTENER_FILE
 
+    @property
+    def ws_socket_path(self) -> Path:
+        return self.config.paths.systemd_dir / "ssh.socket.d" / WS_SOCKET_FILE
+
     def _bindings(self, port: int) -> tuple[str, ...]:
         """Addresses the running host reports for one listening port."""
         try:
@@ -860,11 +918,7 @@ class SshdPortManager:
         is accepted.
         """
         port = _parse_port(value)
-        if self._socket_activation() is ServiceState.RUNNING:
-            raise ValidationError(
-                "this host uses OpenSSH socket activation (ssh.socket); the relay listener "
-                "must be added to the socket unit manually, which DEIZZEN will not edit"
-            )
+        socket_activated = self._socket_activation() is ServiceState.RUNNING
         status = self.status()
         base = self.config.ssh_port or status.port or self._effective_port()
         if port == base:
@@ -880,6 +934,8 @@ class SshdPortManager:
         ):
             if other == port:
                 raise ValidationError(f"port {port} is already assigned to {label}")
+        if socket_activated:
+            return self._add_socket_listener(port, base)
         directives = find_port_directives(self.config_path)
         managed_path: Path | None = None
         for candidate_path in (self.ws_listener_path, self.config_path):
@@ -1015,6 +1071,8 @@ class SshdPortManager:
     def remove_ws_listener(self, value: str | int | None = None) -> SshWsListenerChange:
         """Remove only the marked SSH-WebSocket listener, never the main port."""
         port = _parse_port(value if value is not None else (self.config.ssh_ws_listener_port or 0))
+        if self._socket_activation() is ServiceState.RUNNING:
+            return self._remove_socket_listener(port)
         status = self.status()
         unit = status.service_unit
         if unit is None:
@@ -1078,6 +1136,150 @@ class SshdPortManager:
             notes=("the main SSH listener and every existing session were left alone",),
         )
 
+    def _add_socket_listener(self, port: int, base: int) -> SshWsListenerChange:
+        """Add a second listener through a managed ``ssh.socket`` drop-in.
+
+        Socket activation owns the listening sockets, so a ``ListenAddress`` in
+        ``sshd_config`` is ignored. The drop-in adds only a loopback stream and
+        leaves the public SSH socket untouched; the unit is restarted (not
+        stopped) so established sessions survive.
+        """
+        target = self.ws_socket_path
+        saved = _read_with_mode(target)
+        existing = saved[0] if saved is not None else ""
+        if saved is not None and WS_SOCKET_BEGIN not in existing:
+            raise ValidationError(
+                f"{target} exists and is not managed by DEIZZEN; refusing to overwrite it"
+            )
+        managed = f"ListenStream=127.0.0.1:{port}" in existing
+        if port in self._listen_ports():
+            if managed:
+                return SshWsListenerChange(
+                    "already present",
+                    port,
+                    reloaded_unit="ssh.socket",
+                    notes=(f"port {port} is already configured and listening",),
+                )
+            raise ValidationError(
+                f"port {port} is already listening; stop that service or choose another port"
+            )
+        candidate = _replace_socket_block(existing, _ws_socket_block(port))
+        if candidate is None:
+            separator = "" if not existing or existing.endswith("\n") else "\n"
+            candidate = existing + separator + _ws_socket_block(port)
+        if self.dry_run:
+            return SshWsListenerChange(
+                "add",
+                port,
+                changed=(target,),
+                reloaded_unit="ssh.socket",
+                notes=(
+                    f"would write {target.name}, restart ssh.socket and verify ports "
+                    f"{base} and {port}",
+                ),
+                dry_run=True,
+            )
+        previous: dict[Path, tuple[str, int] | None] = {target: saved}
+        backup_dir = self._backup(previous)
+        try:
+            _atomic_write(target, candidate, saved[1] if saved is not None else 0o644)
+            self._systemctl("daemon-reload")
+            self._systemctl("restart", "ssh.socket")
+            self._verify_ws_listener(port, base)
+        except Exception as exc:
+            self._restore(previous)
+            with contextlib.suppress(BackendError):
+                self._systemctl("daemon-reload")
+            with contextlib.suppress(BackendError):
+                self._systemctl("restart", "ssh.socket")
+            if isinstance(exc, (ValidationError, BackendError)):
+                raise
+            raise BackendError(
+                f"the SSH-WebSocket socket listener failed and was rolled back: {exc}"
+            ) from exc
+        banner = self._read_banner(port)
+        return SshWsListenerChange(
+            "add",
+            port,
+            changed=(target,),
+            backup_dir=backup_dir,
+            reloaded_unit="ssh.socket",
+            banner=banner,
+            notes=(
+                "the public SSH socket was not changed",
+                "only a loopback stream was added; sshd receives the accepted socket",
+                "the firewall/NAT is outside DEIZZEN and cannot be verified",
+            ),
+        )
+
+    def _remove_socket_listener(self, port: int) -> SshWsListenerChange:
+        """Remove only the managed listener from ``ssh.socket``."""
+        target = self.ws_socket_path
+        saved = _read_with_mode(target)
+        if saved is None or WS_SOCKET_BEGIN not in saved[0]:
+            return SshWsListenerChange(
+                "absent",
+                port,
+                notes=("no DEIZZEN-managed ssh.socket listener was found",),
+            )
+        candidate = _remove_socket_block(saved[0])
+        if candidate is None:
+            raise ValidationError(f"the managed block in {target} could not be parsed")
+        base = self.config.ssh_port or self._effective_port()
+        if self.dry_run:
+            return SshWsListenerChange(
+                "remove",
+                port,
+                changed=(target,),
+                reloaded_unit="ssh.socket",
+                notes=(f"would remove the managed block from {target} and restart ssh.socket",),
+                dry_run=True,
+            )
+        previous: dict[Path, tuple[str, int] | None] = {target: saved}
+        backup_dir = self._backup(previous)
+        try:
+            if candidate.strip():
+                _atomic_write(target, candidate, saved[1])
+            else:
+                target.unlink(missing_ok=True)
+            self._systemctl("daemon-reload")
+            self._systemctl("restart", "ssh.socket")
+            self._verify_ws_listener_removed(port, base)
+        except Exception as exc:
+            self._restore(previous)
+            with contextlib.suppress(BackendError):
+                self._systemctl("daemon-reload")
+            with contextlib.suppress(BackendError):
+                self._systemctl("restart", "ssh.socket")
+            if isinstance(exc, (ValidationError, BackendError)):
+                raise
+            raise BackendError(
+                f"removing the SSH-WebSocket socket listener failed and was rolled back: {exc}"
+            ) from exc
+        return SshWsListenerChange(
+            "remove",
+            port,
+            changed=(target,),
+            backup_dir=backup_dir,
+            reloaded_unit="ssh.socket",
+            notes=("the public SSH socket and every existing session were left alone",),
+        )
+
+    def _systemctl(self, *arguments: str) -> None:
+        result = self.runner.run(
+            Command.of(
+                "systemctl",
+                *arguments,
+                description="systemd " + " ".join(arguments),
+                env={"LC_ALL": "C"},
+            )
+        )
+        if not result.ok:
+            raise BackendError(
+                f"systemctl {' '.join(arguments)} failed: "
+                + (result.output() or "no output from systemctl")
+            )
+
     def _verify_ws_listener(self, port: int, base: int) -> None:
         deadline = time.monotonic() + self.timeout
         while True:
@@ -1120,7 +1322,7 @@ class SshdPortManager:
                 )
             time.sleep(0.25)
 
-    def _effective_port(self) -> int:
+    def _effective_port(self, excluded: frozenset[int] = frozenset()) -> int:
         result = self.runner.run(
             Command.of(
                 self._sshd(),
@@ -1140,7 +1342,7 @@ class SshdPortManager:
             fields = raw.split()
             if len(fields) == 2 and fields[0].lower() == "port" and fields[1].isdigit():
                 value = int(fields[1])
-                if value not in ports:
+                if value not in ports and value not in excluded:
                     ports.append(value)
         if not ports:
             raise BackendError("sshd -T did not report an effective port")
@@ -1151,6 +1353,19 @@ class SshdPortManager:
                 + "); change them manually"
             )
         return ports[0]
+
+    def effective_port(self, exclude: Iterable[int] = ()) -> int | None:
+        """The port sshd itself reports, or ``None`` when it cannot be read.
+
+        Stock Ubuntu has no ``Port`` directive at all, so the configuration
+        reader returns nothing even though sshd listens on 22. This fallback
+        asks sshd for its effective value; ``exclude`` drops the dedicated
+        relay listener so a receipt shows the direct SSH port.
+        """
+        try:
+            return self._effective_port(frozenset(exclude))
+        except BackendError:
+            return None
 
     def _validate(self) -> None:
         result = self.runner.run(

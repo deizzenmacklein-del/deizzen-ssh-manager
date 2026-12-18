@@ -181,6 +181,19 @@ def test_install_writes_config_venv_launcher_and_migrates(tmp_path: Path) -> Non
     assert installer.verify(paths).failed is False
 
 
+def test_slow_install_steps_do_not_inherit_the_short_command_deadline(tmp_path: Path) -> None:
+    paths = temp_paths(tmp_path)
+    runner = FakeInstallRunner()
+    installer.install(
+        installer.InstallOptions(source=REPO, paths=paths), runner=runner, report=good_preflight()
+    )
+    slow = [
+        command for command in runner.commands if "venv" in command.argv or "pip" in command.argv
+    ]
+    assert len(slow) == 2
+    assert all(command.timeout == installer.INSTALL_COMMAND_TIMEOUT for command in slow)
+
+
 def test_existing_config_is_preserved_on_upgrade(tmp_path: Path) -> None:
     paths = temp_paths(tmp_path)
     runner = FakeInstallRunner()

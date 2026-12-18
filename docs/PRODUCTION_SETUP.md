@@ -210,15 +210,20 @@ sudo deizzen ssh-port ws-add 10022 --yes
 This writes one marked `ListenAddress 127.0.0.1:10022` block (or a marked
 global block when the host has no `sshd_config.d` include), runs `sshd -t`,
 reloads SSH, verifies that both the direct and relay ports answer, and restores
-the previous file on failure. The explicit loopback address is deliberate: a
+the previous file on failure. On a socket-activated host it instead writes a
+managed `ssh.socket.d/99-deizzen-ssh-ws.conf` with one loopback
+`ListenStream`, restarts `ssh.socket`, checks both listeners, and restores the
+drop-in if the restart fails; the public SSH socket is not changed. The explicit loopback address is deliberate: a
 bare `Port 10022` would be a second public SSH entrance. If the existing config
 has no `ListenAddress`, DEIZZEN first writes the addresses sshd currently uses
 for the direct port, so the new loopback line cannot replace the main public
 listener. It refuses if those addresses cannot be observed. `ws-remove --yes`
 removes only that block.
 
-Then install the relay and choose the public port. `relay set-port` works when
-`ssh_ws_port` is still unset, so this is the first-time setup path:
+Then install the relay and choose the public port. `deizzen setup --relay`
+installs the unit for the port already in `deizzen.yaml`; on a manual host,
+`relay set-port` works when `ssh_ws_port` is still unset, so this is the
+first-time setup path:
 
 ```bash
 sudo deizzen relay set-port 8080

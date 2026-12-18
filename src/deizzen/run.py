@@ -35,6 +35,9 @@ class Command:
     description: str = ""
     sensitive: bool = False
     env: Mapping[str, str] | None = None
+    #: Overrides the runner deadline for this command only. Package installs
+    #: and virtual environments routinely exceed the short default.
+    timeout: float | None = None
 
     def __post_init__(self) -> None:
         if not self.argv:
@@ -48,6 +51,7 @@ class Command:
         description: str = "",
         sensitive: bool = False,
         env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
     ) -> Command:
         return cls(
             argv=tuple(argv),
@@ -55,6 +59,7 @@ class Command:
             description=description,
             sensitive=sensitive,
             env=env,
+            timeout=timeout,
         )
 
     def label(self) -> str:
@@ -106,7 +111,7 @@ class SubprocessRunner:
                 input=command.stdin,
                 capture_output=True,
                 text=True,
-                timeout=self._timeout,
+                timeout=command.timeout if command.timeout is not None else self._timeout,
                 check=False,
                 env={**os.environ, **command.env} if command.env else None,
             )

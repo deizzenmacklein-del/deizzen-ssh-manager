@@ -64,8 +64,9 @@ open work by ID so it cannot disappear between phases.
   the candidate with `sshd -t`, reloads without terminating the current session,
   reads the new SSH banner, confirms the old port closed and restores everything
   on failure. The same action is under More Actions -> SSH SERVICE & PORT. A
-  host using `ssh.socket` is refused with instructions, because the socket unit
-  owns the port rather than `sshd_config`.
+  host using `ssh.socket` refuses a main-port change, because the socket unit
+  owns that listener; the relay's separate loopback listener is added through a
+  managed `ssh.socket` drop-in instead.
 
 **Xray proxy accounts**
 
@@ -293,7 +294,7 @@ open work by ID so it cannot disappear between phases.
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest` (1000 passed on Python 3.10.22 and 3.12.16 with Nginx 1.30.7 installed, so the Nginx configuration suite runs rather than being omitted), `ruff check`, `ruff format --check` and `mypy --strict` pass on both. CI installs Nginx before the tests. A previous full run on Python 3.10.22 and 3.12.16 was 978 passed; the 978-test run before this follow-up also covered Ubuntu 22.04.5 (3.10.12) and 24.04.3 (3.12.3) inside the guests. The new installer/bootstrap/TLS tests are simulated; a real pinned Xray download and `run -test` check are recorded in `docs/VERIFICATION.md`. No third-party app imported a generated client file |
+| Tests, lint, format, strict typing | `pytest` (1011 passed on Python 3.10.22 and 3.12.16 with Nginx 1.30.7 installed, so the Nginx configuration suite runs rather than being omitted), `ruff check`, `ruff format --check` and `mypy --strict` pass on both. CI installs Nginx before the tests. A previous full run on Python 3.10.22 and 3.12.16 was 978 passed; the 978-test run before this follow-up also covered Ubuntu 22.04.5 (3.10.12) and 24.04.3 (3.12.3) inside the guests. The new installer/bootstrap/TLS tests are simulated; a real pinned Xray download and `run -test` check are recorded in `docs/VERIFICATION.md`. No third-party app imported a generated client file |
 | Installer | Ran end to end on official Ubuntu 22.04.5 and 24.04.5 root filesystems in the Phase 7 verification: preflight passed, venv built, the package installed, the launcher and config were written, schema 8 was created, `deizzen diagnose` ran, and a second `--upgrade` kept the configuration and database. The current one-command component setup is covered by `tests/test_installer.py` and `tests/test_bootstrap.py`; the latest container had no Ubuntu/systemd host to boot |
 | Administrator roles | On those Ubuntu trees: the first owner bootstrapped the model, `login` created a `0600` session, `backup create` was refused without a session, a viewer was refused `backup:create` while account reads still worked, and the audit rows were written |
 | Backup and restore | Created, listed, verified and restored on the Ubuntu trees and in the test suite; the restore kept accounts, settings and audit history, wrote a safety archive, migrated schema 8 and reported the files it replaced |

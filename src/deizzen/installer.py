@@ -60,6 +60,12 @@ REQUIRED_COMMANDS = (
 #: the operator must resolve; the installer does not stop the process.
 WATCHED_PORTS = (22, 80, 443)
 
+#: The default 60-second command deadline is right for an account operation but
+#: too short for ``python -m venv`` and pip on a slow VPS or mirror. Those two
+#: steps get this longer deadline; every other installer command keeps the
+#: short one so a hung ``ss`` or ``systemctl`` cannot stall the run.
+INSTALL_COMMAND_TIMEOUT = 900.0
+
 #: Defaults and safe fallbacks for the listeners ORBIT owns. The first item is
 #: the preferred port; the rest are tried in order when it is already occupied.
 #: 80 is skipped when an HTTP-01 certificate is planned, because the challenge
@@ -998,6 +1004,7 @@ def install(
             effective_runner,
             (sys.executable or "python3", "-m", "venv", str(venv)),
             commands,
+            timeout=INSTALL_COMMAND_TIMEOUT,
         )
     marker_text = marker.read_text(encoding="utf-8") if marker.is_file() else ""
     if source_token not in marker_text or not _package_imports(venv):
@@ -1012,6 +1019,7 @@ def install(
                 str(options.source),
             ),
             commands,
+            timeout=INSTALL_COMMAND_TIMEOUT,
         )
         marker.write_text(f"{__version__}\n{options.source}\n{source_token}\n", encoding="utf-8")
         os.chmod(marker, 0o600)
@@ -1084,8 +1092,14 @@ def _package_imports(venv: Path) -> bool:
     return result.returncode == 0
 
 
-def _run(runner: CommandRunner, argv: Sequence[str], transcript: list[str]) -> None:
-    command = Command.of(*argv, description="installer step")
+def _run(
+    runner: CommandRunner,
+    argv: Sequence[str],
+    transcript: list[str],
+    *,
+    timeout: float | None = None,
+) -> None:
+    command = Command.of(*argv, description="installer step", timeout=timeout)
     result: CommandResult = runner.run(command)
     transcript.append(" ".join(argv))
     if not result.ok:

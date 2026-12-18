@@ -136,9 +136,12 @@ run in dependency order and are safe to repeat:
 5. Install the collector, expiry and health units.
 
 A failed requested component is printed as `FAIL` and the command exits non-zero;
-completed components are kept. On a host that enables `ssh.socket`, the relay
-listener is refused because the socket unit owns the port; switch to
-`ssh.service` or add the loopback listener to the socket unit deliberately. The
+completed components are kept. The relay's loopback listener is added to the
+managed sshd configuration on a normal `ssh.service` host, or to a managed
+`ssh.socket` drop-in on a socket-activated host (stock Ubuntu 24.04, for
+example). The drop-in adds only a loopback `ListenStream`; the public SSH socket
+is left alone and restarting the socket does not end established sessions. A
+main-port change through `ssh-port set` still refuses socket activation. The
 same work is available manually:
 
 ```bash

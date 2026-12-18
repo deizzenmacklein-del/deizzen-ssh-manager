@@ -110,8 +110,8 @@ def fake_commands(monkeypatch: pytest.MonkeyPatch, calls: list[str]) -> None:
         calls.append(f"relay.listener.{port}")
         return "ok"
 
-    def set_relay_port(context: object, port: object) -> str:
-        calls.append(f"relay.port.{port}")
+    def install_relay(context: object) -> str:
+        calls.append("relay.install")
         return "ok"
 
     monkeypatch.setattr(bootstrap, "validate_pair", lambda *args, **kwargs: "valid")
@@ -121,7 +121,7 @@ def fake_commands(monkeypatch: pytest.MonkeyPatch, calls: list[str]) -> None:
     monkeypatch.setattr(commands, "xray_setup", setup_inbound)
     monkeypatch.setattr(commands, "xray_verify", lambda context: ("ok", False))
     monkeypatch.setattr(commands, "ssh_ws_listener_add", add_listener)
-    monkeypatch.setattr(commands, "relay_set_port", set_relay_port)
+    monkeypatch.setattr(commands, "relay_install", install_relay)
     monkeypatch.setattr(commands, "schedule_install", record("schedule.install"))
 
 
@@ -153,7 +153,7 @@ def test_components_are_configured_in_dependency_order(
         "xray.setup.vmess",
         "xray.setup.trojan",
         "relay.listener.10022",
-        "relay.port.8080",
+        "relay.install",
         "schedule.install",
     ]
     assert (context.config.paths.config_file.parent / "tls" / "privkey.pem").is_file()
@@ -185,7 +185,7 @@ def test_a_failed_listener_does_not_start_the_relay(
     report = bootstrap.run_setup(context, bootstrap.SetupOptions(relay=True))
     assert report.failed
     assert "relay.listener" in calls
-    assert not any(item.startswith("relay.port") for item in calls)
+    assert "relay.install" not in calls
 
 
 def test_a_failed_xray_download_is_reported_and_timers_still_install(
