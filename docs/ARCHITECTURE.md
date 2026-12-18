@@ -107,7 +107,7 @@ result instead of a guessed value:
 | `integration.py` | Read-only host inventory: components, listener owners, port conflicts and certificate discovery |
 | `xray_install.py` | Checksum-verified Xray binary install, service account and hardened unit with rollback |
 | `certificates.py` | Validate an existing certificate pair, save its paths and update managed Xray inbounds |
-| `acme.py` | Drive the host's certbot webroot challenge for issuance/renewal, then use the validated certificate path |
+| `acme.py` | Drive the host's certbot webroot or standalone HTTP-01 challenge for issuance/renewal, then validate and deploy the pair |
 | `welcome.py` | Managed SSH banner file/drop-in, `sshd -t`/`-T` validation and reload |
 | `expiry.py` | Timezone-aware expiry sweep |
 | `scheduler.py` | Systemd unit generation, timer installation, the sampling `flock` and `maintenance_runs` history |
@@ -339,9 +339,11 @@ so no hand-edited PAM file was involved.
 /usr/local/bin/deizzen         launcher (scripts/deizzen-launcher.sh)
 ```
 
-`scripts/install.sh` and `deizzen.installer` install this layout. The optional
-`deizzen-ssh-ws.service` is a separate unit installed by `deizzen relay install`;
-Nginx configuration is optional and only written by `deizzen nginx apply`.
+`scripts/install.sh` and `deizzen.installer` install this layout. The wrapper
+then calls `deizzen setup` for the selected optional components: Xray, the
+certificate publication, the protocol inbounds, the `deizzen-ssh-ws.service`
+relay and the timers. Nginx configuration remains optional and is only written
+by `deizzen nginx apply`.
 
 ## Dashboard, protocols and measurement
 

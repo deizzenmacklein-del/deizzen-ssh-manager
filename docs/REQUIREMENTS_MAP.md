@@ -196,11 +196,11 @@ as ORB-008 and ORB-009.
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Installer for Ubuntu 22.04 / 24.04 | `IMPLEMENTED AND VERIFIED` | `scripts/install.sh` + `deizzen.installer`; end-to-end on Ubuntu 22.04.5 and 24.04.5 base filesystems, preflight refuses 26.04/other releases, the tree verifies, and `--upgrade` keeps data |
+| Installer for Ubuntu 22.04 / 24.04 | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `scripts/install.sh` + `deizzen.installer`; core tree installed end to end on Ubuntu 22.04.5 and 24.04.5 base filesystems, preflight refuses 26.04/other releases, the tree verifies, and `--upgrade` keeps data. The follow-up adds free-port selection, a dependency-free preflight, internet/firewall/DNS checks and `deizzen setup` for the optional components; those new paths are covered by `tests/test_installer.py`, `tests/test_bootstrap.py` and a temporary-root run, not a new booted guest (ORB-010) |
 | Domain prompt during installation | `IMPLEMENTED AND VERIFIED` | `--domain` is validated by the installer and written once; an existing configuration is preserved. The installer warns when no domain was supplied |
 | Protocol installation, port-conflict checks | `PARTIALLY IMPLEMENTED` | `deizzen provision xray` installs a reviewed, checksum-verified Xray binary and hardened unit; `provision plan` reports OpenLiteSpeed/CyberPanel/X-UI/Nginx/Xray/relay listeners and conflicts without changing them. Nginx and the relay still need their explicit commands. `relay set-port`, `ssh-port set` and `ssh-port ws-add/ws-remove` use backup, validation, verification and rollback (ORB-016) |
 | Managed Xray binary and unit | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `xray_install.py`: SHA-256 match, one archive member, binary backup, API-only first configuration, dedicated service account, hardened unit, start rollback. Simulated tests only; the owner's VPS was not touched |
-| Certificate discovery and hand-off | `PARTIALLY IMPLEMENTED` | `provision tls` finds Let's Encrypt/acme.sh/DEIZZEN pairs, validates expiry/key match and updates managed Xray inbounds. `tls issue`/`tls renew` wrap certbot's webroot challenge and validate before deployment; no live public-CA run was possible (ORB-015) |
+| Certificate discovery and hand-off | `PARTIALLY IMPLEMENTED` | `provision tls` finds Let's Encrypt/acme.sh/DEIZZEN pairs, validates expiry/key match and updates managed Xray inbounds. `tls issue` supports a webroot or standalone HTTP-01 challenge, `tls renew` republishes a store-backed pair, and `deizzen setup` gives the `deizzen-xray` group read access to the copy; no live public-CA run was possible (ORB-015) |
 
 ## §13 Automated daily management
 

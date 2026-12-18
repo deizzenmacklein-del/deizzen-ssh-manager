@@ -2496,6 +2496,7 @@ def tls_issue(
     webroot: Path | None = None,
     services: str = "both",
     staging: bool = False,
+    standalone: bool = False,
 ) -> str:
     """Issue one ACME certificate through the host's certbot installation."""
     context.require_privileges(Permission.SETTINGS_WRITE)
@@ -2509,6 +2510,7 @@ def tls_issue(
         services=services,
         staging=staging,
         dry_run=context.dry_run,
+        standalone=standalone,
     )
     if not context.dry_run:
         with context.database.session() as connection:

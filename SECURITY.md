@@ -29,8 +29,11 @@ Do not include passwords, keys or host details in a public report.
   root-only store under `/etc/deizzen/secrets/xray` (directory 0700, file 0600),
   not to SQLite. They are passed to the engine through a temporary JSON file, not
   through argv. The `XrayCredential` representation hides both fields.
-* No TLS private key is copied by DEIZZEN. `xray setup` stores the configured
-  path in the engine configuration; the key stays where the administrator put it.
+* A manual `provision tls` records the supplied paths and leaves the original
+  key where the administrator put it. `deizzen setup` additionally publishes a
+  validated copy under `/etc/deizzen/tls` (certificate 0644, private key 0640,
+  owner root, group `deizzen-xray`), because the unprivileged engine cannot read
+  the root-only Certbot tree. The original files are never modified.
 * Administrator passwords are stored only as a salted scrypt hash
   (`scrypt$N$r$p$salt$hash`). `deizzen admin add`/`admin passwd` read the value
   from a prompt or standard input, never from argv. A login session file contains
@@ -115,17 +118,20 @@ Do not include passwords, keys or host details in a public report.
   replacement, are written atomically with mode 0600 and keep the previous file
   as a `.deizzen-backup`.
 * The installer checks the OS, architecture, Python, venv, timezone data,
-  commands, disk, memory and watched ports before writing. It does not overwrite
-  an existing configuration, does not install Xray/Nginx/relay software, takes a
-  database safety copy on upgrade, and refuses a second non-upgrade install when
-  a database exists. `--install-packages` is opt-in and installs only core
-  distribution tools.
+  commands, disk, memory, internet access, firewall and watched ports before
+  writing. It does not overwrite an existing configuration, takes a database
+  safety copy on upgrade, and refuses a second non-upgrade install when a
+  database exists. `--install-packages` is the default and installs only the
+  named distribution tools (plus `certbot` when ACME was requested);
+  `--no-install-packages` refuses instead. Optional Xray/relay/timer components
+  are installed only after an interactive choice or explicit `--with-*` flags.
 * `deizzen provision plan` is read-only. It inspects existing listeners and
   files but does not stop, start, rebind or edit them. `deizzen provision xray`
   creates a dedicated `deizzen-xray` account; its unit runs with
   `CAP_NET_BIND_SERVICE` only, not root. The Xray configuration is group-readable
-  by that service and only root can change it. A TLS key must be made readable by
-  that group explicitly; DEIZZEN never changes a private key's permissions.
+  by that service and only root can change it. `deizzen setup` publishes the TLS
+  pair to a root-owned directory with group read for `deizzen-xray`; the source
+  certificate and key are copied, never chmodded or chowned in place.
 * The relay is installed as `deizzen-ssh-ws.service` with `DynamicUser=yes`,
   `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`, `NoNewPrivileges=yes` and
   `ProtectSystem=strict`, so it has no root filesystem or credential access. It
@@ -310,11 +316,12 @@ advertised as fully verified:
    an SSH login through Nginx -> relay -> sshd worked. The guests had no network
    card, so provider firewall rules, NAT and a public DNS change were not tested.
 8. **ACME is a certbot wrapper, and no live CA run was performed.** `deizzen tls
-   issue` uses certbot's HTTP-01 webroot challenge; `deizzen tls renew` renews
-   one named certificate. Both require the distribution `certbot` and a webroot
-   already served on port 80, and both validate the pair before deployment. A
-   staging certificate is never deployed. DEIZZEN does not install certbot,
-   implement ACME itself, or change firewall/DNS records; a missing client or an
+   issue` supports certbot's HTTP-01 webroot challenge or the standalone
+   challenge (which refuses when port 80 is already listening); `deizzen tls
+   renew` renews one named certificate and republishes a store-backed pair.
+   Both validate before deployment. A staging certificate is never deployed. The
+   installer adds `certbot` when `--acme-email` is used, but DEIZZEN does not
+   implement ACME itself or change firewall/DNS records; a missing client or an
    unreachable challenge fails without touching the current configuration.
 9. **Backups are not encrypted or copied off-host by DEIZZEN.** The archive and
    sidecar are 0600 in a 0700 directory, but they are plain `tar.gz`. Encrypt the

@@ -1,10 +1,11 @@
 """Certificate issuance and renewal through the host's ACME client.
 
 DEIZZEN does not implement the ACME protocol itself. It drives ``certbot`` when
-the administrator has installed it, using the webroot challenge so an existing
-web server keeps ownership of port 80. The command is explicit: nothing here
-runs from a timer unless the administrator installs one, and every host command
-is an argv list with no shell.
+the administrator has installed it, using either the webroot challenge (an
+existing web server keeps port 80) or the standalone challenge (Certbot binds
+port 80 and refuses when another service already owns it). The command is
+explicit: nothing here runs from a timer unless the administrator installs one,
+and every host command is an argv list with no shell.
 
 After Certbot succeeds, the resulting pair is passed through the same validation
 and deployment path as a manually supplied certificate. A failed validation
@@ -17,9 +18,16 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .certificates import SERVICES, CertificateChange, apply_certificate
+from .certificates import (
+    SERVICES,
+    CertificateChange,
+    apply_certificate,
+    publish_certificate,
+    validate_pair,
+)
 from .config import Config
 from .errors import BackendError, ValidationError
+from .netcheck import check_ports
 from .run import Command, CommandRunner
 from .validation import validate_domain
 
@@ -113,40 +121,61 @@ def issue_certificate(
     services: str = "both",
     staging: bool = False,
     dry_run: bool = False,
+    standalone: bool = False,
 ) -> AcmeReading:
-    """Request a certificate with the HTTP-01 webroot challenge."""
+    """Request a certificate with the HTTP-01 challenge.
+
+    ``standalone`` lets Certbot bind port 80 itself, which is the only option on
+    a host with no web server yet. It is refused when port 80 is already
+    listening: taking that port from OpenLiteSpeed, Nginx or the relay would
+    break a working service and make renewal fail again later.
+    """
     name = validate_domain(domain or config.primary_domain or "")
     if services not in SERVICES:
         raise ValidationError("services must be one of both, nginx or xray")
     account_email = _email(email or "")
     root = webroot
-    if root is None:
-        raise ValidationError("an ACME webroot is required; pass --webroot <directory>")
-    root = Path(root)
-    if not dry_run and not root.is_dir():
-        raise ValidationError(f"the ACME webroot {root} is not a directory")
+    if standalone:
+        if root is not None:
+            raise ValidationError("choose either --standalone or --webroot, not both")
+        if not dry_run:
+            occupied = check_ports([80])[0]
+            if occupied.in_use:
+                raise BackendError(
+                    "port 80 is already listening, so the standalone HTTP-01 challenge "
+                    "cannot run; stop that service for the challenge, use --webroot with "
+                    "its document root, or choose a DNS-01 client"
+                )
+    else:
+        if root is None:
+            raise ValidationError("an ACME webroot is required; pass --webroot <directory>")
+        root = Path(root)
+        if not dry_run and not root.is_dir():
+            raise ValidationError(f"the ACME webroot {root} is not a directory")
     if staging:
         cert = STAGING_ROOT / "live" / name / "fullchain.pem"
         key = STAGING_ROOT / "live" / name / "privkey.pem"
     else:
         cert, key = _live_paths(config, name)
-    argv = [
-        "certbot",
-        "certonly",
-        "--webroot",
-        "--webroot-path",
-        str(root),
-        "--domain",
-        name,
-        "--email",
-        account_email,
-        "--cert-name",
-        name,
-        "--non-interactive",
-        "--agree-tos",
-        "--no-eff-email",
-        "--keep-until-expiring",
-    ]
+    argv = ["certbot", "certonly"]
+    if standalone:
+        argv.append("--standalone")
+    else:
+        argv.extend(["--webroot", "--webroot-path", str(root)])
+    argv.extend(
+        [
+            "--domain",
+            name,
+            "--email",
+            account_email,
+            "--cert-name",
+            name,
+            "--non-interactive",
+            "--agree-tos",
+            "--no-eff-email",
+            "--keep-until-expiring",
+        ]
+    )
     if staging:
         argv.extend(
             [
@@ -240,6 +269,17 @@ def renew_certificate(
             f"Certbot reported success but {cert} or {key} is missing; the existing "
             "configuration was not changed"
         )
+    store = config.paths.config_file.parent / "tls"
+    configured_paths = (
+        config.xray_tls_cert,
+        config.xray_tls_key,
+        config.nginx_tls_cert,
+        config.nginx_tls_key,
+    )
+    if any(path is not None and path.is_relative_to(store) for path in configured_paths):
+        validate_pair(cert, key, runner)
+        publication = publish_certificate(config, cert, key)
+        cert, key = publication.cert, publication.key
     change = apply_certificate(config, runner, cert=cert, key=key, services=services)
     return AcmeReading(
         action="renew",

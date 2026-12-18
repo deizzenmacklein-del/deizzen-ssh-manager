@@ -4,14 +4,53 @@ DEIZZEN ORBIT installs on **Ubuntu Server 22.04 LTS or 24.04 LTS**, x86_64 or
 aarch64. Other releases, including 26.04, are refused by the preflight rather
 than half-supported.
 
+## One command
+
 ```bash
 sudo ./scripts/install.sh --domain panel.example.com
 ```
 
-The shell wrapper only runs the distribution package manager when you explicitly
-pass `--install-packages`. Host checks, directories, the virtual environment,
-configuration, database and verification run in `python3 -m deizzen.installer`
-and are covered by the test suite.
+The installer asks for the domain when it was not supplied, checks the host,
+installs the distribution packages it needs, builds the virtual environment,
+writes the configuration and database, verifies the tree and then calls
+`deizzen setup` for the components you chose. It finishes by printing the
+dashboard.
+
+The interactive prompts default to the complete working console:
+
+| Prompt | Default | What it installs |
+| --- | --- | --- |
+| managed Xray engine | yes | pinned `deizzen-xray` unit, loopback stats API and VLESS/VMess/Trojan inbounds |
+| SSH-WebSocket relay | yes | dedicated `127.0.0.1:10022` sshd listener and the public relay |
+| automatic timers | yes | collector, expiry and health systemd timers |
+
+Non-interactive examples:
+
+```bash
+# Accept the default component set. --yes is explicit authorisation.
+sudo ./scripts/install.sh --domain panel.example.com --yes
+
+# Core console only; install components later with 'deizzen setup'.
+sudo ./scripts/install.sh --domain panel.example.com --no-components --yes
+
+# Fresh host with no web server: issue a certificate first, with Certbot
+# binding port 80. The relay automatically moves to 8080 so renewal keeps
+# port 80 free.
+sudo ./scripts/install.sh --domain panel.example.com \
+  --acme-email admin@example.com --yes
+
+# An existing web server keeps port 80; use its webroot.
+sudo ./scripts/install.sh --domain panel.example.com \
+  --acme-email admin@example.com --acme-webroot /var/www/html --yes
+
+# Deploy a certificate your panel/ACME client already maintains.
+sudo ./scripts/install.sh --domain panel.example.com \
+  --tls-cert /etc/letsencrypt/live/panel.example.com/fullchain.pem \
+  --tls-key /etc/letsencrypt/live/panel.example.com/privkey.pem --yes
+```
+
+`--help` lists the component, port, TLS and upgrade flags. `--yes` never skips a
+failed check: it only removes the questions.
 
 ## Preflight
 
@@ -28,12 +67,37 @@ The installer prints one `PASS`/`WARN`/`FAIL` row per check:
 | host commands | One of `useradd`, `usermod`, `userdel`, `chpasswd`, `chage`, `ss`, `systemctl`, `sshd` is missing |
 | disk space | Less than 512 MiB free |
 | memory | Less than 256 MiB (warning) |
+| internet access | No outbound TCP; apt and the pinned Xray download will fail (warning) |
+| firewall | A host firewall is active; open the selected ports there (warning) |
 | application source | The checkout has no `src/deizzen` |
 | watched ports | 22, 80 or 443 already listening (warning; nothing is stopped) |
 
-`--install-packages` installs only `python3-venv`, `python3-pip`, `sqlite3`,
-`iproute2`, `passwd`, `openssh-server`, `ca-certificates` and `tzdata`. It never
-installs Xray, Nginx, a relay or a certificate tool.
+The preflight itself uses only the distribution Python and the standard library,
+so it works before `python3-venv` or PyYAML exists. `--install-packages` is the
+default and installs `python3-venv`, `python3-pip`, `sqlite3`, `iproute2`,
+`passwd`, `openssh-server`, `ca-certificates` and `tzdata`; `certbot` is added
+only when `--acme-email` is used. Pass `--no-install-packages` to fail instead
+of changing the package set.
+
+## Ports
+
+The installer reads the real listeners from `ss` (falling back to `/proc`) and
+chooses a free port for every ORBIT role. A preferred port that is already in
+use is replaced with the next candidate and the change is printed. A port the
+administrator named explicitly is refused when busy, rather than silently
+ignored.
+
+| Role | Preferred | Fallbacks |
+| --- | --- | --- |
+| SSH-WS public | 80 | 8080, 2082, 8880, 8081 (80 is skipped for a standalone ACME setup) |
+| SSH-WS sshd listener | 10022 (loopback only) | 10023, 10024, 10025 |
+| Trojan / VLESS / VMess | 8443 / 8444 / 8445 | next free in 8446-8448, 8843-8845, 9443-9445 |
+| Xray API | 10085 (loopback only) | 10086-10095 |
+
+The three proxy inbounds never share one socket. Ports on an existing
+OpenLiteSpeed, CyberPanel, X-UI or other service are never taken; use a free
+public port or create a deliberate reverse-proxy/SNI route in that product. The
+provider firewall/NAT is outside DEIZZEN and is never changed automatically.
 
 ## What is written
 
@@ -43,16 +107,52 @@ installs Xray, Nginx, a relay or a certificate tool.
 | `/opt/deizzen/venv` | symlink to the current environment | - |
 | `/etc/deizzen/deizzen.yaml` | configuration, once | 0600 |
 | `/etc/deizzen/secrets` | root-only engine credentials | 0700 |
+| `/etc/deizzen/tls` | published certificate pair for the managed engine | 0750, key 0640 |
 | `/var/lib/deizzen/database/deizzen.db` | SQLite database | 0600 |
 | `/var/log/deizzen` | application and audit logs | 0750 |
 | `/usr/local/bin/deizzen` | generated launcher | 0755 |
 
-The installer asks for the primary domain when `--domain` is not supplied, and
-validates it before writing. The completion report prints the effective domain,
-or says `not configured` with the command to set it later. The value is used by
-every SSH/proxy receipt and payload. An existing configuration is never
-overwritten; an upgrade keeps its domain. `--force-config` is the only way to
-rewrite it, and it is not needed for an upgrade.
+The completion report prints the effective domain, the chosen ports and the DNS
+reading. DNS is read-only: a missing or mismatched record is a warning, not a
+failed install, because DNS is often configured after the package. The domain is
+saved once and reused by every receipt and payload; an upgrade keeps it. Use
+`deizzen domain set <name>` to change it deliberately.
+
+## What `deizzen setup` does
+
+`scripts/install.sh` calls `deizzen setup` after the core tree exists. The steps
+run in dependency order and are safe to repeat:
+
+1. Install the pinned Xray release and its managed unit (if selected and absent).
+2. Validate and publish a certificate pair where the `deizzen-xray` group can
+   read it. `--acme-email` drives Certbot (standalone or webroot); an existing
+   pair is discovered under `/etc/deizzen/tls`, Let's Encrypt and the common
+   acme.sh locations.
+3. Create the VLESS, VMess and Trojan inbounds. Without a certificate the two
+   VLESS/VMess inbounds run without TLS and Trojan is skipped, not faked. Each
+   inbound is validated and its live listener is verified.
+4. Add the dedicated loopback sshd listener, then install the relay on the
+   public port.
+5. Install the collector, expiry and health units.
+
+A failed requested component is printed as `FAIL` and the command exits non-zero;
+completed components are kept. On a host that enables `ssh.socket`, the relay
+listener is refused because the socket unit owns the port; switch to
+`ssh.service` or add the loopback listener to the socket unit deliberately. The
+same work is available manually:
+
+```bash
+sudo deizzen setup --all
+sudo deizzen setup --xray --tls-cert ... --tls-key ...
+sudo deizzen setup --relay
+sudo deizzen setup --schedule
+```
+
+The individual commands remain available for repair and inspection:
+`deizzen provision plan`, `deizzen provision xray --download`,
+`deizzen xray setup <protocol>`, `deizzen ssh-port ws-add`, `deizzen relay
+set-port`, `deizzen nginx apply`, `deizzen welcome set`, `deizzen tls issue`,
+`deizzen tls renew` and `deizzen client-config`.
 
 ## Upgrade
 
@@ -71,74 +171,27 @@ old `venv-*` directories manually after a successful upgrade if disk space
 matters; the database and secrets are not inside them.
 
 A second run without `--upgrade` is refused when a database already exists; this
-prevents an accidental reinstall from being mistaken for an upgrade.
+prevents an accidental reinstall from being mistaken for an upgrade. Re-running
+the component setup is idempotent: an unchanged Xray binary is not replaced and
+an already configured inbound is left alone.
 
 ## Verification and recovery
 
 ```bash
 deizzen diagnose
+deizzen provision plan
+deizzen xray verify
 python3 -m deizzen.installer verify
 deizzen db status
 ```
 
-The installer can be re-run; it is idempotent for the same version. If pip fails,
-the versioned environment has no `.deizzen-installed` marker, and the next run
-installs again instead of mistaking the partial directory for a working install.
-
-Automatic timers are **not** installed by this command. Add them explicitly:
-
-```bash
-sudo deizzen schedule install
-```
-
-DEIZZEN does not install Nginx or a certificate client. After the installer,
-these are explicit administrator actions:
-
-```bash
-sudo deizzen provision plan      # read-only components, ports and certificates
-sudo deizzen provision xray --download       # pinned, SHA-256 verified
-# or: sudo deizzen provision xray --archive Xray.zip --sha256 <digest>
-sudo deizzen ssh-port ws-add 10022 --yes   # relay-facing sshd listener
-sudo deizzen relay set-port 8080 # optional SSH-WebSocket unit and public port
-sudo deizzen nginx apply         # optional Nginx front end, requires nginx
-sudo deizzen welcome set --text "..."   # optional SSH login banner
-sudo deizzen tls issue --email admin@example.com --webroot /var/www/html  # certbot
-sudo deizzen client-config <user> --protocol trojan --output /secure/user.json
-sudo deizzen ssh-port status     # inspect the SSH listener
-sudo deizzen ssh-port set 2200 --yes    # guarded port change; open 2200 first
-```
-
-`deizzen provision xray` installs only a reviewed, checksum-verified release and
-creates `deizzen-xray.service`; `deizzen xray setup <protocol>` adds the inbound.
-`deizzen ssh-port ws-add` creates the dedicated loopback listener, and
-`deizzen relay set-port` writes the first public port and installs the unit; it
-refuses to start when that target is not listening.
-`deizzen nginx apply` validates the generated site with `nginx -t` and `nginx -T`
-before reloading and never edits another site. `deizzen welcome set` validates
-the banner with `sshd -t` and `sshd -T`. None of these commands installs Nginx. For a certificate, install the
-distribution `certbot` package and use `deizzen tls issue`/`tls renew` with an
-existing webroot, or point the configuration at a pair another ACME client
-maintains. The coexistence workflow is in
-[`PRODUCTION_SETUP.md`](PRODUCTION_SETUP.md).
-
-`deizzen ssh-port set <port> --yes` keeps a timestamped backup of the active
-`sshd` file, validates the candidate with `sshd -t`, reloads the running unit
-without terminating existing sessions, reads the new SSH banner and refuses to
-leave the old port open. A failure restores the previous file and reloads it.
-Open the new port in the firewall/NAT **before** running the command and keep a
-second administrative session open; DEIZZEN can prove the local listener, not the
-provider firewall. Ubuntu 24.04 may enable `ssh.socket` instead of
-`ssh.service`; socket activation owns the port independently of `sshd_config`, so
-DEIZZEN refuses it with instructions. Disable the socket and enable the service
-first if you want the guarded change:
-
-```bash
-sudo systemctl disable --now ssh.socket
-sudo systemctl enable --now ssh.service
-```
+`deizzen provision plan` is read-only and reports every component, listener,
+ORBIT port, certificate candidate and the exact next command. A protocol is
+`ACTIVE` only when its actual service/listener is present; a configured port or a
+database row is not proof of a working protocol.
 
 The release-gate run installed and exercised relay, Nginx, Xray, the health timer,
-the SSH port change and a real reboot on booted Ubuntu 22.04.5 and 24.04.3. A
-third-party HTTP Custom client, ACME issuance/renewal, encrypted/off-host backups
-and a clean-host disaster restore remain outstanding; see
+the SSH port change and a real reboot on booted Ubuntu 22.04.5 and 24.04.3. The
+one-command component setup is covered by tests; a fresh public-CA issuance and a
+third-party HTTP Custom client remain unverified. See
 [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md).

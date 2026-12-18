@@ -202,3 +202,36 @@ def test_unknown_service_is_rejected(
         certificates.apply_certificate(
             configured, CertRunner(), cert=cert, key=key, services="everything"
         )
+
+
+def test_publish_copies_the_pair_where_the_managed_engine_can_read_it(
+    config: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cert, key = cert_pair(tmp_path)
+    owned: list[tuple[Path, int, int]] = []
+    monkeypatch.setattr(certificates, "_service_gid", lambda name: 4321)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(
+        os,
+        "chown",
+        lambda path, uid, gid: owned.append((Path(path), uid, gid)),
+    )
+    publication = certificates.publish_certificate(config, cert, key)
+    assert publication.cert.read_text(encoding="utf-8") == "certificate"
+    assert publication.key.read_text(encoding="utf-8") == "key"
+    assert publication.cert.stat().st_mode & 0o777 == 0o644
+    assert publication.key.stat().st_mode & 0o777 == 0o640
+    assert publication.cert.parent.stat().st_mode & 0o777 == 0o750
+    assert config.paths.config_file.parent.stat().st_mode & 0o777 == 0o710
+    assert (publication.cert, 0, 4321) in owned
+    assert (publication.key, 0, 4321) in owned
+
+
+def test_publish_warns_when_the_engine_group_does_not_exist(
+    config: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cert, key = cert_pair(tmp_path)
+    monkeypatch.setattr(certificates, "_service_gid", lambda name: None)
+    publication = certificates.publish_certificate(config, cert, key)
+    assert publication.group is None
+    assert any("does not exist" in warning for warning in publication.warnings)

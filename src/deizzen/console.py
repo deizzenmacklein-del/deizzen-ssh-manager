@@ -440,9 +440,20 @@ def banner(
     gap = budget - visible_len(left) - visible_len(centre) - visible_len(right_text)
     lines = [_top(width)]
     if gap < 2:
-        lines.append(_frame(f"{left}  {centre}", width, theme))
-        if right_text:
-            lines.append(_frame(right_text, width, theme))
+        if visible_len(left) + 2 + visible_len(centre) <= budget:
+            lines.append(_frame(f"{left}  {centre}", width, theme))
+            if right_text:
+                lines.append(_frame(right_text, width, theme))
+        else:
+            # A narrow terminal drops the subtitle before it truncates the
+            # product name or the live state.
+            between = budget - visible_len(left) - visible_len(right_text)
+            if between >= 0:
+                lines.append(_frame(f"{left}{' ' * between}{right_text}", width, theme))
+            else:
+                lines.append(_frame(left, width, theme))
+                if right_text:
+                    lines.append(_frame(right_text, width, theme))
     else:
         spacer_left = " " * (gap // 2)
         spacer_right = " " * (gap - gap // 2)

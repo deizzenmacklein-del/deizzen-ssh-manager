@@ -604,10 +604,11 @@ def provision_xray(
             f"the Xray archive SHA-256 is {actual}, not the supplied {digest}; nothing changed"
         )
     payload = _binary_from_archive(archive)
+    payload_digest = hashlib.sha256(payload).hexdigest()
     target = config.xray_binary
     config_existed = config.xray_config.is_file()
     existing_hash = _sha256(target) if target.is_file() else ""
-    if existing_hash and existing_hash != digest and not force:
+    if existing_hash and existing_hash != payload_digest and not force:
         raise ValidationError(
             f"{target} already exists with a different SHA-256; pass --force only after "
             "reviewing the replacement"
@@ -647,13 +648,13 @@ def provision_xray(
     changed: list[Path] = []
     commands: list[str] = []
     warnings: list[str] = []
-    binary_replaced = bool(existing_hash) and existing_hash != digest
+    binary_replaced = bool(existing_hash) and existing_hash != payload_digest
     try:
         backup_binary: bytes | None = target.read_bytes() if target.is_file() else None
     except OSError as exc:
         raise BackendError(f"cannot read the existing {target}: {exc}") from exc
     backup_binary_path: Path | None = None
-    if existing_hash != digest:
+    if existing_hash != payload_digest:
         if backup_binary is not None:
             backup_binary_path = target.with_name(target.name + ".deizzen-backup")
             _atomic_write(backup_binary_path, backup_binary, 0o755)
@@ -694,7 +695,7 @@ def provision_xray(
                 "binary. The already-running engine keeps the old one until then."
             )
     except Exception:
-        if existing_hash != digest:
+        if existing_hash != payload_digest:
             if backup_binary is None:
                 target.unlink(missing_ok=True)
             else:

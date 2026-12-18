@@ -138,3 +138,52 @@ def test_renew_validates_the_expected_pair_before_deploying(
     assert deployed == [(live / "fullchain.pem", live / "privkey.pem")]
     renew = [command for command in runner.commands if "renew" in command.argv]
     assert renew and "--cert-name" in renew[0].argv
+
+
+def test_standalone_uses_the_port_80_challenge(
+    config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = FakeRunner()
+    from deizzen.netcheck import PortCheck
+
+    monkeypatch.setattr(acme, "check_ports", lambda ports: (PortCheck(80, False),))
+    monkeypatch.setattr(
+        acme,
+        "apply_certificate",
+        lambda *args, **kwargs: change_for(
+            config, Path("/tmp/fullchain.pem"), Path("/tmp/privkey.pem")
+        ),
+    )
+    acme.issue_certificate(
+        config,
+        runner,
+        email="admin@example.com",
+        standalone=True,
+    )
+    issue = [command for command in runner.commands if "certonly" in command.argv]
+    assert issue and "--standalone" in issue[0].argv
+    assert "--webroot" not in issue[0].argv
+
+
+def test_standalone_refuses_a_busy_port_80(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    from deizzen.netcheck import PortCheck
+
+    monkeypatch.setattr(acme, "check_ports", lambda ports: (PortCheck(80, True, "nginx"),))
+    with pytest.raises(BackendError, match="port 80 is already listening"):
+        acme.issue_certificate(
+            config,
+            FakeRunner(),
+            email="admin@example.com",
+            standalone=True,
+        )
+
+
+def test_webroot_and_standalone_cannot_be_combined(config: Config, tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match="not both"):
+        acme.issue_certificate(
+            config,
+            FakeRunner(),
+            email="admin@example.com",
+            webroot=tmp_path,
+            standalone=True,
+        )

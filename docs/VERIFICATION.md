@@ -1012,3 +1012,92 @@ The owner's VPS, Xray under the `deizzen-xray` systemd unit, a live TLS
 certificate path, a third-party HTTP Custom/Android client and the real
 CyberPanel/OpenLiteSpeed/NAT/firewall path were not touched. ORB-001, ORB-006,
 ORB-007 and ORB-015 remain open at their recorded status.
+
+## One-command install and setup verification (2026-12-18)
+
+This follow-up changed the installer, so the checks below were run again. They
+were executed in the development container on **Amazon Linux 2023**, Python
+3.12.11, with no booted Ubuntu/systemd host and no public DNS. A clean Ubuntu
+guest was therefore **not** available, and this section does not claim one.
+
+### Installer tree
+
+A real `installer.install()` run (temporary root, real venv and pip, simulated
+preflight and listener data) produced:
+
+```
+DEIZZEN ORBIT installation
+  version : 0.8.0
+  config  : /tmp/orbit-install-demo/etc/deizzen/deizzen.yaml
+  data    : /tmp/orbit-install-demo/var/lib/deizzen
+  launcher: /tmp/orbit-install-demo/usr/local/bin/deizzen
+  schema  : 8
+  domain  : panel.example.com
+  ports   : SSH-WS public 8080, SSH-WS sshd 127.0.0.1:10022, Trojan 8446, VLESS 8444, VMess 8445, Xray API 127.0.0.1:10085
+  dns     : panel.example.com resolves to 203.0.113.10, which matches this host.
+  warning : SSH-WS: port 80 is already in use by nginx; using 8080
+  warning : Xray trojan: port 8443 is already in use by old-xray; using 8446
+```
+
+The generated launcher answered `deizzen 0.8.0`, and `deizzen status` rendered
+the dashboard from the installed tree. The preflight import was also run with
+`python3 -S` (no site-packages, therefore no PyYAML) and succeeded; this fixed a
+real fresh-host failure where `python3 -m deizzen.installer preflight` crashed
+with `ModuleNotFoundError: yaml` before the virtual environment existed.
+
+### Pinned Xray release and configuration
+
+`xray_install.provision_xray_release(..., install_unit=False)` against the
+official pinned release:
+
+```
+installed: Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.3 linux/amd64)
+binary: /tmp/xray-verify/bin/xray bytes 35434620
+warning : downloaded .../v26.11.9/Xray-linux-64.zip and verified its SHA-256
+managed: [('vless', 18444)]
+config test: True ... Configuration OK.
+listener 18444: listening
+stats api rc: 0 output: {}
+```
+
+The same command was run twice; the second run did not replace the binary and
+reported no restart warning. This proves the digest check, config generation,
+`xray run -test`, a real listener and the loopback Stats API. It does not prove a
+real client transfer; that evidence is earlier in this record.
+
+### Dashboard
+
+The rendered dashboard was checked at 78, 54 and 40 columns. Panels and tables
+stay inside the width. The 40-column header previously cut the subtitle to
+`VPS MANA`; it now drops the subtitle and keeps the product name and live state:
+
+```
+┌──────────────────────────────────────┐
+│ ◷ 13:44:58  DEIZZEN ORBIT   ● Online │
+└──────────────────────────────────────┘
+```
+
+### Automated checks
+
+```bash
+pytest
+# 996 passed, 3 failed on both Python 3.10.18 and 3.12.11.
+# The three failures are tests/test_nginx.py, which execs /usr/sbin/nginx;
+# this container has no Nginx binary. The suite passed in full on the earlier
+# Nginx-equipped verification host.
+ruff check .                  # clean
+ruff format --check .         # clean
+mypy --strict                 # clean
+```
+
+### What this run does not prove
+
+* A clean booted Ubuntu 22.04/24.04 install, systemd timer activation, or a
+  reboot after the new `deizzen setup` path.
+* Certbot issuance/renewal against a public CA, or a third-party HTTP Custom /
+  Android client.
+* A relay/Nginx/Xray run on the owner's production VPS. None was touched.
+
+The previous booted-Ubuntu evidence for relay, Nginx, Xray, timers and reboot
+remains the reference for those components; the new installer orchestration is
+covered by unit tests and the tree run above, not by a new guest boot.

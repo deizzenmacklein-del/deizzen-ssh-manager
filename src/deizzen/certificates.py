@@ -15,7 +15,9 @@ first; if one fails, no saved path or live configuration is left half-changed.
 from __future__ import annotations
 
 import contextlib
+import grp
 import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -67,6 +69,130 @@ class CertificateChange:
         for warning in self.warnings:
             lines.append(f"  warning     : {warning}")
         return "\n".join(lines)
+
+
+SERVICE_GROUP = "deizzen-xray"
+
+
+@dataclass(frozen=True)
+class CertificatePublication:
+    """A copy of a validated pair that the unprivileged engine can read."""
+
+    cert: Path
+    key: Path
+    group: str | None = None
+    changed: tuple[Path, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    def render(self) -> str:
+        lines = [
+            "DEIZZEN ORBIT certificate publication",
+            f"  certificate : {self.cert}",
+            f"  private key : {self.key}",
+            f"  group       : {self.group or 'not assigned (engine cannot read the key)'}",
+        ]
+        for path in self.changed:
+            lines.append(f"  changed     : {path}")
+        for warning in self.warnings:
+            lines.append(f"  warning     : {warning}")
+        return "\n".join(lines)
+
+
+def _atomic_pair(path: Path, data: bytes, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    except Exception:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def _service_gid(name: str) -> int | None:
+    try:
+        return grp.getgrnam(name).gr_gid
+    except KeyError:
+        return None
+
+
+def publish_certificate(
+    config: Config,
+    cert: Path,
+    key: Path,
+    *,
+    group: str = SERVICE_GROUP,
+) -> CertificatePublication:
+    """Copy a validated pair into DEIZZEN's own store for the managed engine.
+
+    Let's Encrypt and Certbot keep ``/etc/letsencrypt`` root-only. The managed
+    Xray unit runs as ``deizzen-xray`` and cannot traverse that tree, so pointing
+    its configuration at the original file produces a service that cannot start.
+    This copy is owner-root, group-readable by the engine, and is the pair saved
+    in ``deizzen.yaml``. The originals are read, never modified.
+    """
+    try:
+        cert_bytes = cert.read_bytes()
+        key_bytes = key.read_bytes()
+    except OSError as exc:
+        raise ValidationError(f"cannot read the certificate pair: {exc}") from exc
+    target_dir = config.paths.config_file.parent / "tls"
+    target_cert = target_dir / "fullchain.pem"
+    target_key = target_dir / "privkey.pem"
+    changed: list[Path] = []
+    for target, data, mode in (
+        (target_cert, cert_bytes, 0o644),
+        (target_key, key_bytes, 0o640),
+    ):
+        if target.is_file():
+            try:
+                if target.read_bytes() == data:
+                    continue
+            except OSError:
+                pass
+        _atomic_pair(target, data, mode)
+        changed.append(target)
+    warnings: list[str] = []
+    assigned_group: str | None = None
+    gid = _service_gid(group)
+    if gid is None:
+        warnings.append(
+            f"the {group} group does not exist yet; install the managed Xray unit, then "
+            "re-run setup so the engine can read the private key"
+        )
+    else:
+        assigned_group = group
+        if os.geteuid() == 0:
+            for path in (target_cert, target_key):
+                os.chown(path, 0, gid)
+            os.chmod(target_dir, 0o750)
+            os.chown(target_dir, 0, gid)
+            # Group traverse-only on the parent: the engine reaches a known path
+            # without gaining the ability to list the configuration directory.
+            parent = config.paths.config_file.parent
+            parent_mode = parent.stat().st_mode & 0o7777
+            os.chown(parent, 0, gid)
+            os.chmod(parent, (parent_mode & 0o700) | 0o010)
+        else:
+            warnings.append(
+                f"not running as root; the copied key was not given to the {group} group"
+            )
+    return CertificatePublication(
+        target_cert,
+        target_key,
+        assigned_group,
+        tuple(changed),
+        tuple(warnings),
+    )
+
+
+def validate_pair(cert: Path, key: Path, runner: CommandRunner) -> TlsReading:
+    """Validate a pair before it is published or saved (public wrapper)."""
+    return _validate(cert, key, runner)
 
 
 def _validate(cert: Path, key: Path, runner: CommandRunner) -> TlsReading:

@@ -16,9 +16,11 @@ read-only coexistence plan, a checksum-verified Xray binary/unit installer, a
 certificate discovery and hand-off path, and the dedicated loopback sshd
 listener the relay needs. The release-gate run exercised the relay, Nginx, Xray,
 health timer, SSH port change and a real reboot on booted Ubuntu 22.04 and
-24.04. This follow-up adds importable client configuration files and a certbot
-webroot wrapper for ACME issuance/renewal; encrypted or off-host backups are
-still not implemented.
+24.04. This follow-up adds importable client configuration files, a certbot wrapper for
+webroot or standalone ACME issuance/renewal, and a one-command installer that
+selects free ports and configures the Xray engine, certificate, relay and timers
+through `deizzen setup`. Encrypted or off-host backups are still not
+implemented.
 [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) classifies every
 requirement of the master specification, and
 [`docs/OUTSTANDING_REQUIREMENTS.md`](docs/OUTSTANDING_REQUIREMENTS.md) tracks the
@@ -174,7 +176,7 @@ open work by ID so it cannot disappear between phases.
   expired or mismatched pair. With `--cert/--key` it saves both the Nginx and
   Xray paths and updates existing managed Xray inbounds.
 * `deizzen tls issue --email <address> --webroot <dir>` drives the host's
-  `certbot` with the HTTP-01 webroot challenge; `deizzen tls renew` renews one
+  `certbot` with the HTTP-01 webroot or standalone challenge; `deizzen tls renew` renews one
   named certificate. A successful pair goes through the same key-match, expiry
   and chain checks before deployment. `--staging` uses an isolated
   `/etc/letsencrypt-staging` tree, deliberately issues an untrusted test
@@ -208,12 +210,14 @@ open work by ID so it cannot disappear between phases.
   not only in the menu. Failed logins and every privileged action are audited.
   With no administrator configured, the previous sudo-only model still applies
   until `admin add` creates the first owner.
-* `scripts/install.sh` supports Ubuntu 22.04 and 24.04, verifies the OS,
-  architecture, Python, venv, timezone data, commands, memory, disk and watched
-  ports, then creates the directories, virtual environment, launcher,
-  configuration and database. It never installs Xray, Nginx or a relay and never
-  overwrites an existing configuration. `--upgrade` takes a database safety
-  copy and keeps accounts, usage history and settings.
+* `scripts/install.sh` supports Ubuntu 22.04 and 24.04. It verifies the OS,
+  architecture, Python, venv, timezone data, commands, memory, disk, internet
+  access, host firewall and watched ports, then creates the directories, virtual
+  environment, launcher, configuration and database and calls `deizzen setup`
+  for the selected Xray/relay/timer components. The installer chooses free
+  ports from real listeners, asks for the domain once and never overwrites an
+  existing configuration. `--upgrade` takes a database safety copy and keeps
+  accounts, usage history and settings.
 
 **Scheduled automation**
 
@@ -279,16 +283,18 @@ open work by ID so it cannot disappear between phases.
   unit; `deizzen xray setup` adds the loopback API, `StatsService` and
   `HandlerService` explicitly. DEIZZEN never opens a firewall port and never
   installs Xray without that command.
-* For ACME issuance/renewal: the distribution `certbot` package and a webroot
-  that the existing web server already serves on port 80. DEIZZEN does not
-  install certbot or take over port 80.
+* For ACME issuance/renewal: the distribution `certbot` package (the installer
+  adds it when `--acme-email` is used). With `--acme-standalone` Certbot must own
+  port 80 during issuance and renewal; ORBIT therefore selects 8080 for SSH-WS.
+  With `--acme-webroot` the existing web server keeps port 80. DEIZZEN never
+  takes a port that is already listening.
 
 ## Verification status
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest` (978 tests, including the Nginx suite), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.22 and 3.12.16; the 797-test Phase 7 suite also passed on Ubuntu 22.04.5 (3.10.12) and 24.04.3 (3.12.3). Release-gate relay, Nginx, Xray, timer and port checks ran on both booted guests, not the full suite inside them. The new setup/Xray-install/certificate/WS-listener/ACME tests are simulated; the account-name and real-Xray repair checks ran on the disposable development host. A generated client file per protocol was accepted by Xray 26.11.9 `run -test` (`Configuration OK`), but no third-party app imported it |
-| Installer | Ran end to end on official Ubuntu 22.04.5 and 24.04.5 root filesystems: preflight passed, venv built, the package installed, the launcher and config were written, schema 8 was created, `deizzen diagnose` ran, and a second `--upgrade` kept the configuration and database. The trees had no PID 1, so timers were not started |
+| Tests, lint, format, strict typing | `pytest` (996 passed, 3 Nginx tests require `/usr/sbin/nginx` and could not run in the latest container), `ruff check`, `ruff format --check` and `mypy --strict` pass on Python 3.10.18 and 3.12.11; the previous full run on Python 3.10.22 and 3.12.16 was 978 passed. The 978-test run before this follow-up also covered Ubuntu 22.04.5 (3.10.12) and 24.04.3 (3.12.3) inside the guests. The new installer/bootstrap/TLS tests are simulated; a real pinned Xray download and `run -test` check are recorded in `docs/VERIFICATION.md`. No third-party app imported a generated client file |
+| Installer | Ran end to end on official Ubuntu 22.04.5 and 24.04.5 root filesystems in the Phase 7 verification: preflight passed, venv built, the package installed, the launcher and config were written, schema 8 was created, `deizzen diagnose` ran, and a second `--upgrade` kept the configuration and database. The current one-command component setup is covered by `tests/test_installer.py` and `tests/test_bootstrap.py`; the latest container had no Ubuntu/systemd host to boot |
 | Administrator roles | On those Ubuntu trees: the first owner bootstrapped the model, `login` created a `0600` session, `backup create` was refused without a session, a viewer was refused `backup:create` while account reads still worked, and the audit rows were written |
 | Backup and restore | Created, listed, verified and restored on the Ubuntu trees and in the test suite; the restore kept accounts, settings and audit history, wrote a safety archive, migrated schema 8 and reported the files it replaced |
 | Health run | `deizzen health` and the generated `deizzen-health.timer` fired automatically on booted Ubuntu 22.04.5/24.04.3, recorded a `health`/`timer`/`success` row, and fired again after reboot (ORB-019) |
@@ -334,15 +340,20 @@ cd deizzen-ssh-manager
 sudo ./scripts/install.sh --domain panel.example.com
 ```
 
-The production integration workflow (existing control panels, free ports, Xray,
-certificates and the relay listener) is in
+The installer asks for the primary domain, installs the distribution packages it
+needs, chooses free ports from the real listeners and then prompts for the
+managed Xray engine, the SSH-WebSocket relay and the automatic timers (default:
+all three). It finishes by printing the dashboard. Non-interactive examples,
+TLS choices and port fallbacks are in
+[`docs/INSTALLATION.md`](docs/INSTALLATION.md). The existing-control-panel
+workflow (OpenLiteSpeed/CyberPanel/X-UI, reverse proxy and SNI decisions) is in
 [`docs/PRODUCTION_SETUP.md`](docs/PRODUCTION_SETUP.md).
 
-The installer prints a FAIL/WARN preflight. `--install-packages` installs the
-distribution packages it needs; without it the installer changes nothing when a
-FAIL row is present. It does not install Xray, Nginx or a relay. The layout is
-described in [`docs/INSTALLATION.md`](docs/INSTALLATION.md) and
-[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). For development:
+The installer prints a FAIL/WARN preflight. `--install-packages` is the default;
+`--no-install-packages` fails instead of changing the package set. It never
+stops or rebinds another service and never changes the provider firewall. The
+layout is described in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). For
+development:
 
 ```bash
 python3 -m venv .venv

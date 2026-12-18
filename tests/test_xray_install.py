@@ -516,3 +516,29 @@ def test_a_connection_dropped_mid_download_is_a_normal_error(tmp_path: Path) -> 
     )
     with pytest.raises(BackendError, match="cannot download"):
         xray_install.download_release(asset, tmp_path, opener=lambda request, timeout: Dropped(b""))
+
+
+def test_reinstalling_the_same_binary_is_a_noop(config: Config, tmp_path: Path) -> None:
+    configured = make_config(tmp_path, config)
+    installed = replace(configured, xray_config=tmp_path / "etc" / "xray" / "config.json")
+    archive, digest = make_archive(tmp_path)
+    first = xray_install.provision_xray(
+        installed,
+        InstallRunner(),
+        archive=archive,
+        sha256=digest,
+        install_unit=False,
+    )
+    before = installed.xray_binary.read_bytes()
+    second = xray_install.provision_xray(
+        installed,
+        InstallRunner(),
+        archive=archive,
+        sha256=digest,
+        install_unit=False,
+    )
+    assert installed.xray_binary.read_bytes() == before
+    assert second.backup_binary is None
+    assert not any("restart" in warning for warning in second.warnings)
+    assert first.changed
+    assert second.changed == ()

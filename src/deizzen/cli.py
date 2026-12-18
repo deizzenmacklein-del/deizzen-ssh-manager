@@ -355,11 +355,16 @@ def build_parser() -> argparse.ArgumentParser:
     tls_subparsers = tls.add_subparsers(dest="action", required=True)
     tls_subparsers.add_parser("status", help="show dates, key match and chain state")
     tls_issue_parser = tls_subparsers.add_parser(
-        "issue", help="request a certificate through certbot's webroot challenge"
+        "issue", help="request a certificate through certbot (webroot or standalone)"
     )
     tls_issue_parser.add_argument("--domain", help="defaults to the configured primary domain")
     tls_issue_parser.add_argument("--email", required=True, help="ACME account email")
-    tls_issue_parser.add_argument("--webroot", type=Path, required=True, help="served webroot")
+    tls_issue_parser.add_argument("--webroot", type=Path, help="served webroot for HTTP-01")
+    tls_issue_parser.add_argument(
+        "--standalone",
+        action="store_true",
+        help="let certbot bind port 80 itself; requires the port to be free",
+    )
     tls_issue_parser.add_argument("--services", choices=["both", "nginx", "xray"], default="both")
     tls_issue_parser.add_argument(
         "--staging", action="store_true", help="use the ACME staging directory for a test"
@@ -493,6 +498,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     provision_tls_parser.add_argument(
         "--restart", action="store_true", help="restart the managed Xray unit after applying"
+    )
+
+    setup = subparsers.add_parser(
+        "setup", help="configure the optional Xray, TLS, relay and timer components"
+    )
+    setup.add_argument("--all", action="store_true", help="Xray, relay and automatic timers")
+    setup.add_argument("--xray", action="store_true", help="install/verify managed Xray inbounds")
+    setup.add_argument("--relay", action="store_true", help="add the relay sshd listener and unit")
+    setup.add_argument("--schedule", action="store_true", help="install the systemd timers")
+    setup.add_argument("--tls-cert", type=Path, help="existing certificate/full chain PEM")
+    setup.add_argument("--tls-key", type=Path, help="private key matching --tls-cert")
+    setup.add_argument("--acme-email", help="issue a certificate with certbot using this account")
+    setup.add_argument("--acme-webroot", type=Path, help="served webroot for the HTTP-01 challenge")
+    setup.add_argument(
+        "--acme-standalone",
+        action="store_true",
+        help="let certbot bind port 80; requires it to be free",
     )
 
     database = subparsers.add_parser("db", help="database maintenance")
@@ -998,6 +1020,7 @@ def _dispatch(
                     webroot=args.webroot,
                     services=args.services,
                     staging=args.staging,
+                    standalone=args.standalone,
                 )
             )
             return EXIT_OK
@@ -1329,6 +1352,38 @@ def _dispatch(
 
     if args.command == "backup":
         return _dispatch_backup(args, context)
+
+    if args.command == "setup":
+        from .bootstrap import SetupOptions, run_setup
+
+        if not any(
+            (
+                args.all,
+                args.xray,
+                args.relay,
+                args.schedule,
+                args.tls_cert,
+                args.acme_email,
+            )
+        ):
+            raise ValidationError(
+                "nothing selected; use --all, --xray, --relay, --schedule or a TLS option"
+            )
+        setup_report = run_setup(
+            context,
+            SetupOptions(
+                xray=args.all or args.xray,
+                relay=args.all or args.relay,
+                schedule=args.all or args.schedule,
+                certificate=args.tls_cert,
+                key=args.tls_key,
+                acme_email=args.acme_email,
+                acme_webroot=args.acme_webroot,
+                acme_standalone=args.acme_standalone,
+            ),
+        )
+        print(setup_report.render())
+        return EXIT_OK if setup_report.ok else EXIT_ERROR
 
     if args.command == "db":
         print(migrate(context) if args.action == "migrate" else migration_status(context))

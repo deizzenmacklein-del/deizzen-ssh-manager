@@ -5,11 +5,16 @@ when the operator allows it, installs distribution packages. Everything that
 decides whether the host is supported, writes files or initialises the database
 lives here so it can be tested without a booted VPS.
 
-Supported platforms are Ubuntu 22.04 LTS and 24.04 LTS only. The installer does
-not install Xray, Nginx, a relay or any other protocol service: those are
-separate, explicit administrator actions. It never overwrites an existing
-configuration file, never deletes the database and never touches an unrelated
-service.
+Supported platforms are Ubuntu 22.04 LTS and 24.04 LTS only. This module owns
+the core tree (directories, virtual environment, configuration, database and
+launcher). The optional runtime components are installed by ``deizzen setup``,
+which the shell wrapper calls only for the components the administrator chose.
+The installer never overwrites an existing configuration file, never deletes the
+database and never touches an unrelated service.
+
+The module deliberately imports only the standard library and small DEIZZEN
+modules that do not need PyYAML: it runs on the distribution Python before the
+virtual environment (and PyYAML) exists.
 """
 
 from __future__ import annotations
@@ -18,20 +23,22 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
+import socket
 import sqlite3
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-import yaml
-
 from . import __version__, migrations
 from .database import Database
 from .errors import DeizzenError, ValidationError
+from .netcheck import Answer, DomainCheck, check_domain
 from .run import Command, CommandResult, CommandRunner, SubprocessRunner
+from .system_monitor import primary_ip, primary_ipv6
 from .timeutil import utcnow
 from .validation import validate_domain
 
@@ -52,6 +59,19 @@ REQUIRED_COMMANDS = (
 #: Only reported, never changed. A listener on one of these ports is a conflict
 #: the operator must resolve; the installer does not stop the process.
 WATCHED_PORTS = (22, 80, 443)
+
+#: Defaults and safe fallbacks for the listeners ORBIT owns. The first item is
+#: the preferred port; the rest are tried in order when it is already occupied.
+#: 80 is skipped when an HTTP-01 certificate is planned, because the challenge
+#: (or the web server that serves it) needs port 80 and later renewals repeat it.
+SSH_WS_CANDIDATES = (80, 8080, 2082, 8880, 8081)
+SSH_WS_LISTENER_CANDIDATES = (10022, 10023, 10024, 10025)
+XRAY_CANDIDATES = {
+    "trojan": (8443, 8446, 8447, 8448, 8843, 9443),
+    "vless": (8444, 8446, 8447, 8448, 8844, 9444),
+    "vmess": (8445, 8446, 8447, 8448, 8845, 9445),
+}
+XRAY_API_CANDIDATES = tuple(range(10085, 10096))
 
 
 class CheckStatus(str, Enum):
@@ -128,6 +148,44 @@ class InstallPaths:
 
 
 @dataclass(frozen=True)
+class RequestedPorts:
+    """Ports the administrator asked for; ``None`` means choose a free default."""
+
+    ssh_ws: int | None = None
+    ssh_ws_listener: int | None = None
+    trojan: int | None = None
+    vless: int | None = None
+    vmess: int | None = None
+    xray_api: int | None = None
+
+
+@dataclass(frozen=True)
+class InstallPorts:
+    """The listeners the installer writes into ``deizzen.yaml``."""
+
+    ssh_ws: int = 80
+    ssh_ws_listener: int = 10022
+    xray_trojan: int = 8443
+    xray_vless: int = 8444
+    xray_vmess: int = 8445
+    xray_api: int = 10085
+    warnings: tuple[str, ...] = ()
+
+    def rows(self) -> tuple[tuple[str, str], ...]:
+        return (
+            ("SSH-WS public", str(self.ssh_ws)),
+            ("SSH-WS sshd", f"127.0.0.1:{self.ssh_ws_listener}"),
+            ("Trojan", str(self.xray_trojan)),
+            ("VLESS", str(self.xray_vless)),
+            ("VMess", str(self.xray_vmess)),
+            ("Xray API", f"127.0.0.1:{self.xray_api}"),
+        )
+
+    def line(self) -> str:
+        return ", ".join(f"{role} {port}" for role, port in self.rows())
+
+
+@dataclass(frozen=True)
 class InstallOptions:
     source: Path
     paths: InstallPaths = field(default_factory=InstallPaths)
@@ -136,6 +194,10 @@ class InstallOptions:
     upgrade: bool = False
     dry_run: bool = False
     force_config: bool = False
+    requested_ports: RequestedPorts = field(default_factory=RequestedPorts)
+    #: Use 8080 rather than 80 for SSH-WS so an HTTP-01 certificate (webroot or
+    #: standalone) can keep port 80 for its challenge and renewal runs.
+    http_challenge: bool = False
 
 
 @dataclass(frozen=True)
@@ -150,6 +212,8 @@ class InstallReport:
     safety_copy: Path | None = None
     warnings: tuple[str, ...] = ()
     dry_run: bool = False
+    ports: InstallPorts = field(default_factory=InstallPorts)
+    dns: DomainCheck | None = None
 
     def render(self) -> str:
         lines = [
@@ -160,7 +224,10 @@ class InstallReport:
             f"  launcher: {self.paths.launcher}",
             f"  schema  : {self.schema}",
             "  domain  : " + (self.domain or "not configured (use 'deizzen domain set <name>')"),
+            f"  ports   : {self.ports.line()}",
         ]
+        if self.dns is not None:
+            lines.append(f"  dns     : {self.dns.summary()}")
         if self.dry_run:
             lines.append("DRY RUN: no file was written and no database was changed.")
         for path in self.created:
@@ -175,14 +242,11 @@ class InstallReport:
             lines.append(f"  warning : {warning}")
         lines.append("")
         lines.append("Next steps:")
-        lines.append("  1. deizzen diagnose")
-        lines.append("  2. deizzen provision plan    (components, ports and certificates)")
-        lines.append(
-            "  3. deizzen provision xray --archive ... --sha256 ...  (optional proxy engine)"
-        )
-        lines.append("  4. deizzen admin add <name> --role owner")
-        lines.append("  5. deizzen login")
-        lines.append("  6. deizzen schedule install  (automatic sampling and expiry)")
+        lines.append("  1. deizzen setup --xray --relay --schedule   (runtime components)")
+        lines.append("  2. deizzen diagnose                          (read-only health checks)")
+        lines.append("  3. deizzen admin add <name> --role owner")
+        lines.append("  4. deizzen login")
+        lines.append("  5. deizzen                                   (open the dashboard)")
         return "\n".join(lines)
 
 
@@ -252,6 +316,232 @@ def _listening_ports() -> dict[int, str]:
     return ports
 
 
+def _port_owner(occupied: Mapping[int, str], port: int) -> str:
+    owner = occupied.get(port, "")
+    return owner if owner and owner != "listening" else "another process"
+
+
+def _pick_port(
+    label: str,
+    candidates: Sequence[int],
+    occupied: Mapping[int, str],
+    chosen: set[int],
+    requested: int | None,
+) -> tuple[int, str | None]:
+    """Return one free port and a warning when the preferred one was taken."""
+    if requested is not None:
+        if not 1 <= requested <= 65535:
+            raise InstallError(f"{label}: port {requested} is not between 1 and 65535")
+        if requested in occupied:
+            raise InstallError(
+                f"{label}: port {requested} is already in use by "
+                f"{_port_owner(occupied, requested)}; choose another port"
+            )
+        if requested in chosen:
+            raise InstallError(f"{label}: port {requested} is already assigned to another role")
+        return requested, None
+    for port in candidates:
+        if port not in occupied and port not in chosen:
+            if port != candidates[0]:
+                return port, (
+                    f"{label}: port {candidates[0]} is already in use by "
+                    f"{_port_owner(occupied, candidates[0])}; using {port}"
+                )
+            return port, None
+    raise InstallError(
+        f"{label}: none of the candidate ports ({', '.join(str(p) for p in candidates)}) is free"
+    )
+
+
+def select_installation_ports(
+    occupied: Mapping[int, str],
+    requested: RequestedPorts | None = None,
+    *,
+    http_challenge: bool = False,
+) -> InstallPorts:
+    """Choose one free listener for every ORBIT role.
+
+    Preferred ports are kept when they are free. An occupied preferred port is
+    replaced by the next candidate with a warning; an explicitly requested busy
+    port is a hard error, because the operator named it deliberately.
+    """
+    wanted = requested or RequestedPorts()
+    ws_candidates: Sequence[int] = SSH_WS_CANDIDATES
+    if http_challenge:
+        if wanted.ssh_ws == 80:
+            raise InstallError(
+                "SSH-WS: port 80 must stay free for the HTTP-01 certificate; "
+                "choose another --ssh-ws-port"
+            )
+        ws_candidates = tuple(port for port in SSH_WS_CANDIDATES if port != 80)
+        if not ws_candidates:
+            raise InstallError("SSH-WS: no candidate port outside 80 is configured")
+    chosen: set[int] = set()
+    warnings: list[str] = []
+    ssh_ws, warning = _pick_port("SSH-WS", ws_candidates, occupied, chosen, wanted.ssh_ws)
+    chosen.add(ssh_ws)
+    if warning:
+        warnings.append(warning)
+    if http_challenge and ssh_ws == 80:  # pragma: no cover - guarded above
+        raise InstallError("SSH-WS: port 80 is reserved for the HTTP-01 certificate")
+    listener, warning = _pick_port(
+        "SSH-WS sshd listener",
+        SSH_WS_LISTENER_CANDIDATES,
+        occupied,
+        chosen,
+        wanted.ssh_ws_listener,
+    )
+    chosen.add(listener)
+    if warning:
+        warnings.append(warning)
+    proxies: dict[str, int] = {}
+    for protocol, field_name in (
+        ("trojan", "trojan"),
+        ("vless", "vless"),
+        ("vmess", "vmess"),
+    ):
+        port, warning = _pick_port(
+            f"Xray {protocol}",
+            XRAY_CANDIDATES[protocol],
+            occupied,
+            chosen,
+            getattr(wanted, field_name),
+        )
+        chosen.add(port)
+        proxies[protocol] = port
+        if warning:
+            warnings.append(warning)
+    api, warning = _pick_port(
+        "Xray API",
+        XRAY_API_CANDIDATES,
+        occupied,
+        chosen,
+        wanted.xray_api,
+    )
+    chosen.add(api)
+    if warning:
+        warnings.append(warning)
+    return InstallPorts(
+        ssh_ws=ssh_ws,
+        ssh_ws_listener=listener,
+        xray_trojan=proxies["trojan"],
+        xray_vless=proxies["vless"],
+        xray_vmess=proxies["vmess"],
+        xray_api=api,
+        warnings=tuple(warnings),
+    )
+
+
+def _listening_ports_with_owners(runner: CommandRunner) -> dict[int, str]:
+    """Read owners from ``ss`` when possible, falling back to ``/proc``.
+
+    The installer runs as root, so ``ss -p`` can name the process that owns a
+    busy port. The owner is used only in a refusal/warning message; a missing
+    owner is reported as "another process" rather than guessed.
+    """
+    try:
+        result = runner.run(
+            Command.of(
+                "ss",
+                "-H",
+                "-ltnp",
+                description="list listeners before choosing ORBIT ports",
+                env={"LC_ALL": "C"},
+            )
+        )
+    except DeizzenError:
+        return _listening_ports()
+    if not result.ok:
+        return _listening_ports()
+    owners: dict[int, str] = {}
+    for raw in result.stdout.splitlines():
+        fields = raw.split()
+        if len(fields) < 4 or fields[0] != "LISTEN":
+            continue
+        local = fields[3]
+        port_text = local.rsplit(":", 1)[-1]
+        if not port_text.isdigit():
+            continue
+        port = int(port_text)
+        process = ""
+        match = re.search(r'users:\(\("(?P<name>[^"]+)"', raw)
+        if match:
+            process = match.group("name")
+        owners[port] = process or "another process"
+    return owners or _listening_ports()
+
+
+def _config_settings(path: Path) -> dict[str, str]:
+    """Read the simple scalar settings the installer needs, without PyYAML."""
+    values: dict[str, str] = {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return values
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        key, _, value = stripped.partition(":")
+        value = value.split("#", 1)[0].strip().strip('"').strip("'")
+        if value:
+            values[key.strip()] = value
+    return values
+
+
+def _ports_from_config(path: Path) -> InstallPorts:
+    values = _config_settings(path)
+    defaults = InstallPorts()
+    api_port = defaults.xray_api
+    api_text = values.get("xray_api", "")
+    if ":" in api_text and api_text.rsplit(":", 1)[1].isdigit():
+        api_port = int(api_text.rsplit(":", 1)[1])
+
+    def number(key: str, fallback: int) -> int:
+        value = values.get(key, "")
+        return int(value) if value.isdigit() else fallback
+
+    return InstallPorts(
+        ssh_ws=number("ssh_ws_port", defaults.ssh_ws),
+        ssh_ws_listener=number("ssh_ws_listener_port", defaults.ssh_ws_listener),
+        xray_trojan=number("xray_trojan_port", defaults.xray_trojan),
+        xray_vless=number("xray_vless_port", defaults.xray_vless),
+        xray_vmess=number("xray_vmess_port", defaults.xray_vmess),
+        xray_api=api_port,
+    )
+
+
+def _host_addresses(runner: CommandRunner) -> tuple[str, ...]:
+    addresses: list[str] = []
+    for reading in (primary_ip(runner), primary_ipv6(runner)):
+        if reading.value and reading.value not in addresses:
+            addresses.append(reading.value)
+    return tuple(addresses)
+
+
+def _internet_reachable(timeout: float = 2.0) -> bool:
+    """A short outbound TCP check; no data is sent."""
+    try:
+        with socket.create_connection(("1.1.1.1", 443), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _firewall_state() -> str:
+    """Report a host firewall without changing or trusting it."""
+    ufw = Path("/etc/ufw/ufw.conf")
+    try:
+        text = ufw.read_text(encoding="utf-8")
+    except OSError:
+        text = ""
+    if any(line.strip().upper() == "ENABLED=YES" for line in text.splitlines()):
+        return "ufw active"
+    if Path("/etc/nftables.conf").is_file():
+        return "nftables configured"
+    return "no host firewall detected"
+
+
 def run_preflight(
     paths: InstallPaths,
     *,
@@ -264,6 +554,8 @@ def run_preflight(
     disk_free: int | None = None,
     memory_kb: int | None = None,
     ports: Mapping[int, str] | None = None,
+    internet: bool | None = None,
+    firewall: str | None = None,
 ) -> PreflightReport:
     """Read-only host checks. Every input has a seam so this is testable."""
     checks: list[Check] = []
@@ -366,19 +658,44 @@ def run_preflight(
             Check("application source", CheckStatus.FAIL, f"{source} does not contain src/deizzen")
         )
 
+    connected = _internet_reachable() if internet is None else internet
+    checks.append(
+        Check(
+            "internet access",
+            CheckStatus.PASS if connected else CheckStatus.WARN,
+            "outbound TCP is reachable"
+            if connected
+            else "no outbound TCP; apt and the pinned Xray download will not work",
+        )
+    )
+    firewall_text = _firewall_state() if firewall is None else firewall
+    firewall_active = firewall_text not in {"", "no host firewall detected"}
+    checks.append(
+        Check(
+            "firewall",
+            CheckStatus.WARN if firewall_active else CheckStatus.PASS,
+            (
+                f"{firewall_text}; open the selected ports there and in the provider firewall"
+                if firewall_active
+                else "none detected; the provider firewall is outside DEIZZEN"
+            ),
+        )
+    )
+
     in_use = dict(ports) if ports is not None else _listening_ports()
     conflicts = [port for port in WATCHED_PORTS if port in in_use]
+    detail = (
+        "in use: "
+        + ", ".join(f"{port} ({_port_owner(in_use, port)})" for port in conflicts)
+        + " (not changed by the installer)"
+        if conflicts
+        else "22, 80 and 443 are free"
+    )
     checks.append(
         Check(
             "watched ports",
             CheckStatus.WARN if conflicts else CheckStatus.PASS,
-            (
-                "in use by another service: "
-                + ", ".join(str(port) for port in conflicts)
-                + " (not changed by the installer)"
-            )
-            if conflicts
-            else "22, 80 and 443 are free",
+            detail,
         )
     )
     return PreflightReport(checks=tuple(checks))
@@ -431,23 +748,39 @@ maintenance_time: "00:15"
 
 # The SSH port is detected from sshd_config unless it is set here.
 # ssh_port: 22
-# ssh_ws_port: 80
-# ssh_ws_listener_port: 10022
 # payload_host: panel.example.com
+ssh_ws_port: {ssh_ws_port}
+ssh_ws_listener_port: {ssh_ws_listener_port}
 
-# Xray is a separate, explicit installation. These are its defaults.
+# Xray is configured by 'deizzen setup --xray'. Each protocol has its own
+# listener; the API stays on loopback.
 xray_binary: /usr/local/bin/xray
 xray_config: /usr/local/etc/xray/config.json
-xray_api: 127.0.0.1:10085
+xray_api: 127.0.0.1:{xray_api}
 xray_unit: deizzen-xray
+xray_trojan_port: {xray_trojan_port}
+xray_vless_port: {xray_vless_port}
+xray_vmess_port: {xray_vmess_port}
 """
 
 
-def render_config(domain: str | None, timezone: str, environment: str = "lab") -> str:
+def render_config(
+    domain: str | None,
+    timezone: str,
+    environment: str = "lab",
+    ports: InstallPorts | None = None,
+) -> str:
+    selected = ports or InstallPorts()
     return CONFIG_TEMPLATE.format(
         domain=json.dumps(domain) if domain else "null",
         timezone=json.dumps(timezone),
         environment=json.dumps(environment),
+        ssh_ws_port=selected.ssh_ws,
+        ssh_ws_listener_port=selected.ssh_ws_listener,
+        xray_api=selected.xray_api,
+        xray_trojan_port=selected.xray_trojan,
+        xray_vless_port=selected.xray_vless,
+        xray_vmess_port=selected.xray_vmess,
     )
 
 
@@ -472,27 +805,12 @@ exec {_shell_quote(paths.app_dir / "venv" / "bin" / "python")} -m deizzen "$@"
 
 
 def _config_domain(path: Path) -> str | None:
-    try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, yaml.YAMLError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    value = data.get("primary_domain")
-    return str(value) if value else None
+    value = _config_settings(path).get("primary_domain", "")
+    return None if value in {"", "null", "~"} else value
 
 
 def _config_has_domain(path: Path) -> bool:
-    """Read the one setting the installer needs without importing PyYAML."""
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return False
-    for line in lines:
-        if line.strip().startswith("primary_domain:"):
-            value = line.split(":", 1)[1].strip().strip('"').strip("'")
-            return bool(value and value not in {"null", "~"})
-    return False
+    return _config_domain(path) is not None
 
 
 def _write_file(path: Path, text: str, mode: int) -> None:
@@ -520,10 +838,29 @@ def _database_safety_copy(database: Database, backup_dir: Path) -> Path | None:
     return target
 
 
+def _dns_reading(
+    domain: str | None,
+    runner: CommandRunner,
+    *,
+    lookup: Callable[[str], list[str]] | None,
+    host_addresses: Iterable[str] | None,
+) -> DomainCheck | None:
+    if not domain:
+        return None
+    expected = tuple(host_addresses) if host_addresses is not None else _host_addresses(runner)
+    if not expected:
+        return None
+    return check_domain(domain, expected, lookup)
+
+
 def install(
     options: InstallOptions,
     runner: CommandRunner | None = None,
     report: PreflightReport | None = None,
+    *,
+    listeners: Mapping[int, str] | None = None,
+    dns_lookup: Callable[[str], list[str]] | None = None,
+    host_addresses: Iterable[str] | None = None,
 ) -> InstallReport:
     """Create directories, install the package, write configuration and migrate."""
     preflight = report or run_preflight(options.paths, source=options.source)
@@ -540,6 +877,7 @@ def install(
             raise InstallError(f"invalid primary domain: {exc}") from exc
     paths = options.paths
     database = Database(paths.database_file)
+    effective_runner: CommandRunner = runner or SubprocessRunner()
     existing_config = paths.config_file.is_file()
     if options.upgrade and not existing_config:
         raise InstallError(
@@ -549,14 +887,35 @@ def install(
         raise InstallError("an installation already exists; re-run with --upgrade to keep its data")
     if options.dry_run:
         report_domain = domain
+        ports = _ports_from_config(paths.config_file)
+        if not existing_config or options.force_config:
+            ports = select_installation_ports(
+                dict(listeners)
+                if listeners is not None
+                else _listening_ports_with_owners(effective_runner),
+                options.requested_ports,
+                http_challenge=options.http_challenge,
+            )
         if existing_config and not options.force_config:
             report_domain = _config_domain(paths.config_file) or domain
+        dns = _dns_reading(
+            report_domain,
+            effective_runner,
+            lookup=dns_lookup,
+            host_addresses=host_addresses,
+        )
+        dry_warnings = [check.detail for check in preflight.warnings]
+        dry_warnings.extend(ports.warnings)
+        if dns is not None and dns.answer is not Answer.MATCH:
+            dry_warnings.append(dns.summary())
         return InstallReport(
             version=__version__,
             paths=paths,
             domain=report_domain,
-            warnings=tuple(check.detail for check in preflight.warnings),
+            warnings=tuple(dry_warnings),
             dry_run=True,
+            ports=ports,
+            dns=dns,
         )
 
     created: list[Path] = []
@@ -578,6 +937,17 @@ def install(
         elif directory == paths.secrets_dir:
             os.chmod(directory, 0o700)
 
+    if existing_config and not options.force_config:
+        ports = _ports_from_config(paths.config_file)
+    else:
+        ports = select_installation_ports(
+            dict(listeners)
+            if listeners is not None
+            else _listening_ports_with_owners(effective_runner),
+            options.requested_ports,
+            http_challenge=options.http_challenge,
+        )
+    warnings.extend(ports.warnings)
     effective_domain = domain
     if existing_config and not options.force_config:
         preserved.append(paths.config_file)
@@ -596,7 +966,7 @@ def install(
     else:
         _write_file(
             paths.config_file,
-            render_config(domain, options.timezone),
+            render_config(domain, options.timezone, ports=ports),
             0o600,
         )
         created.append(paths.config_file)
@@ -612,7 +982,6 @@ def install(
     if safety is not None:
         commands.append(f"database safety copy: {safety}")
 
-    effective_runner = runner or SubprocessRunner()
     source_token = _source_token(options.source)
     base_venv = paths.app_dir / f"venv-{__version__}"
     venv = base_venv
@@ -659,6 +1028,19 @@ def install(
     _write_file(paths.launcher, launcher_script(paths), 0o755)
     created.append(paths.launcher)
     report_migration = database.migrate()
+    dns = _dns_reading(
+        effective_domain,
+        effective_runner,
+        lookup=dns_lookup,
+        host_addresses=host_addresses,
+    )
+    if dns is not None and dns.answer is not Answer.MATCH:
+        warnings.append(dns.summary())
+    elif effective_domain and dns is None:
+        warnings.append(
+            "the domain resolves nowhere yet, or this host's public address could not be "
+            "read; run 'deizzen domain check' after the DNS record is in place"
+        )
     return InstallReport(
         version=__version__,
         paths=paths,
@@ -669,6 +1051,8 @@ def install(
         schema=report_migration.version,
         safety_copy=safety,
         warnings=tuple(warnings),
+        ports=ports,
+        dns=dns,
     )
 
 
@@ -761,6 +1145,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--force-config", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--ssh-ws-port", type=int)
+    parser.add_argument("--ssh-ws-listener-port", type=int)
+    parser.add_argument("--trojan-port", type=int)
+    parser.add_argument("--vless-port", type=int)
+    parser.add_argument("--vmess-port", type=int)
+    parser.add_argument("--xray-api-port", type=int)
+    parser.add_argument(
+        "--http-challenge",
+        action="store_true",
+        help="keep port 80 free for an HTTP-01 certificate (webroot or standalone)",
+    )
     args = parser.parse_args(argv)
     paths = InstallPaths()
     if args.action == "preflight":
@@ -787,6 +1182,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 upgrade=args.upgrade,
                 dry_run=args.dry_run,
                 force_config=args.force_config,
+                requested_ports=RequestedPorts(
+                    ssh_ws=args.ssh_ws_port,
+                    ssh_ws_listener=args.ssh_ws_listener_port,
+                    trojan=args.trojan_port,
+                    vless=args.vless_port,
+                    vmess=args.vmess_port,
+                    xray_api=args.xray_api_port,
+                ),
+                http_challenge=args.http_challenge,
             )
         )
     except InstallError as exc:

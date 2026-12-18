@@ -68,15 +68,25 @@ or keep distinct values, for example:
 ssh_ws_port: 8080
 ssh_ws_listener_port: 10022
 ssh_ws_bind: 0.0.0.0
-xray_vless_port: 8443
-xray_vmess_port: 8444
-xray_trojan_port: 8445
+xray_trojan_port: 8443
+xray_vless_port: 8444
+xray_vmess_port: 8445
 ```
 
 ## 3. Install the managed Xray engine
 
-ORBIT does not download an unpinned installer. Install the pinned official
-release with its reviewed digest, or review an archive yourself:
+The first-run path is one command; it installs the pinned engine, publishes a
+certificate and creates the three inbounds in dependency order:
+
+```bash
+sudo deizzen setup --xray --tls-cert /path/fullchain.pem --tls-key /path/privkey.pem
+# or on a fresh host with no web server:
+sudo deizzen setup --xray --acme-email admin@example.com --acme-standalone
+```
+
+The individual commands below remain the repair/manual path. ORBIT does not
+download an unpinned installer. Install the pinned official release with its
+reviewed digest, or review an archive yourself:
 
 ```bash
 sudo deizzen provision xray --download
@@ -97,8 +107,9 @@ This command:
 * enables and starts the unit, and restores the previous binary if the unit
   cannot start.
 
-It does **not** create a Trojan/VLESS/VMess inbound. Choose the protocols
-explicitly:
+It does **not** create a Trojan/VLESS/VMess inbound by itself. Choose the
+protocols explicitly (or use `deizzen setup --xray`, which does the following
+for all three):
 
 When an existing binary is replaced while the managed unit is already installed,
 the command prints a warning instead of restarting the engine unexpectedly. Run
@@ -142,20 +153,25 @@ sudo deizzen provision tls --cert /etc/letsencrypt/live/sni.example.com/fullchai
 
 This refuses an unreadable, mismatched or expired pair. It updates the Nginx
 and/or Xray paths and rewrites the TLS settings of existing managed Xray
-inbounds. Deploy the Nginx side separately:
+inbounds. `deizzen setup` goes one step further: it copies the pair to
+`/etc/deizzen/tls` with owner root and group read for `deizzen-xray`, because
+the unprivileged engine cannot traverse the root-only `/etc/letsencrypt` tree.
+Deploy the Nginx side separately:
 
 ```bash
 sudo deizzen nginx status
 sudo deizzen nginx apply
 ```
 
-If the host has certbot and an existing webroot served on port 80, DEIZZEN can
-request the certificate itself:
+If the host has certbot, DEIZZEN can request the certificate itself. Use the
+webroot of an existing web server, or `--standalone` on a host where port 80 is
+free (the relay is then placed on 8080 so renewal can bind 80 again):
 
 ```bash
 # Review the plan first; the real request needs a public, resolving domain.
 sudo deizzen tls issue --email admin@example.com --webroot /var/www/html --staging
 sudo deizzen tls issue --email admin@example.com --webroot /var/www/html
+sudo deizzen tls issue --email admin@example.com --standalone
 sudo deizzen tls renew
 ```
 
@@ -171,11 +187,12 @@ OpenLiteSpeed or CyberPanel.
 
 The older manual hand-off remains supported.
 
-The managed Xray unit runs as `deizzen-xray` with `ProtectHome=yes`. The private
-key must be readable by that group (typically `chgrp deizzen-xray <key>` and
-`chmod 640 <key>`), and must not live under `/root` or `/home`. The installer
-prints a warning when this is wrong instead of changing a key's permissions
-silently.
+The managed Xray unit runs as `deizzen-xray` with `ProtectHome=yes`. `deizzen
+setup` publishes the pair under `/etc/deizzen/tls` (certificate 0644, key 0640,
+owner root, group `deizzen-xray`), so the original Let's Encrypt tree can remain
+root-only. A manual `provision tls` only records the supplied paths; if you use
+it without the setup publisher, make the key readable by the engine group and
+keep it outside `/root` and `/home`.
 
 CyberPanel's certificate paths are not assumed to be Certbot's; discovery looks
 for both, and the explicit `--cert/--key` arguments take precedence.

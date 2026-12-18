@@ -11,7 +11,10 @@ ORB-006 and ORB-013 in [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.
 ## 1. Prerequisites and explicit setup
 
 DEIZZEN never downloads an unpinned installer, enables a unit or opens a firewall
-port without an explicit command. Two install paths are supported:
+port without an explicit command. The first-run installer calls this sequence for
+you (`sudo deizzen setup --xray --tls-cert ... --tls-key ...`), in dependency
+order, and publishes the certificate pair where the unprivileged engine can read
+it. The manual paths are:
 
 ```bash
 sudo deizzen provision xray --download       # pinned release, SHA-256 verified
@@ -38,6 +41,10 @@ sudo deizzen xray setup vless
 sudo deizzen xray setup vmess
 sudo deizzen xray setup trojan     # needs xray_tls_cert and xray_tls_key
 ```
+
+`deizzen setup --xray` also copies a validated pair to `/etc/deizzen/tls` with
+group read for `deizzen-xray`; a manual `provision tls` only saves the supplied
+paths, so keep that key readable by the engine group.
 
 The three protocol ports must be distinct; one TCP listener cannot serve two
 inbounds. Configure free values before setup and run `sudo deizzen provision plan`
