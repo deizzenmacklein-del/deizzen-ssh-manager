@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
 
@@ -293,6 +294,24 @@ def test_user_processes_include_the_accounts_shell(tmp_path: Path) -> None:
         {1: ("systemd", 0), 2: ("sshd", 1005), 3: ("bash", 1005), 4: ("sleep", 1005)},
     )
     assert sorted(process.pid for process in user_processes(1005, proc)) == [2, 3, 4]
+
+
+def test_processes_are_listed_in_ascending_pid_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``/proc`` order varies by filesystem; signal commands must not."""
+    proc = make_proc(
+        tmp_path,
+        {900: ("sshd", 1005), 9: ("sshd", 1005), 90: ("bash", 1005)},
+    )
+    real_iterdir = Path.iterdir
+
+    def reversed_order(path: Path) -> Iterator[Path]:
+        return iter(sorted(real_iterdir(path), reverse=True))
+
+    monkeypatch.setattr(Path, "iterdir", reversed_order)
+    assert [process.pid for process in user_processes(1005, proc)] == [9, 90, 900]
+    assert [process.pid for process in session_processes(1005, proc)] == [9, 900]
 
 
 def test_terminate_user_processes_uses_sigkill_for_deletion(

@@ -132,6 +132,9 @@ def user_processes(uid: int, proc_root: Path = PROC_ROOT) -> tuple[SessionProces
         process = read_session_process(int(entry.name), proc_root)
         if process is not None and process.uid == uid:
             found.append(process)
+    # /proc directory order is filesystem-dependent; signal in ascending pid
+    # order so the command is reproducible from one host to the next.
+    found.sort(key=lambda process: process.pid)
     return tuple(found)
 
 
@@ -156,6 +159,8 @@ def session_processes(uid: int, proc_root: Path = PROC_ROOT) -> tuple[SessionPro
         if process.name not in SSH_SESSION_PROCESS_NAMES:
             continue
         found.append(process)
+    # Ascending pid keeps the signal command deterministic on every host.
+    found.sort(key=lambda process: process.pid)
     return tuple(found)
 
 
