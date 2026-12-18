@@ -353,6 +353,41 @@ MIGRATIONS: tuple[Migration, ...] = (
             "CREATE INDEX maintenance_runs_started_idx ON maintenance_runs (started_at)",
         ),
     ),
+    Migration(
+        version=9,
+        name="dropbear_transport",
+        statements=(
+            # Dropbear is a second SSH daemon, not an account family. Its bytes
+            # belong to the same Linux account and quota as a direct SSH login,
+            # but they get their own ledger transport so the channels stay
+            # distinguishable. The table is rebuilt because SQLite cannot alter
+            # a CHECK constraint; every existing row is copied unchanged.
+            """
+            CREATE TABLE usage_daily_new (
+                day TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                transport TEXT NOT NULL DEFAULT 'ssh'
+                    CHECK (transport IN ('ssh', 'ssh-ws', 'dropbear', 'xray')),
+                account_id INTEGER NOT NULL,
+                username TEXT NOT NULL,
+                down_bytes INTEGER NOT NULL DEFAULT 0
+                    CHECK (down_bytes >= 0),
+                up_bytes INTEGER NOT NULL DEFAULT 0
+                    CHECK (up_bytes >= 0),
+                PRIMARY KEY (day, protocol, transport, account_id)
+            )
+            """,
+            """
+            INSERT INTO usage_daily_new
+                (day, protocol, transport, account_id, username, down_bytes, up_bytes)
+            SELECT day, protocol, transport, account_id, username, down_bytes, up_bytes
+            FROM usage_daily
+            """,
+            "DROP TABLE usage_daily",
+            "ALTER TABLE usage_daily_new RENAME TO usage_daily",
+            "CREATE INDEX usage_daily_account_idx ON usage_daily (account_id)",
+        ),
+    ),
 )
 
 

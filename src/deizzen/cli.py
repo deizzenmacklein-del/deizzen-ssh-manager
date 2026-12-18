@@ -41,6 +41,11 @@ from .commands import (
     domain_check,
     domain_set,
     domain_show,
+    dropbear_install,
+    dropbear_remove,
+    dropbear_restart,
+    dropbear_set_port,
+    dropbear_status_text,
     export_proxy_config,
     integration_plan_text,
     list_admins,
@@ -279,6 +284,24 @@ def build_parser() -> argparse.ArgumentParser:
     ports = subparsers.add_parser("ports", help="report listening ports without changing them")
     ports.add_argument("action", choices=["check"], nargs="?", default="check")
 
+    dropbear_parser = subparsers.add_parser(
+        "dropbear", help="inspect or manage the second SSH daemon (Dropbear)"
+    )
+    dropbear_subparsers = dropbear_parser.add_subparsers(dest="action", required=True)
+    dropbear_subparsers.add_parser("status", help="show the unit, listener, key and limits")
+    dropbear_subparsers.add_parser(
+        "install", help="create the host key, write, enable and start the managed unit"
+    )
+    dropbear_subparsers.add_parser("restart", help="restart and verify the Dropbear listener")
+    dropbear_port_parser = dropbear_subparsers.add_parser(
+        "set-port", help="change the Dropbear port with rollback"
+    )
+    dropbear_port_parser.add_argument("port", type=int)
+    dropbear_remove_parser = dropbear_subparsers.add_parser(
+        "remove", help="stop and remove the managed unit, keeping keys and accounts"
+    )
+    dropbear_remove_parser.add_argument("--yes", action="store_true", help="do not ask")
+
     relay_parser = subparsers.add_parser(
         "relay", help="inspect, install or remove the SSH-WebSocket relay"
     )
@@ -506,6 +529,9 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--all", action="store_true", help="Xray, relay and automatic timers")
     setup.add_argument("--xray", action="store_true", help="install/verify managed Xray inbounds")
     setup.add_argument("--relay", action="store_true", help="add the relay sshd listener and unit")
+    setup.add_argument(
+        "--dropbear", action="store_true", help="install the managed second SSH daemon"
+    )
     setup.add_argument("--schedule", action="store_true", help="install the systemd timers")
     setup.add_argument("--tls-cert", type=Path, help="existing certificate/full chain PEM")
     setup.add_argument("--tls-key", type=Path, help="private key matching --tls-cert")
@@ -902,6 +928,37 @@ def _dispatch_welcome(args: argparse.Namespace, context: AppContext) -> int:
     raise ValidationError(f"unknown welcome action {args.action!r}")
 
 
+def _dispatch_dropbear(args: argparse.Namespace, context: AppContext) -> int:
+    if args.action == "status":
+        print(dropbear_status_text(context))
+        return EXIT_OK
+    if args.action == "install":
+        print(dropbear_install(context))
+        return EXIT_OK
+    if args.action == "restart":
+        print(dropbear_restart(context))
+        return EXIT_OK
+    if args.action == "set-port":
+        print(dropbear_set_port(context, str(args.port)))
+        return EXIT_OK
+    if args.action == "remove":
+        if not context.dry_run and not args.yes:
+            try:
+                answer = input(
+                    "Stop and remove the DEIZZEN Dropbear unit? Host keys, accounts and "
+                    "usage records are kept. [y/N] "
+                )
+            except EOFError:
+                print("deizzen: no confirmation available; re-run with --yes", file=sys.stderr)
+                return EXIT_ERROR
+            if answer.strip().lower() not in {"y", "yes"}:
+                print("cancelled")
+                return EXIT_ERROR
+        print(dropbear_remove(context))
+        return EXIT_OK
+    raise ValidationError(f"unknown dropbear action {args.action!r}")
+
+
 def _dispatch_relay(args: argparse.Namespace, context: AppContext) -> int:
     if args.action == "status":
         print(relay_status_text(context))
@@ -996,6 +1053,8 @@ def _dispatch(
         print(report)
         return EXIT_FAILED_CHECKS if failed else EXIT_OK
 
+    if args.command == "dropbear":
+        return _dispatch_dropbear(args, context)
     if args.command == "relay":
         return _dispatch_relay(args, context)
     if args.command == "ssh-port":
@@ -1361,19 +1420,22 @@ def _dispatch(
                 args.all,
                 args.xray,
                 args.relay,
+                args.dropbear,
                 args.schedule,
                 args.tls_cert,
                 args.acme_email,
             )
         ):
             raise ValidationError(
-                "nothing selected; use --all, --xray, --relay, --schedule or a TLS option"
+                "nothing selected; use --all, --xray, --relay, --dropbear, --schedule "
+                "or a TLS option"
             )
         setup_report = run_setup(
             context,
             SetupOptions(
                 xray=args.all or args.xray,
                 relay=args.all or args.relay,
+                dropbear=args.all or args.dropbear,
                 schedule=args.all or args.schedule,
                 certificate=args.tls_cert,
                 key=args.tls_key,

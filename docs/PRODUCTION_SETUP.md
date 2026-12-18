@@ -16,8 +16,8 @@ sudo deizzen provision plan
 
 The plan reports:
 
-* OpenSSH, OpenLiteSpeed, CyberPanel, X-UI, Nginx, the managed Xray engine and
-  the SSH-WebSocket relay, with `RUNNING`, `STOPPED`, `NOT INSTALLED` or
+* OpenSSH, OpenLiteSpeed, CyberPanel, X-UI, Nginx, the managed Xray engine,
+  the SSH-WebSocket relay and Dropbear, with `RUNNING`, `STOPPED`, `NOT INSTALLED` or
   `UNKNOWN` rather than a guess;
 * every listening TCP port and its owning process when `ss` can see it;
 * ORBIT's configured public and internal ports and whether each is free, in use
@@ -272,6 +272,7 @@ own boundary:
 | Xray configuration | restore `config.json.deizzen-backup` |
 | Managed SSH-WS listener | `sudo deizzen ssh-port ws-remove --yes` |
 | Relay unit | `sudo deizzen relay remove --yes` |
+| Dropbear unit | `sudo deizzen dropbear remove --yes` (host keys are kept) |
 | Managed Nginx site | `sudo deizzen nginx remove` |
 | TLS paths | restore the previous `deizzen.yaml` from a backup, then `nginx apply` |
 
@@ -286,3 +287,28 @@ third-party HTTP Custom client, an ACME issuer, or a CyberPanel/OpenLiteSpeed
 reverse-proxy route. Those remain explicit limitations in
 [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md) and
 [`VERIFICATION.md`](VERIFICATION.md).
+
+## Optional Dropbear transport
+
+Dropbear is a second SSH daemon, not a replacement for OpenSSH and not the
+WebSocket relay. Install the package first, then let ORBIT create the unit,
+host key and port:
+
+```bash
+sudo apt-get install dropbear-bin
+sudo deizzen dropbear install          # default port 2222
+sudo deizzen dropbear status
+```
+
+`deizzen setup --dropbear` (and `--with-dropbear` in `scripts/install.sh`) runs
+the same install. It refuses a distribution `dropbear.service`, a busy port, a
+port assigned to SSH/relay/Xray, an invalid existing host key or a non-dedicated
+key directory. The unit starts with `-w -j -k` (no root logins, no port
+forwarding) and shares the Linux accounts, expiry and quota with SSH.
+
+Move it with `sudo deizzen dropbear set-port 2223`; the new unit is started and
+its banner verified before `deizzen.yaml` is written, and the old unit is
+restored on failure. `dropbear remove --yes` stops and deletes only the managed
+unit, keeping host keys and accounts. Dropbear has no per-account simultaneous
+session limit; the receipt and `dropbear status` say so. See
+[`DROPBEAR.md`](DROPBEAR.md) for the full contract.

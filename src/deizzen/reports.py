@@ -21,12 +21,12 @@ from . import console
 from .accounts import AccountRepository
 from .console import PLAIN, Theme
 from .models import Account, AccountStatus, Protocol, Transport
-from .protocols import ProtocolStatus
+from .protocols import ProtocolKey, ProtocolStatus
 from .proxy_sessions import ProxySessionsReading
 from .quotas import QuotaReading, QuotaState
 from .sessions import SessionReading
 from .timeutil import format_local, format_timestamp
-from .traffic import TrafficSummary, TrafficTotals
+from .traffic import TrafficSummary
 from .usage import AccountUsage, UsageOverview, source_for
 from .validation import format_bytes
 
@@ -409,45 +409,64 @@ def render_bandwidth(
             )
         )
     )
-    if usages.ssh_ws_available:
+    if usages.ssh_ws_available or usages.dropbear_available:
         ssh_accounts = [account for account in accounts if account.protocol is Protocol.SSH]
         transport_rows: list[list[str]] = []
+        headers = ["Account", "SSH direct today"]
+        if usages.ssh_ws_available:
+            headers.append("SSH-WS today")
+        if usages.dropbear_available:
+            headers.append("Dropbear today")
+        headers.append("Today total")
         for account in ssh_accounts:
             usage = usages.for_account(account.id)
             direct = usage.today_by_transport.get(Transport.SSH) if usage else None
             websocket = usage.today_by_transport.get(Transport.SSH_WS) if usage else None
-            transport_rows.append(
-                [
-                    account.username,
-                    format_bytes(direct.total_bytes) if direct is not None else NO_SAMPLE,
-                    format_bytes(websocket.total_bytes) if websocket is not None else NO_SAMPLE,
-                    format_bytes(
-                        (direct or TrafficTotals()).total_bytes
-                        + (websocket or TrafficTotals()).total_bytes
-                    )
-                    if direct is not None or websocket is not None
-                    else NO_SAMPLE,
-                ]
+            dropbear_bytes = usage.today_by_transport.get(Transport.DROPBEAR) if usage else None
+            row = [
+                account.username,
+                format_bytes(direct.total_bytes) if direct is not None else NO_SAMPLE,
+            ]
+            if usages.ssh_ws_available:
+                row.append(
+                    format_bytes(websocket.total_bytes) if websocket is not None else NO_SAMPLE
+                )
+            if usages.dropbear_available:
+                row.append(
+                    format_bytes(dropbear_bytes.total_bytes)
+                    if dropbear_bytes is not None
+                    else NO_SAMPLE
+                )
+            known = [item for item in (direct, websocket, dropbear_bytes) if item is not None]
+            row.append(
+                format_bytes(sum(item.total_bytes for item in known)) if known else NO_SAMPLE
             )
+            transport_rows.append(row)
+        notes = [
+            theme.dim(
+                "SSH transports are separated by the local listener. Both belong to the "
+                "same account and the same quota; only the recorded channel differs."
+            )
+        ]
+        if usages.ssh_ws_available:
+            notes.append(theme.dim(f"SSH-WebSocket: {usages.ssh_ws_detail}."))
+        if usages.dropbear_available:
+            notes.append(theme.dim(f"Dropbear: {usages.dropbear_detail}."))
+        notes.append(
+            theme.dim(
+                "'not measured yet' means no login on that transport has been sampled; "
+                "it is not a zero."
+            )
+        )
         blocks.append(
             "\n".join(
                 console.table(
-                    ["Account", "SSH direct today", "SSH-WS today", "Today total"],
+                    headers,
                     transport_rows,
                     theme,
                     width,
                     title="SSH TRANSPORT SPLIT (MEASURED)",
-                    notes=[
-                        theme.dim(
-                            "An SSH-WebSocket login is separated by the "
-                            f"{usages.ssh_ws_detail}; both transports belong to the same "
-                            "account and the same quota."
-                        ),
-                        theme.dim(
-                            "'not measured yet' means no login on that transport has been "
-                            "sampled; it is not a zero."
-                        ),
-                    ],
+                    notes=notes,
                 )
             )
         )
@@ -482,6 +501,7 @@ def render_account_usage(
     width: int = console.DEFAULT_WIDTH,
     measurement_available: bool = True,
     ssh_ws_available: bool = False,
+    dropbear_available: bool = False,
 ) -> str:
     """One account's measured usage: quota period, day, month, lifetime, history."""
     source = source_for(account.protocol)
@@ -537,6 +557,23 @@ def render_account_usage(
                 (
                     "SSH-WS usage",
                     "not separable: no dedicated ssh_ws_listener_port is configured",
+                )
+            )
+        if dropbear_available:
+            direct = usage.today_by_transport.get(Transport.SSH)
+            dropbear_bytes = usage.today_by_transport.get(Transport.DROPBEAR)
+            rows.append(
+                (
+                    "SSH direct today",
+                    format_bytes(direct.total_bytes) if direct is not None else NO_SAMPLE,
+                )
+            )
+            rows.append(
+                (
+                    "Dropbear today",
+                    format_bytes(dropbear_bytes.total_bytes)
+                    if dropbear_bytes is not None
+                    else NO_SAMPLE,
                 )
             )
     blocks = ["\n".join(console.panel(f"USAGE - {account.username.upper()}", rows, theme, width))]
@@ -622,6 +659,13 @@ def render_protocol_detail(
                 f"available through the {status.title.upper()} MANAGEMENT menu. An "
                 "account needs a managed inbound and a reachable Xray API."
             )
+    elif status.spec.account_protocol is None:
+        command = "deizzen relay" if status.spec.key is ProtocolKey.SSH_WS else "deizzen dropbear"
+        capability = (
+            f"{status.title} is a transport for the SSH account family, not a separate "
+            "account type. Create, renew, suspend, activate and delete the Linux users "
+            f"through SSH ACCOUNT MANAGEMENT; manage this listener with '{command}'."
+        )
     else:
         capability = (
             f"Account lifecycle management for {status.title} is NOT implemented in this "

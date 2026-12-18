@@ -26,6 +26,17 @@
 # WebSocket path accepted by the relay (default "/", as used by HTTP Custom).
 # ssh_ws_path: /
 
+# Optional second SSH daemon (Dropbear). It shares the Linux accounts with
+# OpenSSH but has its own listener and usage ledger transport. Install it with
+# 'deizzen setup --dropbear' or 'deizzen dropbear install'; DEIZZEN never adopts
+# or replaces a distribution Dropbear service.
+# dropbear_binary: /usr/sbin/dropbear
+# dropbear_keygen: /usr/bin/dropbearkey
+# dropbear_port: 2222
+# dropbear_bind: 0.0.0.0
+# dropbear_unit: deizzen-dropbear
+# dropbear_key_dir: /etc/deizzen/dropbear
+
 # Optional Nginx TLS front end. When enabled, the relay must bind loopback and
 # use a different local port; Nginx owns the public port and serves only the
 # configured WebSocket path. DEIZZEN does not obtain or renew certificates.

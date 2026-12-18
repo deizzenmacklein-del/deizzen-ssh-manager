@@ -802,3 +802,16 @@ def test_client_config_requires_a_known_proxy_account(
     )
     assert code == 1
     assert "missing" in (out + err).lower()
+
+
+def test_cli_parser_accepts_dropbear_management() -> None:
+    parser = cli_module.build_parser()
+    status = parser.parse_args(["dropbear", "status"])
+    assert status.command == "dropbear"
+    assert status.action == "status"
+    set_port = parser.parse_args(["dropbear", "set-port", "2223"])
+    assert set_port.port == 2223
+    remove = parser.parse_args(["dropbear", "remove", "--yes"])
+    assert remove.yes is True
+    setup = parser.parse_args(["setup", "--dropbear"])
+    assert setup.dropbear is True

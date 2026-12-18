@@ -28,11 +28,13 @@ COMPONENTS_SET=0
 WITH_XRAY=""
 WITH_RELAY=""
 WITH_SCHEDULE=""
+WITH_DROPBEAR=""
 SSH_WS_PORT=""
 SSH_WS_LISTENER_PORT=""
 TROJAN_PORT=""
 VLESS_PORT=""
 VMESS_PORT=""
+DROPBEAR_PORT=""
 TLS_CERT=""
 TLS_KEY=""
 ACME_EMAIL=""
@@ -48,8 +50,9 @@ Install the core console, then the runtime components you select.
 Components (interactive prompts when none are given):
   --with-xray             install the pinned, checksum-verified Xray engine
   --with-relay            add the SSH-WebSocket relay and its sshd listener
+  --with-dropbear         install the managed second SSH daemon (Dropbear)
   --with-schedule         install automatic sampling, expiry and health timers
-  --with-all              all three components
+  --with-all              all four components
   --no-components         core console only
 
 TLS:
@@ -65,6 +68,7 @@ Ports (defaults are checked against real listeners; a busy default is replaced):
   --trojan-port N          default 8443
   --vless-port N           default 8444
   --vmess-port N           default 8445
+  --dropbear-port N        second SSH daemon, default 2222
 
 Other:
   --domain NAME        primary domain used in account receipts (can be set later)
@@ -98,15 +102,18 @@ while [[ $# -gt 0 ]]; do
         --no-xray) WITH_XRAY=0; COMPONENTS_SET=1; shift ;;
         --with-relay) WITH_RELAY=1; COMPONENTS_SET=1; shift ;;
         --no-relay) WITH_RELAY=0; COMPONENTS_SET=1; shift ;;
+        --with-dropbear) WITH_DROPBEAR=1; COMPONENTS_SET=1; shift ;;
+        --no-dropbear) WITH_DROPBEAR=0; COMPONENTS_SET=1; shift ;;
         --with-schedule) WITH_SCHEDULE=1; COMPONENTS_SET=1; shift ;;
         --no-schedule) WITH_SCHEDULE=0; COMPONENTS_SET=1; shift ;;
-        --with-all) WITH_XRAY=1; WITH_RELAY=1; WITH_SCHEDULE=1; COMPONENTS_SET=1; shift ;;
-        --no-components) WITH_XRAY=0; WITH_RELAY=0; WITH_SCHEDULE=0; COMPONENTS_SET=1; shift ;;
+        --with-all) WITH_XRAY=1; WITH_RELAY=1; WITH_DROPBEAR=1; WITH_SCHEDULE=1; COMPONENTS_SET=1; shift ;;
+        --no-components) WITH_XRAY=0; WITH_RELAY=0; WITH_DROPBEAR=0; WITH_SCHEDULE=0; COMPONENTS_SET=1; shift ;;
         --ssh-ws-port) SSH_WS_PORT="${2:-}"; shift 2 ;;
         --ssh-ws-listener-port) SSH_WS_LISTENER_PORT="${2:-}"; shift 2 ;;
         --trojan-port) TROJAN_PORT="${2:-}"; shift 2 ;;
         --vless-port) VLESS_PORT="${2:-}"; shift 2 ;;
         --vmess-port) VMESS_PORT="${2:-}"; shift 2 ;;
+        --dropbear-port) DROPBEAR_PORT="${2:-}"; shift 2 ;;
         --tls-cert) TLS_CERT="${2:-}"; shift 2 ;;
         --tls-key) TLS_KEY="${2:-}"; shift 2 ;;
         --acme-email) ACME_EMAIL="${2:-}"; shift 2 ;;
@@ -151,17 +158,21 @@ if [[ "${COMPONENTS_SET}" -eq 0 ]]; then
         case "${answer,,}" in n|no) WITH_XRAY=0 ;; *) WITH_XRAY=1 ;; esac
         read -r -p "  Install the SSH-WebSocket relay and its sshd listener? [Y/n] " answer
         case "${answer,,}" in n|no) WITH_RELAY=0 ;; *) WITH_RELAY=1 ;; esac
+        read -r -p "  Install the managed Dropbear second SSH daemon? [Y/n] " answer
+        case "${answer,,}" in n|no) WITH_DROPBEAR=0 ;; *) WITH_DROPBEAR=1 ;; esac
         read -r -p "  Install automatic sampling, expiry and health timers? [Y/n] " answer
         case "${answer,,}" in n|no) WITH_SCHEDULE=0 ;; *) WITH_SCHEDULE=1 ;; esac
     else
         # The default one-command install is the complete, working console.
         WITH_XRAY=1
         WITH_RELAY=1
+        WITH_DROPBEAR=1
         WITH_SCHEDULE=1
     fi
 fi
 WITH_XRAY="${WITH_XRAY:-0}"
 WITH_RELAY="${WITH_RELAY:-0}"
+WITH_DROPBEAR="${WITH_DROPBEAR:-0}"
 WITH_SCHEDULE="${WITH_SCHEDULE:-0}"
 
 if [[ -z "${TLS_CERT}" && -z "${ACME_EMAIL}" ]] && [[ "${ASSUME_YES}" -eq 0 ]] && [[ -t 0 ]] && [[ "${DRY_RUN}" -eq 0 ]]; then
@@ -198,6 +209,9 @@ fi
 export PYTHONPATH="${SOURCE_DIR}/src"
 
 PACKAGES=(python3-venv python3-pip sqlite3 iproute2 passwd openssh-server ca-certificates tzdata)
+if [[ "${WITH_DROPBEAR}" -eq 1 ]]; then
+    PACKAGES+=(dropbear-bin)
+fi
 if [[ -n "${ACME_EMAIL}" ]]; then
     PACKAGES+=(certbot)
 fi
@@ -255,6 +269,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     [[ -n "${TROJAN_PORT}" ]] && args+=(--trojan-port "${TROJAN_PORT}")
     [[ -n "${VLESS_PORT}" ]] && args+=(--vless-port "${VLESS_PORT}")
     [[ -n "${VMESS_PORT}" ]] && args+=(--vmess-port "${VMESS_PORT}")
+    [[ -n "${DROPBEAR_PORT}" ]] && args+=(--dropbear-port "${DROPBEAR_PORT}")
     [[ -n "${ACME_EMAIL}" ]] && args+=(--http-challenge)
     exec "${PYTHON}" -m deizzen.installer "${args[@]}"
 fi
@@ -283,6 +298,7 @@ args=(apply --source "${SOURCE_DIR}" --timezone "${TIMEZONE}")
 [[ -n "${TROJAN_PORT}" ]] && args+=(--trojan-port "${TROJAN_PORT}")
 [[ -n "${VLESS_PORT}" ]] && args+=(--vless-port "${VLESS_PORT}")
 [[ -n "${VMESS_PORT}" ]] && args+=(--vmess-port "${VMESS_PORT}")
+[[ -n "${DROPBEAR_PORT}" ]] && args+=(--dropbear-port "${DROPBEAR_PORT}")
 [[ -n "${ACME_EMAIL}" ]] && args+=(--http-challenge)
 
 "${PYTHON}" -m deizzen.installer "${args[@]}"
@@ -294,6 +310,7 @@ echo "Verifying the installed tree..."
 SETUP_ARGS=()
 [[ "${WITH_XRAY}" -eq 1 ]] && SETUP_ARGS+=(--xray)
 [[ "${WITH_RELAY}" -eq 1 ]] && SETUP_ARGS+=(--relay)
+[[ "${WITH_DROPBEAR}" -eq 1 ]] && SETUP_ARGS+=(--dropbear)
 [[ "${WITH_SCHEDULE}" -eq 1 ]] && SETUP_ARGS+=(--schedule)
 [[ -n "${TLS_CERT}" ]] && SETUP_ARGS+=(--tls-cert "${TLS_CERT}" --tls-key "${TLS_KEY}")
 [[ -n "${ACME_EMAIL}" ]] && SETUP_ARGS+=(--acme-email "${ACME_EMAIL}")

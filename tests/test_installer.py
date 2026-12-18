@@ -149,6 +149,7 @@ def test_rendered_config_is_valid_yaml_and_keeps_null_domain() -> None:
 
     parsed = yaml.safe_load(installer.render_config(None, "UTC"))
     assert parsed["primary_domain"] is None
+    assert parsed["dropbear_port"] == 2222
     assert parsed["timezone"] == "UTC"
     assert parsed["dry_run"] is False
     named = yaml.safe_load(installer.render_config("panel.example.com", "Europe/Berlin"))
@@ -388,6 +389,7 @@ def test_default_ports_are_kept_when_they_are_free() -> None:
     assert (ports.ssh_ws, ports.ssh_ws_listener) == (80, 10022)
     assert (ports.xray_trojan, ports.xray_vless, ports.xray_vmess) == (8443, 8444, 8445)
     assert ports.xray_api == 10085
+    assert ports.dropbear == 2222
     assert not ports.warnings
 
 
@@ -399,7 +401,19 @@ def test_busy_defaults_are_replaced_and_explained() -> None:
     assert ports.ssh_ws_listener == 10023
     assert ports.xray_trojan == 8446
     assert ports.xray_api == 10086
+    assert ports.dropbear == 2222
     assert any("80" in warning and "nginx" in warning for warning in ports.warnings)
+
+
+def test_a_busy_dropbear_port_is_replaced_and_explained() -> None:
+    ports = installer.select_installation_ports({2222: "x-ui"})
+    assert ports.dropbear == 2223
+    assert any("Dropbear" in warning and "x-ui" in warning for warning in ports.warnings)
+
+
+def test_an_explicit_busy_dropbear_port_is_refused() -> None:
+    with pytest.raises(installer.InstallError, match="already in use by x-ui"):
+        installer.select_installation_ports({2222: "x-ui"}, installer.RequestedPorts(dropbear=2222))
 
 
 def test_an_explicit_busy_port_is_refused() -> None:

@@ -20,7 +20,7 @@ from enum import Enum
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import migrations, scheduler
+from . import migrations, netcheck, scheduler
 from .config import Config
 from .database import Database
 from .errors import LimitError
@@ -377,6 +377,91 @@ def check_ssh_service(probe: ServiceProbe) -> Check:
     )
 
 
+def check_dropbear(config: Config, probe: ServiceProbe) -> list[Check]:
+    """Is the optional second SSH daemon installed, listening and identifiable?
+
+    A configured unit is not enough. The check distinguishes a stopped unit, a
+    missing listener and a listener that answers as some other SSH server. It
+    also states the one limit Dropbear cannot provide: per-account maxlogins.
+    """
+    unit_path = config.paths.systemd_dir / f"{config.dropbear_unit}.service"
+    if not unit_path.is_file():
+        return [Check("Dropbear SSH", CheckStatus.OK, "not configured (optional transport)")]
+    if not config.dropbear_binary.is_file():
+        return [
+            Check("Dropbear SSH", CheckStatus.FAIL, f"binary missing at {config.dropbear_binary}")
+        ]
+    key_path = config.dropbear_key_dir / "dropbear_ed25519_host_key"
+    if not key_path.is_file():
+        return [Check("Dropbear SSH", CheckStatus.FAIL, f"host key missing at {key_path}")]
+    service = probe.status(ServiceSpec(config.dropbear_unit, "Dropbear SSH server"))
+    mapping = {
+        ServiceState.RUNNING: CheckStatus.OK,
+        ServiceState.STOPPED: CheckStatus.FAIL,
+        ServiceState.FAILED: CheckStatus.FAIL,
+        ServiceState.NOT_INSTALLED: CheckStatus.FAIL,
+        ServiceState.NOT_CONFIGURED: CheckStatus.WARN,
+        ServiceState.UNKNOWN: CheckStatus.UNKNOWN,
+    }
+    checks: list[Check] = []
+    if service.state is ServiceState.RUNNING:
+        listening = netcheck.listening_ports()
+        if config.dropbear_port not in listening:
+            checks.append(
+                Check(
+                    "Dropbear SSH",
+                    CheckStatus.FAIL,
+                    f"unit is running but nothing is listening on port {config.dropbear_port}",
+                )
+            )
+        else:
+            hosts: tuple[str, ...] = ("127.0.0.1", "::1")
+            if config.dropbear_bind not in {"0.0.0.0", "::"}:
+                hosts = (config.dropbear_bind,)
+            banner = netcheck.ssh_banner(config.dropbear_port, hosts=hosts)
+            if banner is None:
+                checks.append(
+                    Check(
+                        "Dropbear SSH",
+                        CheckStatus.WARN,
+                        f"port {config.dropbear_port} is listening but no SSH banner was read",
+                    )
+                )
+            elif "dropbear" not in banner.lower():
+                checks.append(
+                    Check(
+                        "Dropbear SSH",
+                        CheckStatus.FAIL,
+                        f"port {config.dropbear_port} answered as {banner!r}, not Dropbear",
+                    )
+                )
+            else:
+                checks.append(
+                    Check(
+                        "Dropbear SSH",
+                        CheckStatus.OK,
+                        f"active on port {config.dropbear_port} ({banner})",
+                    )
+                )
+    else:
+        checks.append(
+            Check(
+                "Dropbear SSH",
+                mapping[service.state],
+                f"{service.state.value} ({service.detail or 'no detail'})",
+            )
+        )
+    checks.append(
+        Check(
+            "Dropbear login limits",
+            CheckStatus.WARN,
+            "max_connections applies to OpenSSH only; Dropbear has no per-account "
+            "simultaneous-session limit",
+        )
+    )
+    return checks
+
+
 def check_login_limits(config: Config) -> list[Check]:
     """Is a stored simultaneous-login limit actually enforceable here?"""
     try:
@@ -586,6 +671,7 @@ def run_diagnostics(
     checks.append(check_state_directory(config))
     checks.extend(check_ssh_configuration(config))
     checks.append(check_ssh_service(probe))
+    checks.extend(check_dropbear(config, probe))
     checks.extend(check_login_limits(config))
     checks.append(check_required_commands())
     checks.append(check_bandwidth_measurement())

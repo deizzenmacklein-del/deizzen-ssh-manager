@@ -87,6 +87,18 @@ Do not include passwords, keys or host details in a public report.
   the loopback listener cannot remove the main public listener. It validates
   with `sshd -t`, reloads, verifies that both listeners answer, and restores the
   previous file on failure. `ws-remove` removes only that block.
+* `deizzen dropbear install` manages one DEIZZEN-owned second SSH daemon. It
+  creates an Ed25519 host key in a 0700 directory (key and environment file
+  0600), refuses an existing distribution `dropbear.service` or
+  `/etc/default/dropbear`, refuses a busy port or an invalid existing key, and
+  restores the previous unit/environment after a failed start. The unit runs as
+  root because Dropbear must read `/etc/shadow`, allocate a pty and setuid; it is
+  confined with `ProtectSystem=full`, protected kernel interfaces and a private
+  runtime directory. It starts with `-w -j -k`: root logins are refused and
+  local/remote forwarding is disabled, so the root-owned Dropbear forwarding path
+  is not exposed. It never uses `NoNewPrivileges`, which would stop `sudo` from
+  working in an account shell. The managed unit is the only Dropbear process
+  DEIZZEN starts; a distribution daemon is never adopted or stopped.
 
 ## Privileges
 
@@ -246,13 +258,19 @@ layer. The consequences are part of the policy, not a bug:
 * Attribution uses kernel facts (the uid that owns the sshd session process), not
   a username parsed from a log line, so a crafted log entry cannot move traffic
   from one account to another.
-* Only connections on the SSH service port or the configured dedicated
-  `ssh_ws_listener_port`, owned by an `sshd` session process, are counted. The
-  account's other processes are not. The transport is stored per ledger row;
-  both transports count against the same account and quota.
+* Only connections on the SSH service port, the configured dedicated
+  `ssh_ws_listener_port` or `dropbear_port`, owned by an SSH session process, are
+  counted. The account's other processes are not. The transport is stored per
+  ledger row; all SSH transports count against the same account and quota.
+* Dropbear keeps the socket in a root-owned handler, so the handler is mapped
+  through its managed shell child before a uid is trusted. A handler with no
+  managed child is left unattributed and reported; root-owned traffic is never
+  charged to an account by guesswork.
 * A quota lock needs root. For SSH it runs the same revocation as a manual
   suspension (locked password, non-login shell) and signals only processes whose
-  real uid is that account's and whose name is an SSH session process. For a
+  real uid is that account's and whose name is an SSH session process. For
+  Dropbear it also signals the mapped connection handler, which ends the live
+  socket; a forwarding-only handler with no shell child is not guessed. For a
   proxy account it removes the Xray client from the running engine and from the
   configuration, verifies the user is gone, then closes that identity's
   established TCP sockets with `ss -K` filtered by its exact source address and

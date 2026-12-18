@@ -186,6 +186,7 @@ def account_usage_screen(
         _width(width),
         measurement_available=overview.protocol_measured(account.protocol),
         ssh_ws_available=overview.ssh_ws_available,
+        dropbear_available=overview.dropbear_available,
     )
 
 

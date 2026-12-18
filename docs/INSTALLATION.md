@@ -22,6 +22,7 @@ The interactive prompts default to the complete working console:
 | --- | --- | --- |
 | managed Xray engine | yes | pinned `deizzen-xray` unit, loopback stats API and VLESS/VMess/Trojan inbounds |
 | SSH-WebSocket relay | yes | dedicated `127.0.0.1:10022` sshd listener and the public relay |
+| Dropbear | yes | `dropbear-bin`, a managed second daemon on a free port (default 2222), its own host key and `dropbear` ledger transport |
 | automatic timers | yes | collector, expiry and health systemd timers |
 
 Non-interactive examples:
@@ -93,6 +94,7 @@ ignored.
 | SSH-WS sshd listener | 10022 (loopback only) | 10023, 10024, 10025 |
 | Trojan / VLESS / VMess | 8443 / 8444 / 8445 | next free in 8446-8448, 8843-8845, 9443-9445 |
 | Xray API | 10085 (loopback only) | 10086-10095 |
+| Dropbear | 2222 | 2223, 2022, 4022, 22222 |
 
 The three proxy inbounds never share one socket. Ports on an existing
 OpenLiteSpeed, CyberPanel, X-UI or other service are never taken; use a free
@@ -133,7 +135,11 @@ run in dependency order and are safe to repeat:
    inbound is validated and its live listener is verified.
 4. Add the dedicated loopback sshd listener, then install the relay on the
    public port.
-5. Install the collector, expiry and health units.
+5. Install `dropbear-bin` when requested, create one Ed25519 host key, then
+   write, enable and start the managed `deizzen-dropbear` unit. A busy port, an
+   existing distribution Dropbear service or a bad host key is a `FAIL`, not a
+   silent overwrite.
+6. Install the collector, expiry and health units.
 
 A failed requested component is printed as `FAIL` and the command exits non-zero;
 completed components are kept. The relay's loopback listener is added to the
@@ -148,14 +154,17 @@ same work is available manually:
 sudo deizzen setup --all
 sudo deizzen setup --xray --tls-cert ... --tls-key ...
 sudo deizzen setup --relay
+sudo deizzen setup --dropbear
 sudo deizzen setup --schedule
 ```
 
 The individual commands remain available for repair and inspection:
 `deizzen provision plan`, `deizzen provision xray --download`,
 `deizzen xray setup <protocol>`, `deizzen ssh-port ws-add`, `deizzen relay
-set-port`, `deizzen nginx apply`, `deizzen welcome set`, `deizzen tls issue`,
-`deizzen tls renew` and `deizzen client-config`.
+set-port`, `deizzen dropbear status|install|set-port`, `deizzen nginx apply`,
+`deizzen welcome set`, `deizzen tls issue`, `deizzen tls renew` and
+`deizzen client-config`. Dropbear is documented in
+[`DROPBEAR.md`](DROPBEAR.md).
 
 ## Upgrade
 

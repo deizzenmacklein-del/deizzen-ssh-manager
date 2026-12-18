@@ -16,7 +16,7 @@ from deizzen.models import AccountStatus, Protocol
 def test_migrate_creates_the_schema(tmp_path: Path) -> None:
     database = Database(tmp_path / "deizzen.db")
     report = database.migrate()
-    assert report.applied == (1, 2, 3, 4, 5, 6, 7, 8)
+    assert report.applied == (1, 2, 3, 4, 5, 6, 7, 8, 9)
     assert report.version == migrations.latest_version()
     assert database.quick_check() == "ok"
 
@@ -161,7 +161,7 @@ def test_schema_two_database_upgrades_without_losing_accounts(tmp_path: Path) ->
             "VALUES ('alice', 'ssh', 'active', '2026-01-01T00:00:00+00:00')"
         )
     report = database.migrate()
-    assert report.applied == (3, 4, 5, 6, 7, 8)
+    assert report.applied == (3, 4, 5, 6, 7, 8, 9)
     with database.session() as connection:
         account = AccountRepository(connection).require("alice")
     assert account.username == "alice"
@@ -187,7 +187,7 @@ def test_migration_four_upgrades_an_existing_account(tmp_path: Path) -> None:
             "VALUES ('legacy', 'ssh', 'active', 1024, 42, 2, '2026-01-01T00:00:00+00:00')"
         )
     report = database.migrate()
-    assert report.applied == (4, 5, 6, 7, 8)
+    assert report.applied == (4, 5, 6, 7, 8, 9)
     with database.session() as connection:
         row = connection.execute(
             "SELECT quota_bytes, used_bytes, used_down_bytes, used_up_bytes, "
@@ -271,7 +271,7 @@ def test_migration_five_preserves_phase_three_data(tmp_path: Path) -> None:
             (account_id,),
         )
     report = database.migrate()
-    assert report.applied == (5, 6, 7, 8)
+    assert report.applied == (5, 6, 7, 8, 9)
     with database.session() as connection:
         row = connection.execute(
             "SELECT quota_bytes, used_bytes, used_down_bytes FROM accounts"
@@ -356,7 +356,7 @@ def test_migration_six_adds_the_transport_split_without_losing_usage(tmp_path: P
             (ids["vless-user"],),
         )
     report = database.migrate()
-    assert report.applied == (6, 7, 8)
+    assert report.applied == (6, 7, 8, 9)
     with database.session() as connection:
         rows = connection.execute(
             "SELECT username, protocol, transport, down_bytes, up_bytes "
@@ -437,8 +437,8 @@ def test_migration_eight_upgrades_a_real_version_seven_database(tmp_path: Path) 
             "VALUES ('expiry', 'timer', '2026-01-01T00:00:00+00:00', 'success', 'old row')"
         )
     report = database.migrate()
-    assert report.applied == (8,)
-    assert report.version == 8
+    assert report.applied == (8, 9)
+    assert report.version == 9
     with database.session() as connection:
         row = connection.execute(
             "SELECT job, source, outcome, detail FROM maintenance_runs"

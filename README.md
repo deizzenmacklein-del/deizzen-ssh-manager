@@ -16,11 +16,12 @@ read-only coexistence plan, a checksum-verified Xray binary/unit installer, a
 certificate discovery and hand-off path, and the dedicated loopback sshd
 listener the relay needs. The release-gate run exercised the relay, Nginx, Xray,
 health timer, SSH port change and a real reboot on booted Ubuntu 22.04 and
-24.04. This follow-up adds importable client configuration files, a certbot wrapper for
-webroot or standalone ACME issuance/renewal, and a one-command installer that
-selects free ports and configures the Xray engine, certificate, relay and timers
-through `deizzen setup`. Encrypted or off-host backups are still not
-implemented.
+24.04. This follow-up adds importable client configuration files, a certbot wrapper
+for webroot or standalone ACME issuance/renewal, and an optional second SSH
+daemon (Dropbear) with its own listener, host key and usage ledger row. The
+one-command installer selects free ports and configures the Xray engine,
+certificate, relay, Dropbear and timers through `deizzen setup`. Encrypted or
+off-host backups are still not implemented.
 [`docs/REQUIREMENTS_MAP.md`](docs/REQUIREMENTS_MAP.md) classifies every
 requirement of the master specification, and
 [`docs/OUTSTANDING_REQUIREMENTS.md`](docs/OUTSTANDING_REQUIREMENTS.md) tracks the
@@ -58,7 +59,13 @@ open work by ID so it cannot disappear between phases.
   and the actual ports; the relay now exists, but no third-party HTTP Custom app
   was driven, so those rows stay reference-only in the compatibility matrix.
 * Each account carries a traffic quota (unlimited with `0`) and a simultaneous
-  login limit enforced by PAM `maxlogins`.
+  login limit enforced by PAM `maxlogins` for OpenSSH. Dropbear has no
+  per-account session limit, so that field is not claimed for it.
+* `deizzen dropbear install|status|restart|set-port|remove` manages an optional
+  second SSH daemon on port 2222 (configurable). It has its own host key, unit
+  and ledger transport, never replaces OpenSSH or a distribution Dropbear, and
+  is included by `scripts/install.sh --with-dropbear` / `--with-all`. See
+  [`docs/DROPBEAR.md`](docs/DROPBEAR.md).
 * `deizzen ssh-port status` shows the configured port, service and live socket;
   `deizzen ssh-port set <port> --yes` backs up the active `sshd` file, validates
   the candidate with `sshd -t`, reloads without terminating the current session,
@@ -294,7 +301,7 @@ open work by ID so it cannot disappear between phases.
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest` (1011 passed on Python 3.10.22 and 3.12.16 with Nginx 1.30.7 installed, so the Nginx configuration suite runs rather than being omitted), `ruff check`, `ruff format --check` and `mypy --strict` pass on both. CI installs Nginx before the tests. A previous full run on Python 3.10.22 and 3.12.16 was 978 passed; the 978-test run before this follow-up also covered Ubuntu 22.04.5 (3.10.12) and 24.04.3 (3.12.3) inside the guests. The new installer/bootstrap/TLS tests are simulated; a real pinned Xray download and `run -test` check are recorded in `docs/VERIFICATION.md`. No third-party app imported a generated client file |
+| Tests, lint, format, strict typing | `pytest`: 1030 passed on Python 3.10.22 and 3.12.16 with the three Nginx tests omitted because this sandbox has no `nginx` binary; those three are covered by CI, which installs Nginx. `ruff check`, `ruff format --check` and `mypy --strict` are clean. The Dropbear suite and migration 9 are simulated; a real Dropbear daemon on booted Ubuntu remains ORB-020 |
 | Installer | Ran end to end on official Ubuntu 22.04.5 and 24.04.5 root filesystems in the Phase 7 verification: preflight passed, venv built, the package installed, the launcher and config were written, schema 8 was created, `deizzen diagnose` ran, and a second `--upgrade` kept the configuration and database. The current one-command component setup is covered by `tests/test_installer.py` and `tests/test_bootstrap.py`; the latest container had no Ubuntu/systemd host to boot |
 | Administrator roles | On those Ubuntu trees: the first owner bootstrapped the model, `login` created a `0600` session, `backup create` was refused without a session, a viewer was refused `backup:create` while account reads still worked, and the audit rows were written |
 | Backup and restore | Created, listed, verified and restored on the Ubuntu trees and in the test suite; the restore kept accounts, settings and audit history, wrote a safety archive, migrated schema 8 and reported the files it replaced |
@@ -311,6 +318,7 @@ open work by ID so it cannot disappear between phases.
 | Proxy quota enforcement | Removing the VLESS client made the next VLESS connection fail; a VMess client on the same engine still connected. An established VLESS session is now closed by targeted `ss -K` when its address is unique to that identity; a shared address is skipped and reported |
 | Real HTTP Custom client | **not tested**: the relay accepts a WebSocket upgrade and a real OpenSSH client logged in through it, including through Nginx on booted Ubuntu, but no Android HTTP Custom/HTTP Injector app was driven (ORB-007) |
 | SSH-WS relay and split accounting | **verified with real software**: a real relay forwarded a real OpenSSH login to a dedicated sshd listener. One account made a 1 MiB direct transfer and a 2 MiB WebSocket transfer; the ledger stored `ssh 3201/1052065` and `ssh-ws 3237/2101793` bytes. A quota lock through the relay ended the session and refused the next login (ORB-002) |
+| Dropbear | **implemented, not live-verified**: host-key generation, unit install, port conflict/rollback, handler-to-account attribution, quota handler termination and backup inclusion are covered by `tests/test_dropbear.py`. No real `dropbear-bin` daemon or password login was run (ORB-020) |
 | Nginx and TLS | **Nginx and TLS deployment verified; ACME implemented, no live CA run**: real Nginx accepted the site, `nginx -T` showed it included, `/` returned 404, `/orbit` returned 101, and an SSH login passed through Nginx -> relay -> sshd. A self-signed TLS run on 9443 returned 101 and passed SSH through TLS. `openssl` read dates and key match; an expired/mismatched pair is refused. `tls issue/renew` build the certbot webroot command, refuse a missing certbot, never deploy a staging certificate and validate the renewed pair; a public ACME run was not possible here (ORB-014/ORB-015) |
 | Welcome banner | **verified on a real sshd**: `welcome set` wrote the marked drop-in, `sshd -t`/`-T` accepted it, the message appeared on a real SSH login, and `welcome disable` returned `banner none` (ORB-008) |
 | Automatic sampling and reboot | **verified on booted hosts**: on Ubuntu 22.04.5 (systemd 249.11) and 24.04.3 (255.4), the collector, expiry and health timers activated, the collector and health timer fired, a missed run was caught up, a missing `ss` produced a recorded failure and recovery, disable/re-enable and interval changes worked, removal kept the database, and a real reboot preserved the ledger, quota/expiry state and timers with no double counting (ORB-004, ORB-005, ORB-019) |
@@ -494,6 +502,11 @@ sudo deizzen relay set-port 8080
 sudo deizzen relay status
 sudo deizzen relay restart
 sudo deizzen relay remove --yes
+sudo deizzen dropbear status                     # second SSH daemon, port, limits
+sudo deizzen dropbear install                    # host key, unit, listener
+sudo deizzen dropbear set-port 2223
+sudo deizzen dropbear restart
+sudo deizzen dropbear remove --yes
 sudo deizzen nginx status
 sudo deizzen nginx apply
 sudo deizzen nginx remove
@@ -564,7 +577,7 @@ client; no third-party application was driven.
 | Server information | OS, kernel, CPU model and cores, domain, IPv4 and IPv6 address, uptime, load, virtualisation |
 | System performance | CPU, RAM and storage bars with used/total and percentage, plus authenticated SSH sessions |
 | Network performance | Daily download/upload/total, monthly and lifetime totals, interface names, then account figures: accounts measured, near quota, over quota |
-| Protocol & service status | SSH, SSH-WS, Trojan, VLESS, VMess: ACTIVE/INACTIVE/UNKNOWN, account count, actual port from the managed inbound, online SSH or Xray sessions where measured |
+| Protocol & service status | SSH, SSH-WS, Dropbear, Trojan, VLESS, VMess: ACTIVE/INACTIVE/UNKNOWN, account count, actual port from the managed listener/inbound, online SSH, Dropbear or Xray sessions where measured |
 | Main menu | Twelve numbered functions and `[L] MORE ACTIONS` |
 
 Anything that cannot be measured is printed as `unavailable` with the reason,

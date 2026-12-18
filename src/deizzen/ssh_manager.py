@@ -43,8 +43,11 @@ PROC_ROOT = Path("/proc")
 
 #: Process names that own an SSH login session. OpenSSH 9.7 and older run the
 #: connection inside ``sshd``; 9.8 and later use a separate ``sshd-session``
-#: binary, so both spellings are accepted.
-SSH_SESSION_PROCESS_NAMES = frozenset({"sshd", "sshd-session"})
+#: binary, so both spellings are accepted. Dropbear uses ``dropbear`` for both
+#: the daemon and the per-connection handler; the handler is told apart by its
+#: parent and by the account process below it.
+SSH_SESSION_PROCESS_NAMES = frozenset({"sshd", "sshd-session", "dropbear"})
+DROPBEAR_PROCESS_NAME = "dropbear"
 
 log = get_logger("ssh_manager")
 
@@ -137,6 +140,108 @@ def user_processes(uid: int, proc_root: Path = PROC_ROOT) -> tuple[SessionProces
     # order so the command is reproducible from one host to the next.
     found.sort(key=lambda process: process.pid)
     return tuple(found)
+
+
+@dataclass(frozen=True)
+class ProcEntry:
+    """One ``/proc/<pid>/status`` reading used to map a session process tree."""
+
+    pid: int
+    name: str
+    uid: int
+    ppid: int
+
+
+def read_process_entry(pid: int, proc_root: Path = PROC_ROOT) -> ProcEntry | None:
+    """Read name, real uid and parent pid of one process, or ``None`` if gone."""
+    try:
+        text = (proc_root / str(pid) / "status").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    name = ""
+    uid: int | None = None
+    ppid: int | None = None
+    for raw in text.splitlines():
+        if raw.startswith("Name:"):
+            name = raw.partition(":")[2].strip()
+        elif raw.startswith("Uid:"):
+            fields = raw.split()
+            if len(fields) > 1 and fields[1].isdigit():
+                uid = int(fields[1])
+        elif raw.startswith("PPid:"):
+            fields = raw.split()
+            if len(fields) > 1 and fields[1].isdigit():
+                ppid = int(fields[1])
+        if name and uid is not None and ppid is not None:
+            break
+    if not name or uid is None or ppid is None:
+        return None
+    return ProcEntry(pid=pid, name=name, uid=uid, ppid=ppid)
+
+
+def process_table(proc_root: Path = PROC_ROOT) -> dict[int, ProcEntry]:
+    """Every readable process, keyed by pid. Read-only and directory-order safe."""
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return {}
+    table: dict[int, ProcEntry] = {}
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        process = read_process_entry(int(entry.name), proc_root)
+        if process is not None:
+            table[process.pid] = process
+    return table
+
+
+def dropbear_session_owners(
+    known_uids: Iterable[int], proc_root: Path = PROC_ROOT
+) -> dict[int, int]:
+    """Map each Dropbear connection handler to the Linux account behind it.
+
+    Dropbear keeps the connection socket in a root-owned handler and only drops
+    privileges in the shell child. ``ss`` therefore reports root, not the logged
+    in user. The handler is identified as a ``dropbear`` process whose parent is
+    the daemon, and its descendants are searched for exactly one uid that belongs
+    to a managed account. If a handler has no such child (for example a
+    forwarding-only session), it is deliberately not guessed: it stays
+    unattributed and is reported as unmeasured.
+    """
+    wanted = set(known_uids)
+    table = process_table(proc_root)
+    children: dict[int, list[ProcEntry]] = {}
+    for entry in table.values():
+        children.setdefault(entry.ppid, []).append(entry)
+    owners: dict[int, int] = {}
+    for entry in table.values():
+        if entry.name != DROPBEAR_PROCESS_NAME:
+            continue
+        parent = table.get(entry.ppid)
+        if parent is None or parent.name != DROPBEAR_PROCESS_NAME:
+            # The listening daemon itself has no managed user below it; only
+            # per-connection handlers have a dropbear parent.
+            continue
+        found: set[int] = set()
+        pending = list(children.get(entry.pid, []))
+        seen: set[int] = set()
+        while pending:
+            child = pending.pop()
+            if child.pid in seen:
+                continue
+            seen.add(child.pid)
+            if child.uid in wanted:
+                found.add(child.uid)
+            pending.extend(children.get(child.pid, []))
+        if len(found) == 1:
+            owners[entry.pid] = next(iter(found))
+    return owners
+
+
+def dropbear_session_pids(uid: int, proc_root: Path = PROC_ROOT) -> tuple[int, ...]:
+    """Connection-handler pids that belong to one account, in pid order."""
+    owners = dropbear_session_owners({uid}, proc_root)
+    return tuple(sorted(pid for pid, owner in owners.items() if owner == uid))
 
 
 def session_processes(uid: int, proc_root: Path = PROC_ROOT) -> tuple[SessionProcess, ...]:
@@ -1686,16 +1791,25 @@ class LinuxAccountBackend:
         Locking the password stops the *next* login; a session that is already
         authenticated keeps running. Quota enforcement has to stop the traffic
         that is flowing right now, so the session processes are signalled after
-        the account is locked. Only processes whose uid matches this account and
-        whose name is an SSH session process are killed.
+        the account is locked. OpenSSH session processes are selected by uid and
+        name; a Dropbear connection handler is selected through the managed shell
+        child below it, because the handler itself runs as root.
         """
         user = self.get(username)
         if user is None:
             return ()
         processes = session_processes(user.uid, self._proc_root)
-        if not processes:
+        # Dropbear keeps the socket in a root-owned handler, so its pid is not
+        # found by uid. The handler is mapped through the account's shell child
+        # above; signalling it closes the connection and its child.
+        pids = tuple(
+            dict.fromkeys(
+                [process.pid for process in processes]
+                + list(dropbear_session_pids(user.uid, self._proc_root))
+            )
+        )
+        if not pids:
             return ()
-        pids = tuple(process.pid for process in processes)
         self._run(
             Command.of(
                 "kill",

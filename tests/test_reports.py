@@ -256,7 +256,7 @@ def test_protocol_detail_states_the_capability_honestly() -> None:
 
 
 def test_protocol_detail_uses_the_dashboard_vocabulary() -> None:
-    spec = REGISTRY[3]
+    spec = next(entry for entry in REGISTRY if entry.key.value == "vless")
     unknown = ProtocolStatus(
         spec=spec,
         service=ServiceStatus("xray", "VLESS", ServiceState.UNKNOWN, "systemctl is missing"),
@@ -272,7 +272,7 @@ def test_protocol_detail_uses_the_dashboard_vocabulary() -> None:
 
 
 def test_protocol_detail_describes_the_proxy_management_path() -> None:
-    spec = REGISTRY[2]
+    spec = next(entry for entry in REGISTRY if entry.key.value == "trojan")
     status = ProtocolStatus(
         spec=spec,
         service=ServiceStatus("xray", "Trojan", ServiceState.NOT_INSTALLED, "no unit file"),

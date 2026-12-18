@@ -72,6 +72,7 @@ INSTALL_COMMAND_TIMEOUT = 900.0
 #: (or the web server that serves it) needs port 80 and later renewals repeat it.
 SSH_WS_CANDIDATES = (80, 8080, 2082, 8880, 8081)
 SSH_WS_LISTENER_CANDIDATES = (10022, 10023, 10024, 10025)
+DROPBEAR_CANDIDATES = (2222, 2223, 2022, 4022, 22222)
 XRAY_CANDIDATES = {
     "trojan": (8443, 8446, 8447, 8448, 8843, 9443),
     "vless": (8444, 8446, 8447, 8448, 8844, 9444),
@@ -163,6 +164,7 @@ class RequestedPorts:
     vless: int | None = None
     vmess: int | None = None
     xray_api: int | None = None
+    dropbear: int | None = None
 
 
 @dataclass(frozen=True)
@@ -175,12 +177,14 @@ class InstallPorts:
     xray_vless: int = 8444
     xray_vmess: int = 8445
     xray_api: int = 10085
+    dropbear: int = 2222
     warnings: tuple[str, ...] = ()
 
     def rows(self) -> tuple[tuple[str, str], ...]:
         return (
             ("SSH-WS public", str(self.ssh_ws)),
             ("SSH-WS sshd", f"127.0.0.1:{self.ssh_ws_listener}"),
+            ("Dropbear", str(self.dropbear)),
             ("Trojan", str(self.xray_trojan)),
             ("VLESS", str(self.xray_vless)),
             ("VMess", str(self.xray_vmess)),
@@ -248,7 +252,9 @@ class InstallReport:
             lines.append(f"  warning : {warning}")
         lines.append("")
         lines.append("Next steps:")
-        lines.append("  1. deizzen setup --xray --relay --schedule   (runtime components)")
+        lines.append(
+            "  1. deizzen setup --xray --relay --dropbear --schedule   (runtime components)"
+        )
         lines.append("  2. deizzen diagnose                          (read-only health checks)")
         lines.append("  3. deizzen admin add <name> --role owner")
         lines.append("  4. deizzen login")
@@ -400,6 +406,12 @@ def select_installation_ports(
     chosen.add(listener)
     if warning:
         warnings.append(warning)
+    dropbear, warning = _pick_port(
+        "Dropbear", DROPBEAR_CANDIDATES, occupied, chosen, wanted.dropbear
+    )
+    chosen.add(dropbear)
+    if warning:
+        warnings.append(warning)
     proxies: dict[str, int] = {}
     for protocol, field_name in (
         ("trojan", "trojan"),
@@ -434,6 +446,7 @@ def select_installation_ports(
         xray_vless=proxies["vless"],
         xray_vmess=proxies["vmess"],
         xray_api=api,
+        dropbear=dropbear,
         warnings=tuple(warnings),
     )
 
@@ -758,6 +771,10 @@ maintenance_time: "00:15"
 ssh_ws_port: {ssh_ws_port}
 ssh_ws_listener_port: {ssh_ws_listener_port}
 
+# Dropbear is a second SSH daemon on its own port. It shares the Linux accounts
+# with OpenSSH and is installed only by 'deizzen setup --dropbear'.
+dropbear_port: {dropbear_port}
+
 # Xray is configured by 'deizzen setup --xray'. Each protocol has its own
 # listener; the API stays on loopback.
 xray_binary: /usr/local/bin/xray
@@ -783,6 +800,7 @@ def render_config(
         environment=json.dumps(environment),
         ssh_ws_port=selected.ssh_ws,
         ssh_ws_listener_port=selected.ssh_ws_listener,
+        dropbear_port=selected.dropbear,
         xray_api=selected.xray_api,
         xray_trojan_port=selected.xray_trojan,
         xray_vless_port=selected.xray_vless,
@@ -1165,6 +1183,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--vless-port", type=int)
     parser.add_argument("--vmess-port", type=int)
     parser.add_argument("--xray-api-port", type=int)
+    parser.add_argument("--dropbear-port", type=int)
     parser.add_argument(
         "--http-challenge",
         action="store_true",
@@ -1203,6 +1222,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     vless=args.vless_port,
                     vmess=args.vmess_port,
                     xray_api=args.xray_api_port,
+                    dropbear=args.dropbear_port,
                 ),
                 http_challenge=args.http_challenge,
             )

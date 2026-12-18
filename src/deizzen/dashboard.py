@@ -232,8 +232,8 @@ def _protocol_notes(data: DashboardData) -> list[str]:
     ]
     if any(status.spec.account_protocol is None for status in data.protocols):
         notes.append(
-            "SSH-WS shares the SSH account list: it is a second transport for the "
-            "same Linux credentials, not a separate account."
+            "SSH-WS and Dropbear share the SSH account list: they are additional "
+            "transports for the same Linux credentials, not separate accounts."
         )
     unavailable = [status for status in data.protocols if status.sessions is None]
     if unavailable:

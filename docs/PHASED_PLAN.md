@@ -312,6 +312,15 @@ removed to make the phase look complete.
 | Third-party HTTP Custom/Android client | not tested (ORB-007) |
 | Booted Ubuntu systemd run of the relay/Nginx/health timer | verified on 22.04.5 and 24.04.3 (ORB-014/ORB-019) |
 
+## Post-Phase 8 Dropbear follow-up
+
+| Feature | Status |
+| --- | --- |
+| Managed second SSH daemon on port 2222 (configurable) | implemented; unit/key/port/rollback/attribution tests pass (ORB-020) |
+| Separate `dropbear` ledger transport | implemented in migration 9 without touching existing rows |
+| Per-account Dropbear connection limit | not available in Dropbear; reported as unsupported |
+| Real Dropbear daemon/password login on booted Ubuntu | not verified (ORB-020) |
+
 ## Release-readiness assessment (Phase 8)
 
 **Verdict: CONDITIONALLY READY — specific limitations remain.**

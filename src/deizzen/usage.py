@@ -274,8 +274,9 @@ class AttributedSocket:
     account_id: int
     username: str
     uid: int
-    #: ``SSH`` for a direct login, ``SSH_WS`` when the connection arrived on
-    #: the dedicated relay-to-sshd listener. The account and quota are shared.
+    #: ``SSH`` for a direct OpenSSH login, ``SSH_WS`` when the connection arrived
+    #: on the dedicated relay-to-sshd listener, ``DROPBEAR`` when it arrived on
+    #: the managed Dropbear port. The account and quota are shared.
     transport: Transport = Transport.SSH
 
 
@@ -291,6 +292,9 @@ class Attribution:
     #: True when ``ss`` ran without root, so process owners of other users'
     #: sockets were hidden and attribution was impossible.
     blind: bool = False
+    #: Dropbear connections whose handler had no managed shell child (for
+    #: example a forwarding-only session). They are not invented into an account.
+    unmapped_dropbear: int = 0
     detail: str = ""
 
     @property
@@ -299,14 +303,20 @@ class Attribution:
 
 
 def _transport_for(
-    local_port: int, ssh_port: int | None, ssh_ws_listener_port: int | None
+    local_port: int,
+    ssh_port: int | None,
+    ssh_ws_listener_port: int | None,
+    dropbear_port: int | None = None,
 ) -> Transport | None:
-    """Classify one login by the port sshd accepted it on.
+    """Classify one login by the local port its SSH daemon accepted it on.
 
     The relay's public WebSocket socket is never counted: its owner is the relay
-    process, not an sshd session. Only the relay-to-sshd connection has an sshd
-    session owner, and it is the one connection that carries the bytes.
+    process, not a session. Only the relay-to-sshd connection has a session
+    owner, and it is the one connection that carries the bytes. Dropbear has its
+    own listener, so it is a third, separate channel for the same account.
     """
+    if dropbear_port is not None and local_port == dropbear_port:
+        return Transport.DROPBEAR
     if ssh_ws_listener_port is not None and local_port == ssh_ws_listener_port:
         return Transport.SSH_WS
     if ssh_port is None or local_port == ssh_port:
@@ -320,6 +330,8 @@ def attribute(
     ssh_port: int | None,
     owner: Callable[[int], object | None] = read_session_process,
     ssh_ws_listener_port: int | None = None,
+    dropbear_port: int | None = None,
+    dropbear_owners: Mapping[int, int] | None = None,
 ) -> Attribution:
     """Match each measured connection to the account that owns it.
 
@@ -328,15 +340,22 @@ def attribute(
     the process is gone. ``ssh_ws_listener_port`` is the dedicated sshd port the
     relay forwards to; when it is not configured, both transports are counted as
     SSH and the caller reports that the split is unavailable.
+
+    ``dropbear_owners`` maps a root-owned Dropbear connection handler to the
+    account its shell child runs as. A handler without a managed child (a
+    forwarding-only session, or one that has not spawned its shell yet) stays
+    unattributed: it is never guessed from the listening daemon.
     """
+    dropbear_map = dict(dropbear_owners or {})
     attributed: list[AttributedSocket] = []
     unmeasured = 0
     foreign = 0
+    unmapped_dropbear = 0
     for socket in snapshot.sockets:
         if not socket.measured:
             unmeasured += 1
             continue
-        transport = _transport_for(socket.local.port, ssh_port, ssh_ws_listener_port)
+        transport = _transport_for(socket.local.port, ssh_port, ssh_ws_listener_port, dropbear_port)
         if transport is None:
             # A connection on another port is not usage of a hosted account even
             # when the process belongs to one.
@@ -344,10 +363,21 @@ def attribute(
             continue
         match: AttributedSocket | None = None
         for reference in socket.processes:
-            if reference.name not in SSH_SESSION_PROCESS_NAMES:
-                continue
-            process = owner(reference.pid)
-            uid = getattr(process, "uid", None)
+            uid: int | None = None
+            if transport is Transport.DROPBEAR:
+                # The root handler is the authoritative owner of the socket. If
+                # a Dropbear build leaves the socket with the user shell, the
+                # ordinary uid read below still works; either way the local port
+                # already proves this is a Dropbear login.
+                uid = dropbear_map.get(reference.pid)
+                if uid is None:
+                    process = owner(reference.pid)
+                    uid = getattr(process, "uid", None)
+            else:
+                if reference.name not in SSH_SESSION_PROCESS_NAMES:
+                    continue
+                process = owner(reference.pid)
+                uid = getattr(process, "uid", None)
             if uid is None:
                 continue
             entry = accounts_by_uid.get(int(uid))
@@ -362,6 +392,8 @@ def attribute(
             )
             break
         if match is None:
+            if transport is Transport.DROPBEAR:
+                unmapped_dropbear += 1
             foreign += 1
             continue
         attributed.append(match)
@@ -371,11 +403,17 @@ def attribute(
     detail = ""
     if blind:
         detail = "ss reported no owning processes; reading the sockets of other users requires root"
+    if unmapped_dropbear:
+        detail = (
+            f"{unmapped_dropbear} Dropbear connection(s) had no managed shell child and "
+            "were left unattributed (forwarding-only or not yet authenticated)"
+        )
     return Attribution(
         sockets=tuple(attributed),
         unmeasured=unmeasured,
         foreign=foreign,
         blind=blind,
+        unmapped_dropbear=unmapped_dropbear,
         detail=detail,
     )
 
@@ -761,6 +799,10 @@ class UsageOverview:
     #: Account-day ledger rows recorded on the SSH-WS transport. Zero means no
     #: WebSocket bytes have been recorded yet, not that the transport is idle.
     ssh_ws_rows: int = 0
+    #: True when a managed Dropbear unit exists, so its separate ledger rows can
+    #: be shown. A missing row is "not measured", not zero.
+    dropbear_available: bool = False
+    dropbear_detail: str = ""
 
     def for_account(self, account_id: int) -> AccountUsage | None:
         for usage in self.usages:
@@ -870,6 +912,8 @@ def overview(
     collector_detail: str = "",
     ssh_ws_available: bool = False,
     ssh_ws_detail: str = "",
+    dropbear_available: bool = False,
+    dropbear_detail: str = "",
 ) -> UsageOverview:
     """Per-account usage for the list screens and the dashboard.
 
@@ -908,6 +952,8 @@ def overview(
         ssh_ws_available=ssh_ws_available,
         ssh_ws_detail=ssh_ws_detail,
         ssh_ws_rows=int(ws["total"]) if ws else 0,
+        dropbear_available=dropbear_available,
+        dropbear_detail=dropbear_detail,
     )
 
 
@@ -938,9 +984,10 @@ USAGE_SOURCES: dict[Protocol, UsageSource] = {
         source="ss tcp_info",
         detail=(
             "Kernel per-connection byte counters, attributed through the uid of the "
-            "sshd session process. A direct login and an SSH-WebSocket login are "
-            "separated by the local sshd port only when the relay forwards to a "
-            "dedicated ssh_ws_listener_port; otherwise both count as SSH."
+            "SSH session process. Direct SSH, SSH-WebSocket and Dropbear are "
+            "separated by the local listener port. SSH-WebSocket needs a dedicated "
+            "ssh_ws_listener_port; Dropbear's root handler is mapped through the "
+            "managed shell child below it."
         ),
     ),
     Protocol.TROJAN: UsageSource(

@@ -44,16 +44,18 @@ def paths(tmp_path: Path) -> Paths:
     )
 
 
-def test_registry_covers_the_five_reported_protocols() -> None:
+def test_registry_covers_the_reported_protocols() -> None:
     assert [spec.key for spec in REGISTRY] == [
         ProtocolKey.SSH,
         ProtocolKey.SSH_WS,
+        ProtocolKey.DROPBEAR,
         ProtocolKey.TROJAN,
         ProtocolKey.VLESS,
         ProtocolKey.VMESS,
     ]
     titles = [spec.title for spec in REGISTRY]
     assert titles[1] == "SSH-WS"
+    assert titles[2] == "Dropbear"
 
 
 def test_ssh_and_the_three_xray_families_manage_accounts() -> None:
@@ -96,7 +98,8 @@ def test_port_for_ssh_ws_prefers_the_configured_value(config: Config) -> None:
 
 
 def test_proxy_protocols_report_their_documented_default(config: Config) -> None:
-    for spec in REGISTRY[2:]:
+    for key in (ProtocolKey.TROJAN, ProtocolKey.VLESS, ProtocolKey.VMESS):
+        spec = next(entry for entry in REGISTRY if entry.key is key)
         reading = port_for(spec, config)
         assert reading.port == spec.default_port
         assert reading.port != 443
@@ -140,7 +143,11 @@ def test_proxy_protocols_use_the_configured_xray_unit(config: Config) -> None:
 
     probe = ServiceProbe(FakeSystemd({"xray": "active"}))
     statuses = probe_protocols(replace(config, xray_unit="xray"), probe)
-    proxy = {status.title: status.active for status in statuses[2:]}
+    proxy = {
+        status.title: status.active
+        for status in statuses
+        if status.spec.key in {ProtocolKey.TROJAN, ProtocolKey.VLESS, ProtocolKey.VMESS}
+    }
     assert proxy == {"Trojan": True, "VLESS": True, "VMess": True}
     # SSH is still inactive: one engine running says nothing about the other.
     assert statuses[0].active is False
@@ -151,7 +158,11 @@ def test_an_unrelated_xray_unit_does_not_make_orbit_proxy_accounts_active(
 ) -> None:
     probe = ServiceProbe(FakeSystemd({"xray": "active"}))
     statuses = probe_protocols(config, probe)
-    assert all(status.active is False for status in statuses[2:])
+    assert all(
+        status.active is False
+        for status in statuses
+        if status.spec.key in {ProtocolKey.TROJAN, ProtocolKey.VLESS, ProtocolKey.VMESS}
+    )
 
 
 def test_status_accounts_default_to_zero(config: Config) -> None:

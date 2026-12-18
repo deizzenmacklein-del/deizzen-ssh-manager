@@ -14,6 +14,7 @@ storage) according to host policy.
 | `config/deizzen.yaml` | application configuration, when present |
 | `secrets/...` | root-only Xray credential files, unless `--no-secrets` |
 | `xray/config.json` | managed Xray configuration, when present |
+| `dropbear/...` | managed Dropbear host key and environment file, when present |
 | `systemd/deizzen-*` | owned unit files, archived for reference; not restored |
 | `manifest.json` | format, app/schema version, host, domain and every file's size, mode and SHA-256 |
 
@@ -45,8 +46,8 @@ Restore:
 
 1. verifies the archive;
 2. writes an automatic safety archive of the current state;
-3. extracts only the database, configuration, credential files and Xray
-   configuration (never systemd units);
+3. extracts only the database, configuration, credential files, Xray
+   configuration and Dropbear key/environment (never systemd units);
 4. refuses an archived configuration that would set `database_path` to a
    different database;
 5. copies every file it will replace into a rollback directory;
@@ -61,8 +62,9 @@ the host. It reports active SSH accounts whose Linux user is missing, but it
 cannot restore a password because DEIZZEN never stores one. Restoring an older
 database can therefore leave host accounts that the database no longer knows
 about. After a restore, restart the Xray unit if the archived configuration was
-replaced, run `deizzen xray verify`, compare `getent passwd`, the account list
-and `deizzen diagnose`, and reconcile deliberately. A restore is a data recovery
+replaced, re-run `deizzen dropbear install` if the archived unit is missing,
+run `deizzen xray verify` and `deizzen dropbear status`, compare `getent passwd`,
+the account list and `deizzen diagnose`, and reconcile deliberately. A restore is a data recovery
 operation, not an OS snapshot. A clean-host disaster rehearsal that recreates
 Linux users and Xray clients has not been performed; that remains ORB-011.
 

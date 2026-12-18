@@ -29,6 +29,17 @@ from .validation import validate_domain
 
 ENVIRONMENTS = frozenset({"lab", "staging", "production"})
 
+#: Directories a key store must never be pointed at: the installer chmods the
+#: key directory to 0700, so a typo here must not lock down /etc or /home.
+PROTECTED_KEY_DIRECTORIES = frozenset(
+    {Path("/"), Path("/etc"), Path("/var"), Path("/usr"), Path("/home"), Path("/root")}
+)
+
+#: Unit names DEIZZEN already owns. A second daemon must never write over one.
+RESERVED_UNIT_NAMES = frozenset(
+    {"deizzen-xray", "deizzen-ssh-ws", "deizzen-collector", "deizzen-expiry", "deizzen-health"}
+)
+
 #: Every key accepted in ``deizzen.yaml``.
 ALLOWED_KEYS = frozenset(
     {
@@ -40,6 +51,12 @@ ALLOWED_KEYS = frozenset(
         "ssh_ws_relay_port",
         "ssh_ws_bind",
         "ssh_ws_path",
+        "dropbear_binary",
+        "dropbear_keygen",
+        "dropbear_port",
+        "dropbear_bind",
+        "dropbear_unit",
+        "dropbear_key_dir",
         "welcome_message",
         "nginx_enabled",
         "nginx_binary",
@@ -101,6 +118,16 @@ class Config:
     ssh_ws_relay_port: int | None = None
     ssh_ws_bind: str = "0.0.0.0"
     ssh_ws_path: str = "/"
+    #: A second SSH daemon with its own listener and ledger transport. It
+    #: authenticates the same Linux accounts as OpenSSH; it is not the WebSocket
+    #: relay. The managed unit is installed only by an explicit `dropbear
+    #: install` (or `setup --dropbear`).
+    dropbear_binary: Path = Path("/usr/sbin/dropbear")
+    dropbear_keygen: Path = Path("/usr/bin/dropbearkey")
+    dropbear_port: int = 2222
+    dropbear_bind: str = "0.0.0.0"
+    dropbear_unit: str = "deizzen-dropbear"
+    dropbear_key_dir: Path = Path("/etc/deizzen/dropbear")
     #: Static SSH login banner. Empty means "not configured"; a configured
     #: message is applied to sshd only by an explicit `deizzen welcome set`.
     welcome_message: str | None = None
@@ -191,6 +218,33 @@ class Config:
             raise ConfigError("ssh_ws_path must start with '/' and contain no spaces, '?' or '#'")
         if len(self.ssh_ws_path) > 128:
             raise ConfigError("ssh_ws_path must be at most 128 characters")
+        if not 1 <= self.dropbear_port <= 65535:
+            raise ConfigError("dropbear_port must be between 1 and 65535")
+        try:
+            ipaddress.ip_address(self.dropbear_bind)
+        except ValueError as exc:
+            raise ConfigError(
+                "dropbear_bind must be an IP address such as 0.0.0.0 or 127.0.0.1"
+            ) from exc
+        if not self.dropbear_unit.strip() or any(c.isspace() for c in self.dropbear_unit):
+            raise ConfigError("dropbear_unit must be a systemd unit name without spaces")
+        if not self.dropbear_unit.startswith("deizzen-"):
+            raise ConfigError("dropbear_unit must start with 'deizzen-'")
+        if self.dropbear_unit in RESERVED_UNIT_NAMES:
+            raise ConfigError(
+                f"{self.dropbear_unit} is another DEIZZEN unit; choose a different dropbear_unit"
+            )
+        for label, path in (
+            ("dropbear_binary", self.dropbear_binary),
+            ("dropbear_keygen", self.dropbear_keygen),
+            ("dropbear_key_dir", self.dropbear_key_dir),
+        ):
+            if any(char.isspace() for char in str(path)):
+                raise ConfigError(f"{label} must not contain whitespace")
+        if not self.dropbear_key_dir.is_absolute():
+            raise ConfigError("dropbear_key_dir must be an absolute path")
+        if self.dropbear_key_dir in PROTECTED_KEY_DIRECTORIES:
+            raise ConfigError("dropbear_key_dir must be a dedicated directory, not a system path")
         if (self.xray_tls_cert is None) != (self.xray_tls_key is None):
             raise ConfigError("xray_tls_cert and xray_tls_key must be set together")
         if (self.nginx_tls_cert is None) != (self.nginx_tls_key is None):
@@ -294,6 +348,15 @@ class Config:
             ssh_ws_relay_port=_optional_port(raw.get("ssh_ws_relay_port"), "ssh_ws_relay_port"),
             ssh_ws_bind=_bind_address(raw.get("ssh_ws_bind")),
             ssh_ws_path=_relay_path(raw.get("ssh_ws_path")),
+            dropbear_binary=_optional_path(raw.get("dropbear_binary"), "dropbear_binary")
+            or Path("/usr/sbin/dropbear"),
+            dropbear_keygen=_optional_path(raw.get("dropbear_keygen"), "dropbear_keygen")
+            or Path("/usr/bin/dropbearkey"),
+            dropbear_port=_optional_port(raw.get("dropbear_port"), "dropbear_port") or 2222,
+            dropbear_bind=_bind_address(raw.get("dropbear_bind"), "dropbear_bind"),
+            dropbear_unit=_unit_name(raw.get("dropbear_unit"), "deizzen-dropbear"),
+            dropbear_key_dir=_optional_path(raw.get("dropbear_key_dir"), "dropbear_key_dir")
+            or Path("/etc/deizzen/dropbear"),
             welcome_message=_welcome_message(raw.get("welcome_message")),
             nginx_enabled=_boolean(raw.get("nginx_enabled"), "nginx_enabled", False),
             nginx_binary=_optional_path(raw.get("nginx_binary"), "nginx_binary")
@@ -379,6 +442,12 @@ class Config:
             "ssh_ws_relay_port": self.ssh_ws_relay_port,
             "ssh_ws_bind": self.ssh_ws_bind,
             "ssh_ws_path": self.ssh_ws_path,
+            "dropbear_binary": str(self.dropbear_binary),
+            "dropbear_keygen": str(self.dropbear_keygen),
+            "dropbear_port": self.dropbear_port,
+            "dropbear_bind": self.dropbear_bind,
+            "dropbear_unit": self.dropbear_unit,
+            "dropbear_key_dir": str(self.dropbear_key_dir),
             "welcome_message": self.welcome_message,
             "nginx_enabled": self.nginx_enabled,
             "nginx_binary": str(self.nginx_binary),
@@ -439,15 +508,15 @@ def _optional_port(value: Any, key: str) -> int | None:
     return value
 
 
-def _bind_address(value: Any) -> str:
+def _bind_address(value: Any, key: str = "ssh_ws_bind") -> str:
     if value in (None, ""):
         return "0.0.0.0"
     if not isinstance(value, str):
-        raise ConfigError("ssh_ws_bind must be an IP address")
+        raise ConfigError(f"{key} must be an IP address")
     try:
         return str(ipaddress.ip_address(value))
     except ValueError as exc:
-        raise ConfigError("ssh_ws_bind must be an IP address such as 0.0.0.0 or 127.0.0.1") from exc
+        raise ConfigError(f"{key} must be an IP address such as 0.0.0.0 or 127.0.0.1") from exc
 
 
 def _relay_path(value: Any) -> str:

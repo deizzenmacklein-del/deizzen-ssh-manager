@@ -38,14 +38,15 @@ class Protocol(str, Enum):
 class Transport(str, Enum):
     """How the bytes reached the account.
 
-    A transport is not an account family. SSH-WebSocket authenticates the same
-    Linux user as a direct SSH login, so its usage belongs to the same account
-    and the same quota; only the recorded channel differs. Proxy bytes come from
-    the Xray engine instead of an sshd connection.
+    A transport is not an account family. SSH-WebSocket and Dropbear
+    authenticate the same Linux user as a direct SSH login, so their usage
+    belongs to the same account and the same quota; only the recorded channel
+    differs. Proxy bytes come from the Xray engine instead of an SSH daemon.
     """
 
     SSH = "ssh"
     SSH_WS = "ssh-ws"
+    DROPBEAR = "dropbear"
     XRAY = "xray"
 
     @property

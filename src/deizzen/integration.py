@@ -3,7 +3,8 @@
 ORBIT can only be as honest as its view of the host. This module answers the
 questions an administrator asks before installing anything on an existing VPS:
 
-* which of SSH, OpenLiteSpeed/CyberPanel, X-UI, Nginx, Xray and the relay are
+* which of SSH, OpenLiteSpeed/CyberPanel, X-UI, Nginx, Xray, Dropbear and the
+  relay are
   actually present;
 * who owns each listening port;
 * whether ORBIT's configured public and internal ports collide with them;
@@ -314,6 +315,15 @@ def detect_components(
         detail=_service_detail(relay) if relay_known else "not installed",
         owned_by_orbit=True,
     )
+    dropbear_service = service(config.dropbear_unit, "Dropbear SSH server")
+    dropbear_known = _unit_is_known(dropbear_service.state)
+    dropbear_component = Component(
+        "Dropbear SSH",
+        installed=dropbear_known,
+        active=dropbear_service.state is ServiceState.RUNNING if dropbear_known else None,
+        detail=_service_detail(dropbear_service) if dropbear_known else "not installed",
+        owned_by_orbit=True,
+    )
     ssh_known = _unit_is_known(ssh.state)
     ssh_listener = any(item.process == "sshd" for item in reading.listeners)
     ssh_component = Component(
@@ -337,6 +347,7 @@ def detect_components(
         xray_component,
         nginx_component,
         relay_component,
+        dropbear_component,
     )
 
 
@@ -485,6 +496,8 @@ def _expected_process(expected: str) -> frozenset[str]:
         return frozenset({"nginx"})
     if expected == "relay":
         return frozenset({"python", "python3", "deizzen"})
+    if expected == "dropbear":
+        return frozenset({"dropbear"})
     return frozenset()
 
 
@@ -683,6 +696,15 @@ def build_plan(
             "relay",
             by_port.get(config.ssh_ws_relay_port) if config.ssh_ws_relay_port is not None else None,
             config.ssh_ws_bind if config.ssh_ws_relay_port is not None else "set ssh_ws_relay_port",
+        )
+    )
+    rows.append(
+        _port_row(
+            "Dropbear",
+            config.dropbear_port,
+            "PUBLIC",
+            "dropbear",
+            by_port.get(config.dropbear_port),
         )
     )
     rows.append(

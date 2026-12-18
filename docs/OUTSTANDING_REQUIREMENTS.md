@@ -48,6 +48,7 @@ holds the row-by-row status of the master specification, and
 | ORB-017 | DNS plugin, UMS, Shadowsocks and multi-server profiles | `BLOCKED` | 6 | Define the protocol, authentication, client and accounting first; then a real protocol test | Scope and protocol definitions are unconfirmed; do not add menu-only code |
 | ORB-018 | Update management | `PARTIALLY IMPLEMENTED` | 6 | The versioned-venv upgrade and database safety copy exist; a real version-to-version update, health gate and rollback are still missing | No staged update/rollback workflow exists |
 | ORB-019 | Scheduled expiry and health runs | `IMPLEMENTED AND VERIFIED` | 7/8 | Expiry timer installed, survived reboot and recorded a `source=timer` sweep; the health timer fired automatically on booted Ubuntu 22.04.5/24.04.3, recorded a `health`/`timer`/`success` row, and fired again after reboot (1 -> 2) | None for the timer; the health checks are read-only diagnostics |
+| ORB-020 | Dropbear as an independently managed second SSH transport | `IMPLEMENTED BUT NOT FULLY VERIFIED` | 8 follow-up | Unit/key/port/rollback, handler attribution, quota termination, migration 9 and backup inclusion are tested (`tests/test_dropbear.py`). No booted Ubuntu guest with `dropbear-bin`, real password login or live Dropbear quota disconnect was available | A disposable Ubuntu 22.04/24.04 host with Dropbear installed; there is no per-account Dropbear connection limit |
 
 The detailed sections below cover the five items that were explicitly carried
 into this register. The remaining rows are the other unfinished requirements from
@@ -171,6 +172,41 @@ account, Xray, relay or timer behaviour.
 | ORB-006 | A proxy receipt now embeds a complete Xray/v2ray client JSON, and `deizzen client-config <user> --protocol <p> --output <path>` writes the same document as a 0600 file. Trojan uses the protocol's `servers` block (password, port, SNI, transport, path); VLESS/VMess use `vnext` with the UUID. The viewer role is denied `secret:read`. | Unit tests parse the JSON for all three protocols, check the WS/TLS fields, the Trojan password, mode 0600, symlink/overwrite refusal and the audit row. No third-party client imported it |
 | ORB-015 | `deizzen tls issue --email ... --webroot ...` and `deizzen tls renew` drive the host's certbot webroot challenge, then validate and deploy the pair. `--staging` never deploys an untrusted certificate; a missing certbot or invalid email/services fail before any host change. (The standalone challenge was added in the later follow-up.) | Simulated command tests only; no public CA, DNS-01 or live HTTP-01 challenge was run. ORB-015 stays partial |
 | ORB-010 | The installer completion report now prints the effective primary domain, including the preserved domain on an upgrade, instead of only the config path. | `tests/test_installer.py` asserts both a fresh install and an upgrade; the domain prompt itself was already present |
+
+## ORB-020 - Dropbear second SSH daemon
+
+**Status:** `IMPLEMENTED BUT NOT FULLY VERIFIED`.
+
+**What exists today.** `deizzen dropbear install` installs a DEIZZEN-owned
+`deizzen-dropbear.service` on its own port (default 2222), creates one Ed25519
+host key in `/etc/deizzen/dropbear` with mode 0600, writes an environment file and
+verifies the listener's Dropbear banner. `status`, `restart`, `set-port` and
+`remove` are available, and `deizzen setup --dropbear` / `scripts/install.sh
+--with-dropbear` install it from the normal setup path. It refuses a distribution
+Dropbear service, a busy port or an invalid existing host key. The same Linux
+account, password, expiry and suspension apply, and the receipt/status state that
+Dropbear has no per-account simultaneous-session limit.
+
+Bandwidth uses the existing kernel `ss`/`tcp_info` source. The root-owned
+Dropbear handler is mapped through its managed shell child, stored as transport
+`dropbear` in migration 9, and charged to the same account and quota as SSH.
+Quota suspension signals the handler, ending its established connection.
+Forwarding-only handlers without a managed child are reported as unattributed,
+not guessed. Backup/restore includes the host key and environment file.
+
+**Verified here.** Unit tests for host-key creation/validation, unit and
+environment rendering, fixed/relative port selection, distribution-service
+refusal, busy-port refusal, restart rollback, status honesty, handler mapping,
+quota termination, migration 9 row preservation, backup inclusion and the
+missing per-account limit. These are simulated; no real Dropbear binary was
+installed in this environment.
+
+**Remaining verification.** A real `dropbear-bin` daemon on booted Ubuntu
+22.04.5 and 24.04.3 with a real password login, a real Dropbear transfer and a
+live quota disconnect; a reboot with the unit enabled; and a distribution-host
+coexistence check (OpenSSH, relay, Xray, CyberPanel/X-UI). Until then the row is
+not closed. There is no per-account Dropbear connection limit; that limitation
+is intentional and reported, not a missing code path.
 
 ## ORB-001 - Trojan, VLESS and VMess bandwidth accounting
 

@@ -232,7 +232,7 @@ def test_protocol_table_marks_inactive_and_unknown_honestly(config: Config) -> N
     assert "ACTIVE" in text
     assert "INACTIVE" in text
     assert "UNKNOWN" in text
-    assert "SSH-WS shares the SSH account list" in text
+    assert "SSH-WS and Dropbear share the SSH account list" in text
 
 
 def test_dashboard_marks_missing_readings_as_unavailable(config: Config) -> None:
@@ -381,6 +381,20 @@ def test_receipt_omits_the_password_when_it_is_not_known(config: Config) -> None
     assert "not stored by DEIZZEN" in receipt
     assert "QUICK CONNECTION FORMAT (HTTP CUSTOM)" in receipt
     assert "Not shown" in receipt
+
+
+def test_receipt_names_the_dropbear_port_and_its_limit_gap(config: Config) -> None:
+    account = replace(make_account(), max_connections=2)
+    context = ReceiptContext(
+        host="panel.example.com",
+        ip_address="203.0.113.10",
+        ssh_port=22,
+        dropbear_port=2222,
+        dropbear_active=True,
+    )
+    receipt = build_ssh_receipt(account, "correct-horse-battery", context, config.tz, NOW)
+    assert "Dropbear port: 2222 (managed daemon running)" in receipt
+    assert "Dropbear: this limit applies to OpenSSH only" in receipt
 
 
 def test_receipt_says_what_is_missing_instead_of_inventing_values(config: Config) -> None:

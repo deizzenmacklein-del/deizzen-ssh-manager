@@ -30,6 +30,7 @@ class ProtocolKey(str, Enum):
 
     SSH = "ssh"
     SSH_WS = "ssh-ws"
+    DROPBEAR = "dropbear"
     TROJAN = "trojan"
     VLESS = "vless"
     VMESS = "vmess"
@@ -86,6 +87,17 @@ SSH_WS = ProtocolSpec(
     note="SSH over a WebSocket relay; same credentials as SSH",
 )
 
+DROPBEAR = ProtocolSpec(
+    key=ProtocolKey.DROPBEAR,
+    title="Dropbear",
+    account_protocol=None,
+    default_port=2222,
+    service_units=("deizzen-dropbear",),
+    manages_accounts=False,
+    session_source="Dropbear handler process tree",
+    note="second SSH daemon on its own port; same Linux accounts as SSH",
+)
+
 TROJAN = ProtocolSpec(
     key=ProtocolKey.TROJAN,
     title="Trojan",
@@ -120,7 +132,7 @@ VMESS = ProtocolSpec(
 )
 
 #: Protocol rows in dashboard order.
-REGISTRY: tuple[ProtocolSpec, ...] = (SSH, SSH_WS, TROJAN, VLESS, VMESS)
+REGISTRY: tuple[ProtocolSpec, ...] = (SSH, SSH_WS, DROPBEAR, TROJAN, VLESS, VMESS)
 
 _XRAY_KEYS = frozenset({ProtocolKey.TROJAN, ProtocolKey.VLESS, ProtocolKey.VMESS})
 
@@ -153,6 +165,9 @@ class ProtocolStatus:
     active: bool
     sessions: int | None = None
     sessions_detail: str = ""
+    #: A specific reason from a protocol-specific verification (currently the
+    #: Dropbear banner), which is more precise than the generic port wording.
+    inactive_reason: str = ""
 
     @property
     def title(self) -> str:
@@ -173,6 +188,8 @@ class ProtocolStatus:
         """Why the row is inactive, in words an administrator can act on."""
         if self.active:
             return ""
+        if self.inactive_reason:
+            return self.inactive_reason
         if self.service.state is ServiceState.RUNNING and self.port.port is not None:
             return (
                 f"the service is running but nothing is listening on port {self.port.port}; "
@@ -198,6 +215,8 @@ def port_for(
         if config.ssh_ws_port is not None:
             return PortReading(port=config.ssh_ws_port, source="config")
         return PortReading(port=spec.default_port, source="unconfigured")
+    if spec.key is ProtocolKey.DROPBEAR:
+        return PortReading(port=config.dropbear_port, source="config")
     return PortReading(port=spec.default_port, source="default")
 
 

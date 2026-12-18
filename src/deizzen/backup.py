@@ -3,8 +3,8 @@
 A backup is a single ``.tar.gz`` archive with a JSON manifest and a SHA-256
 sidecar. It contains the SQLite database (taken through SQLite's online backup
 API, so the copy is consistent with WAL), the application configuration, the
-root-only protocol credential store, the managed Xray configuration and the
-DEIZZEN systemd units when they exist.
+root-only protocol credential store, the managed Xray configuration, the
+Dropbear host key/environment and the DEIZZEN systemd units when they exist.
 
 The archive is sensitive: the credential store authenticates proxy clients. The
 backup directory is therefore ``0700`` and every file written into it is
@@ -48,6 +48,7 @@ MANIFEST_NAME = "manifest.json"
 DATABASE_NAME = "database/deizzen.db"
 CONFIG_NAME = "config/deizzen.yaml"
 XRAY_NAME = "xray/config.json"
+DROPBEAR_PREFIX = "dropbear/"
 SECRETS_PREFIX = "secrets/"
 UNITS_PREFIX = "systemd/"
 
@@ -262,6 +263,7 @@ class BackupManager:
         state_dir: Path | None = None,
         secrets_dir: Path | None = None,
         xray_config: Path | None = None,
+        dropbear_key_dir: Path | None = None,
         systemd_dir: Path | None = None,
         actor: str | None = None,
     ) -> None:
@@ -272,6 +274,7 @@ class BackupManager:
         self.state_dir = state_dir or config.paths.state_dir
         self.secrets_dir = secrets_dir or config.paths.secrets_dir
         self.xray_config = xray_config or config.xray_config
+        self.dropbear_key_dir = dropbear_key_dir or config.dropbear_key_dir
         self.systemd_dir = systemd_dir or config.paths.systemd_dir
 
     @property
@@ -469,6 +472,16 @@ class BackupManager:
                 FileEntry(XRAY_NAME, destination.stat().st_size, _sha256_file(destination), 0o600)
             )
 
+        if self.dropbear_key_dir.is_dir():
+            for name, source in _files_under(self.dropbear_key_dir, DROPBEAR_PREFIX):
+                destination = staging / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, destination)
+                os.chmod(destination, 0o600)
+                files.append(
+                    FileEntry(name, destination.stat().st_size, _sha256_file(destination), 0o600)
+                )
+
         if self.systemd_dir.is_dir():
             for path in sorted(self.systemd_dir.glob("deizzen-*.service")) + sorted(
                 self.systemd_dir.glob("deizzen-*.timer")
@@ -637,6 +650,8 @@ class BackupManager:
                 wanted.extend(sorted(item for item in included if item.startswith(SECRETS_PREFIX)))
             if XRAY_NAME in included:
                 wanted.append(XRAY_NAME)
+            if DROPBEAR_PREFIX in {item[: len(DROPBEAR_PREFIX)] for item in included}:
+                wanted.extend(sorted(item for item in included if item.startswith(DROPBEAR_PREFIX)))
 
         rollback_dir = self.directory / f".rollback-{_backup_id(before)}"
         rollback_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -674,6 +689,9 @@ class BackupManager:
                         os.chmod(saved, 0o600)
                     _remove_database_sidecars(target)
                     _replace_file(staging / name, target)
+                    if name.startswith(DROPBEAR_PREFIX):
+                        # The host key is 0600; keep its directory private too.
+                        os.chmod(target.parent, 0o700)
                     replaced.append((target, saved))
                     restored.append(str(target))
                 if DATABASE_NAME in wanted:
@@ -732,6 +750,10 @@ class BackupManager:
             return self.secrets_dir / relative
         if name == XRAY_NAME:
             return self.xray_config
+        if name.startswith(DROPBEAR_PREFIX):
+            relative = name[len(DROPBEAR_PREFIX) :]
+            _safe_member(relative)
+            return self.dropbear_key_dir / relative
         return None
 
     def _migrate_restored(self) -> None:
@@ -828,7 +850,7 @@ def _write_archive(archive: Path, staging: Path, manifest: Manifest) -> None:
                 path = staging / name
                 if path.is_file():
                     tar.add(path, arcname=name, recursive=False)
-            for prefix in (SECRETS_PREFIX, UNITS_PREFIX):
+            for prefix in (SECRETS_PREFIX, DROPBEAR_PREFIX, UNITS_PREFIX):
                 root = staging / prefix.rstrip("/")
                 if not root.is_dir():
                     continue

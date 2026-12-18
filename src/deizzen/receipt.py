@@ -50,6 +50,11 @@ class ReceiptContext:
     #: state could not be read, which is different from "not running".
     ssh_ws_active: bool | None = None
     ssh_ws_detail: str = ""
+    #: Only set when a managed Dropbear unit exists. ``None`` means this host
+    #: has no second SSH daemon, not that it is down.
+    dropbear_port: int | None = None
+    dropbear_active: bool | None = None
+    dropbear_detail: str = ""
 
     def missing(self) -> tuple[str, ...]:
         missing: list[str] = []
@@ -167,6 +172,11 @@ def build_ssh_receipt(
             lines.append(f"Time remaining: {human_duration(remaining)}")
     lines.append(f"Bandwidth quota: {format_bytes(account.quota_bytes)}")
     lines.append(f"Maximum connections: {_connections_text(account, dry_run)}")
+    if account.max_connections is not None and context.dropbear_port is not None:
+        lines.append(
+            "  Dropbear: this limit applies to OpenSSH only; Dropbear has no "
+            "per-account session limit"
+        )
     lines.append(f"Status: {account.status.value}")
 
     lines.extend(["", "CONNECTION INFORMATION"])
@@ -183,6 +193,8 @@ def build_ssh_receipt(
         lines.append(f"SSH-WS port: {ws_port} ({_relay_state(context)})")
     else:
         lines.append("SSH-WS port: not configured (no relay port is set in deizzen.yaml)")
+    if context.dropbear_port is not None:
+        lines.append(f"Dropbear port: {context.dropbear_port} ({_dropbear_state(context)})")
     relay_configured = ws_port is not None and bool(context.payload_host)
 
     _append_quick_connection(lines, account, password, context)
@@ -250,6 +262,14 @@ def _relay_state(context: ReceiptContext) -> str:
     if context.ssh_ws_active is False:
         return "relay service is NOT running"
     return f"relay state unknown: {context.ssh_ws_detail or 'not probed'}"
+
+
+def _dropbear_state(context: ReceiptContext) -> str:
+    if context.dropbear_active is True:
+        return "managed daemon running"
+    if context.dropbear_active is False:
+        return f"managed unit present but {context.dropbear_detail or 'not running'}"
+    return f"state unknown: {context.dropbear_detail or 'not probed'}"
 
 
 def _append_quick_connection(

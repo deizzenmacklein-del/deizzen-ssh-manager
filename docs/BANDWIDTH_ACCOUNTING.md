@@ -78,9 +78,18 @@ Only connections are counted where:
   of the hosted account;
 * the owning process name is `sshd` or `sshd-session` (OpenSSH 9.8 and later
   renamed the per-connection helper);
-* the local port is the normal SSH port (transport `ssh`) or the configured
-  `ssh_ws_listener_port` (transport `ssh-ws`). A connection on any other port is
-  not attributed, even when its process belongs to a managed account.
+* the local port is the normal SSH port (transport `ssh`), the configured
+  `ssh_ws_listener_port` (transport `ssh-ws`) or `dropbear_port` (transport
+  `dropbear`). A connection on any other port is not attributed, even when its
+  process belongs to a managed account.
+
+Dropbear is different from OpenSSH: the socket stays in a root-owned connection
+handler and privileges are dropped only in the shell child. DEIZZEN maps the
+handler to the managed uid of its shell child (`ssh_manager.
+dropbear_session_owners`). A handler with no managed child - a forwarding-only
+`-N` session or one that has not authenticated - is left unattributed and
+reported, never guessed. The `dropbear` ledger row is separate from `ssh` and
+`ssh-ws`, but all three count against the same account and quota.
 
 Attribution therefore rests on kernel facts, not on parsing a username out of a
 log line. Reading the sockets of *other* users requires root; without it `ss`
@@ -243,6 +252,16 @@ and a real SSH client. Full commands in `docs/VERIFICATION.md`.
 | `deizzen status` | `Daily Download 11.8 KiB`, `Daily Upload 1.1 MiB` (interface counters) next to `Accounts Measured: 1 account(s) measured` |
 | A quota crossed by the very sample that sees it | a fresh database, a 1 MiB quota and a single 3 MiB transfer: one `usage sample` attributed 4.0 MiB *and* locked the account in that same run - the quota reading is taken after the sample is stored |
 | Password in the logs | none: `grep` over `application.log` and `audit.log` found nothing |
+
+### Dropbear transport
+
+Dropbear has its own listener, so its bytes are classified by the local port
+rather than by piggybacking on the OpenSSH listener. Migration 9 adds the
+`dropbear` value to the `usage_daily` transport constraint without changing any
+existing row. Unit tests cover handler-to-uid mapping, separate ledger rows,
+replay protection, the migration and quota-handler termination. A real
+`dropbear-bin` transfer and quota lock remains ORB-020 because this change had
+no booted Ubuntu host with Dropbear installed.
 
 ### SSH-WS transport split
 

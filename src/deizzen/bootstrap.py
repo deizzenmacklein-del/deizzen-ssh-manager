@@ -12,6 +12,8 @@ The setup is deliberately sequential and fail-soft:
   that must read the private key exists.
 * The relay listener is added before the relay unit, because the unit refuses a
   target that is not listening.
+* Dropbear is installed after the relay, so a busy port is reported against the
+  real listeners rather than assumed free.
 * A failed optional component is reported and does not hide the components that
   did succeed. The exit status is non-zero, so an automated install cannot look
   successful when a requested component failed.
@@ -37,6 +39,7 @@ class SetupOptions:
 
     xray: bool = False
     relay: bool = False
+    dropbear: bool = False
     schedule: bool = False
     certificate: Path | None = None
     key: Path | None = None
@@ -321,6 +324,27 @@ def _install_schedule(
     )
 
 
+def _install_dropbear(
+    context: commands.AppContext, options: SetupOptions, collector: _Collector
+) -> bool:
+    """Install the managed second SSH daemon only when it was requested."""
+    if not options.dropbear:
+        collector.add("Dropbear SSH", "SKIP", "not requested")
+        return False
+    if not context.config.dropbear_binary.is_file():
+        collector.add(
+            "Dropbear SSH",
+            "FAIL",
+            f"{context.config.dropbear_binary} is missing; install dropbear-bin first",
+        )
+        return False
+    return collector.run(
+        "Dropbear SSH",
+        lambda: commands.dropbear_install(context),
+        "managed daemon unit installed and listening",
+    )
+
+
 def run_setup(context: commands.AppContext, options: SetupOptions) -> SetupReport:
     """Configure every requested component, in dependency order."""
     collector = _Collector(dry_run=context.dry_run)
@@ -333,6 +357,7 @@ def run_setup(context: commands.AppContext, options: SetupOptions) -> SetupRepor
         _configure_tls(context, options, collector)
     xray_ready = engine_ready and _install_inbounds(context, options, collector)
     _install_relay(context, options, collector)
+    _install_dropbear(context, options, collector)
     _install_schedule(context, options, collector)
     if xray_ready and not context.dry_run:
         try:

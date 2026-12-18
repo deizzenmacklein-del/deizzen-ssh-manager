@@ -1254,3 +1254,67 @@ is simulated.
   encrypted or off-host backup, and a clean-host restore.
 * The owner's production VPS. It was not accessed, and nothing was merged,
   pushed or deployed from the development sandbox.
+
+## Dropbear follow-up (2026-12-18)
+
+This follow-up added the optional second SSH daemon described in
+[`DROPBEAR.md`](DROPBEAR.md) and migration 9. It did not change OpenSSH, the
+SSH-WebSocket relay or Xray behaviour.
+
+### What was exercised
+
+The environment was the Amazon Linux 2023 development sandbox, with Python
+3.10.22 and 3.12.16 installed through `uv`. It has **no `dropbear-bin`, no
+systemd and no booted Ubuntu guest**, so the Dropbear daemon itself could not be
+started here. The following are therefore unit and simulated tests, not live
+Dropbear evidence:
+
+| Check | Evidence |
+| --- | --- |
+| Settings and port validation | `tests/test_dropbear.py::test_settings_defaults_and_validation` |
+| Unit and environment rendering from one source | `test_unit_and_environment_file_are_rendered_from_one_source` |
+| Host-key creation, 0600 modes, idempotent install | `test_install_creates_host_key_unit_and_private_environment`, `test_install_is_idempotent_and_keeps_an_existing_host_key` |
+| Invalid existing key is refused, not overwritten | `test_an_invalid_existing_host_key_is_never_overwritten` |
+| Distribution Dropbear / busy port / role conflict refusal | three `test_install_refuses_*` tests |
+| Failed restart restores the previous unit and environment | `test_a_failed_restart_restores_the_previous_unit_and_environment` |
+| ACTIVE vs INACTIVE vs NOT CONFIGURED, and the unsupported limit | `test_status_distinguishes_inactive_from_active`, `test_pam_linkage_is_reported_but_not_claimed_as_a_limit` |
+| Root handler mapped through its managed shell child; ambiguous handler left unmapped | `test_dropbear_handlers_are_mapped_through_the_managed_shell_child` |
+| Quota termination includes the handler | `test_session_termination_includes_the_dropbear_handler` |
+| Separate `dropbear` ledger row, replay adds zero | `test_dropbear_traffic_is_a_separate_ledger_transport`, `test_a_replayed_dropbear_sample_adds_nothing` |
+| Migration 9 preserves old rows and accepts `dropbear` | `test_migration_nine_preserves_existing_usage_and_accepts_dropbear` |
+| Host key and environment are in the backup manifest | `test_backup_includes_the_dropbear_host_key_and_environment` |
+| Installer selects a free Dropbear port | `tests/test_installer.py::test_a_busy_dropbear_port_is_replaced_and_explained` |
+
+The unit was not passed to `systemd-analyze verify`: systemd is not installed in
+this sandbox. A syntax check must be repeated on a booted Ubuntu host.
+
+### Test counts
+
+```bash
+# Python 3.12.16 and Python 3.10.22
+PYTHONPATH=src pytest --ignore=tests/test_nginx.py
+# 1030 passed on each
+
+ruff check .                  # clean
+ruff format --check .         # clean
+mypy --strict                 # clean (103 source files)
+```
+
+`tests/test_nginx.py` is omitted here only because this sandbox has no `nginx`
+binary; the three tests exec the real binary and are covered by the CI workflow
+that installs Nginx. The suite's other 1030 tests pass on both interpreters.
+
+### Still not proven
+
+* A real `dropbear-bin` daemon on booted Ubuntu 22.04 LTS or 24.04 LTS: unit
+  start, `SSH-2.0-dropbear` banner, password login, session accounting, quota
+  disconnect, reboot recovery and coexistence with OpenSSH/relay/Xray.
+* A distribution Dropbear host (where `dropbear.service` already exists). The
+  refusal is tested with a simulated systemd; the real unit was not present.
+* Any third-party client. Dropbear uses the standard SSH protocol, so an
+  ordinary OpenSSH client is the intended check, but it was not run against a
+  real Dropbear listener here.
+* Per-account Dropbear connection limits. Dropbear has no such limit, and the
+  UI/status/diagnostics say so instead of pretending.
+
+ORB-020 therefore stays `IMPLEMENTED BUT NOT FULLY VERIFIED`.

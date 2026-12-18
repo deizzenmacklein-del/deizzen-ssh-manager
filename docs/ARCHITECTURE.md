@@ -43,7 +43,7 @@ provisioning.py   proxy_provisioning.py   screens.py + reports.py
       |                 |                        read-only screens/aggregates
 ssh_manager.py    xray.py (config, API, credential store)
       |                 |
-login_limits.py   relay.py / nginx.py / welcome.py (managed host units)
+login_limits.py   relay.py / dropbear.py / nginx.py / welcome.py (managed host units)
       |                 |
 integration.py (read-only)  xray_install.py / certificates.py (explicit setup)
       |                 |
@@ -65,10 +65,10 @@ result instead of a guessed value:
 | --- | --- |
 | `system_monitor.py` | CPU, memory, disk, uptime, load, addresses, interfaces |
 | `services.py` | systemd unit state (`ACTIVE`, `INACTIVE`, `UNKNOWN`) |
-| `protocols.py` | the five protocol rows: service state, port, account count |
+| `protocols.py` | the six protocol/transport rows (SSH, SSH-WS, Dropbear, Trojan, VLESS, VMess): service state, listener, account count |
 | `sessions.py` | authenticated logins from `who` |
 | `traffic.py` | interface counters plus the persistent ledger |
-| `usage.py` | per-connection counters from `ss`, transport classification, attribution through `/proc` |
+| `usage.py` | per-connection counters from `ss`, SSH/SSH-WS/Dropbear/Xray transport classification, attribution through `/proc` |
 | `proxy_sessions.py` | Xray online counts/addresses and targeted session termination |
 | `quotas.py` | quota states, measured overshoot and the enforcement sweep |
 | `diagnostics.py` | the checks behind `deizzen diagnose` |
@@ -103,6 +103,7 @@ result instead of a guessed value:
 | `proxy_sessions.py` | Xray online map, session counts/addresses, shared-address guard and `ss -K` termination |
 | `login_limits.py` | PAM `maxlogins` detection and the managed limits file block |
 | `relay.py` | Restricted SSH-WebSocket/CONNECT listener, framing, unit generation and its install/restart/port lifecycle |
+| `dropbear.py` | Managed second SSH daemon: host key, unit/environment rendering, port conflict and rollback, status; never replaces a distribution Dropbear |
 | `nginx.py` | One managed Nginx site, `nginx -t`/`-T` validation, TLS inspection and rollback |
 | `integration.py` | Read-only host inventory: components, listener owners, port conflicts and certificate discovery |
 | `xray_install.py` | Checksum-verified Xray binary install, service account and hardened unit with rollback |
@@ -117,7 +118,7 @@ result instead of a guessed value:
 | `services.py` | systemd unit inspection |
 | `diagnostics.py` | Read-only health checks |
 | `traffic.py` | Persistent server-wide traffic ledger |
-| `usage.py` | Per-account bandwidth: parse `ss`, classify SSH vs SSH-WS, attribute, record deltas |
+| `usage.py` | Per-account bandwidth: parse `ss`, classify SSH/SSH-WS/Dropbear, attribute (including the Dropbear handler→shell-child map), record deltas |
 | `quotas.py` | Quota thresholds, states, measured overshoot/latency and the sweep that locks exhausted accounts |
 | `dashboard.py` | Pure dashboard rendering |
 | `logsetup.py` | JSON application log and audit log |
@@ -353,14 +354,16 @@ session reading, one traffic sample, the protocol probe and the database state.
 the layout can be tested without a host and why colour can be proven not to
 change the layout (`strip_ansi(coloured) == plain`).
 
-**Protocol rows.** `protocols.py` holds five rows: SSH, SSH-WS, Trojan, VLESS and
-VMess. Each row names the systemd units that would prove the engine runs, its
-default port, whether this release can manage its accounts, and how its sessions
-are observed. A row is `ACTIVE` only when a unit really reports running;
-`UNKNOWN` when systemd cannot be asked (that is not a claim that the service is
-down); otherwise `INACTIVE`. SSH-WS has no separate account record because it
-authenticates the same Linux user over a different transport - the dashboard
-says so instead of inventing a second account list.
+**Protocol rows.** `protocols.py` holds six rows: SSH, SSH-WS, Dropbear, Trojan,
+VLESS and VMess. Each row names the systemd units that would prove the engine
+runs, its default port, whether this release can manage its accounts, and how its
+sessions are observed. A row is `ACTIVE` only when a unit really reports running
+and its listener is present; `UNKNOWN` when systemd cannot be asked (that is not a
+claim that the service is down); otherwise `INACTIVE`. SSH-WS and Dropbear have
+no separate account record because they authenticate the same Linux user over a
+different transport - the dashboard says so instead of inventing a second
+account list. Dropbear also requires a Dropbear banner before it is reported
+ACTIVE.
 
 **Server traffic accounting.** `/proc/net/dev` counters are cumulative since
 boot, so `traffic.py` keeps a ledger: each sample stores the counters it saw and

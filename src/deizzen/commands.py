@@ -16,7 +16,19 @@ from datetime import date, datetime, timedelta
 from functools import partial
 from pathlib import Path
 
-from . import auth, console, migrations, nginx, protocols, quotas, relay, scheduler, usage, welcome
+from . import (
+    auth,
+    console,
+    dropbear,
+    migrations,
+    nginx,
+    protocols,
+    quotas,
+    relay,
+    scheduler,
+    usage,
+    welcome,
+)
 from .accounts import XrayAccountMapRepository
 from .acme import issue_certificate, renew_certificate
 from .audit import AuditLog, OperationLog
@@ -66,6 +78,7 @@ from .ssh_manager import (
     PROC_ROOT,
     LookupFn,
     SshdPortManager,
+    dropbear_session_owners,
     passwd_lookup,
     read_session_process,
     resolve_ssh_port,
@@ -393,9 +406,10 @@ def protocol_statuses(
     accounts = by_protocol.get(Protocol.SSH, 0)
     counts = {
         ProtocolKey.SSH: accounts,
-        # SSH-WS authenticates against the same Linux users, so it reports the
-        # same account list instead of inventing a second one.
+        # SSH-WS and Dropbear authenticate against the same Linux users, so they
+        # report the same account list instead of inventing a second one.
         ProtocolKey.SSH_WS: accounts,
+        ProtocolKey.DROPBEAR: accounts,
         ProtocolKey.TROJAN: by_protocol.get(Protocol.TROJAN, 0),
         ProtocolKey.VLESS: by_protocol.get(Protocol.VLESS, 0),
         ProtocolKey.VMESS: by_protocol.get(Protocol.VMESS, 0),
@@ -411,6 +425,7 @@ def protocol_statuses(
         listening=listening_ports(),
     )
     online = _online_accounts(context, reading) if reading.available else None
+    dropbear_online, dropbear_detail = _dropbear_online(context)
     proxy_counts, proxy_errors, proxy_detail = _proxy_online_counts(context)
     key_protocol = {
         ProtocolKey.TROJAN: Protocol.TROJAN,
@@ -421,6 +436,26 @@ def protocol_statuses(
     for status in statuses:
         if status.spec.key is ProtocolKey.SSH and online is not None:
             updated.append(replace(status, sessions=online))
+            continue
+        if status.spec.key is ProtocolKey.DROPBEAR:
+            active = status.active
+            manager_status: dropbear.DropbearStatus | None = None
+            if dropbear.unit_installed(context.config):
+                # A listener is not proof of the daemon behind it, so the row is
+                # ACTIVE only when the banner identifies Dropbear.
+                manager_status = dropbear.DropbearManager(context.config, context.runner).status()
+                active = manager_status.running
+            updated.append(
+                replace(
+                    status,
+                    active=active,
+                    sessions=dropbear_online,
+                    sessions_detail=dropbear_detail,
+                    inactive_reason=(
+                        "" if active or manager_status is None else manager_status.detail
+                    ),
+                )
+            )
             continue
         protocol = key_protocol.get(status.spec.key)
         if protocol is None:
@@ -435,6 +470,22 @@ def protocol_statuses(
                 replace(status, sessions=proxy_counts.get(protocol, 0), sessions_detail="")
             )
     return tuple(updated)
+
+
+def _dropbear_online(context: AppContext) -> tuple[int | None, str]:
+    """Dropbear connection handlers mapped to managed Linux accounts.
+
+    A configured unit with no mapped handlers is a real zero. A host without the
+    managed unit is ``None`` ("no source"), never a zero.
+    """
+    if not dropbear.unit_installed(context.config):
+        return None, "no managed Dropbear unit"
+    with context.database.session() as connection:
+        by_uid = usage.accounts_by_uid(connection)
+    owners = dropbear_session_owners(by_uid, context.proc_root)
+    if not owners:
+        return 0, ""
+    return len(owners), ""
 
 
 def _proxy_online_counts(
@@ -532,6 +583,9 @@ def receipt_context(context: AppContext) -> ReceiptContext:
     port, source = resolved_ssh_port(context)
     address = primary_ip(context.runner)
     relay = protocols.probe_service(protocols.SSH_WS, context.probe())
+    dropbear_status: dropbear.DropbearStatus | None = None
+    if dropbear.unit_installed(context.config):
+        dropbear_status = dropbear.DropbearManager(context.config, context.runner).status()
     return ReceiptContext(
         host=context.config.receipt_host,
         ip_address=address.value,
@@ -543,6 +597,9 @@ def receipt_context(context: AppContext) -> ReceiptContext:
         ssh_port_source="" if context.config.ssh_port is not None else source,
         ssh_ws_active=relay.state is ServiceState.RUNNING,
         ssh_ws_detail=relay.detail or relay.state.value,
+        dropbear_port=context.config.dropbear_port if dropbear_status is not None else None,
+        dropbear_active=dropbear_status.running if dropbear_status is not None else None,
+        dropbear_detail=dropbear_status.detail if dropbear_status is not None else "",
     )
 
 
@@ -1146,13 +1203,25 @@ def sample_usage(context: AppContext) -> UsageRun:
         return UsageRun(
             sampled_at=context.now, available=False, detail=reading.detail, dry_run=context.dry_run
         )
+    # Only an active managed unit makes the port a trustworthy transport label.
+    # This checks systemd, not the socket, so sampling does not open a new SSH
+    # connection (and a stale unit file cannot label another daemon's bytes).
+    dropbear_port = None
+    if dropbear.unit_installed(context.config):
+        dropbear_manager = dropbear.DropbearManager(context.config, context.runner)
+        if dropbear_manager.service_running():
+            dropbear_port = context.config.dropbear_port
     with context.database.session() as connection:
+        by_uid = usage.accounts_by_uid(connection)
+        owners = dropbear_session_owners(by_uid, context.proc_root) if dropbear_port else {}
         attributed = usage.attribute(
             reading.snapshot,
-            usage.accounts_by_uid(connection),
+            by_uid,
             ssh_port=port,
             owner=partial(read_session_process, proc_root=context.proc_root),
             ssh_ws_listener_port=context.config.ssh_ws_listener_port,
+            dropbear_port=dropbear_port,
+            dropbear_owners=owners,
         )
         outcome = usage.record_sample(
             connection,
@@ -1247,6 +1316,12 @@ def usage_overview(
             "SSH-WebSocket login is counted as SSH"
         )
     )
+    dropbear_available = dropbear.unit_installed(context.config)
+    dropbear_detail = (
+        f"managed listener on port {context.config.dropbear_port}"
+        if dropbear_available
+        else "no managed Dropbear unit is installed"
+    )
     with context.database.session() as connection:
         return usage.overview(
             connection,
@@ -1257,6 +1332,8 @@ def usage_overview(
             collector_detail=detail,
             ssh_ws_available=ssh_ws_available,
             ssh_ws_detail=ssh_ws_detail,
+            dropbear_available=dropbear_available,
+            dropbear_detail=dropbear_detail,
         )
 
 
@@ -2577,6 +2654,131 @@ def tls_status_text(context: AppContext) -> str:
         "\nDEIZZEN reports certificate state and deploys the paths through the managed "
         "Nginx site. Renew with 'deizzen tls renew' or your existing ACME automation."
     )
+
+
+def dropbear_manager(context: AppContext) -> dropbear.DropbearManager:
+    """The managed Dropbear daemon for this installation."""
+    return dropbear.DropbearManager(
+        context.config,
+        context.runner,
+        dry_run=context.dry_run,
+        unit_dir=context.config.paths.systemd_dir,
+    )
+
+
+def dropbear_status_text(context: AppContext) -> str:
+    """Read-only status of the second SSH daemon and its honest limits."""
+    return dropbear.status_text(context.config, dropbear_manager(context))
+
+
+def dropbear_install(context: AppContext) -> str:
+    """Install or update the managed Dropbear unit after validating its port."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    manager = dropbear_manager(context)
+    port, _ = resolved_ssh_port(context)
+    change = manager.install(ssh_port=port)
+    if not context.dry_run:
+        with context.database.session() as connection:
+            AuditLog(connection, context.config.environment).record(
+                actor=context.actor,
+                action="dropbear.install",
+                target=manager.settings().unit,
+                outcome="success",
+                detail=manager.settings().label(),
+                when=context.now,
+            )
+    return change.summary()
+
+
+def dropbear_restart(context: AppContext) -> str:
+    """Restart the managed Dropbear unit and prove its banner comes back."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    manager = dropbear_manager(context)
+    change = manager.restart()
+    if not context.dry_run:
+        with context.database.session() as connection:
+            AuditLog(connection, context.config.environment).record(
+                actor=context.actor,
+                action="dropbear.restart",
+                target=manager.settings().unit,
+                outcome="success",
+                detail=manager.settings().label(),
+                when=context.now,
+            )
+    return change.summary()
+
+
+def dropbear_set_port(context: AppContext, value: str) -> str:
+    """Change the Dropbear port with a unit and configuration rollback."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("the Dropbear port must be a number between 1 and 65535") from exc
+    if not 1 <= port <= 65535:
+        raise ValidationError("the Dropbear port must be between 1 and 65535")
+    config = context.config
+    old_port = config.dropbear_port
+    if port == old_port:
+        return f"Dropbear already uses port {port}; nothing changed."
+    proposed = replace(config, dropbear_port=port)
+    # Validate the role conflicts and the listener before writing anything.
+    dropbear.DropbearSettings.from_config(proposed)
+    if context.dry_run:
+        return (
+            f"DRY RUN: would set dropbear_port from {old_port} to {port}, rewrite the "
+            "managed unit and restart the daemon; no file or service was changed."
+        )
+    manager = dropbear.DropbearManager(
+        proposed,
+        context.runner,
+        unit_dir=config.paths.systemd_dir,
+    )
+    change = manager.install(ssh_port=resolved_ssh_port(context)[0])
+    try:
+        write_setting(config, "dropbear_port", port)
+    except Exception:
+        with contextlib.suppress(Exception):
+            previous = dropbear.DropbearManager(
+                config,
+                context.runner,
+                unit_dir=config.paths.systemd_dir,
+            )
+            previous.install()
+        raise
+    with context.database.session() as connection:
+        AuditLog(connection, config.environment).record(
+            actor=context.actor,
+            action="dropbear.set_port",
+            target=str(port),
+            outcome="success",
+            detail=f"Dropbear port changed from {old_port} to {port}",
+            when=context.now,
+        )
+    context.config = Config.load(config.paths.config_file)
+    return change.summary() + f"\nDropbear port changed from {old_port} to {port}."
+
+
+def dropbear_remove(context: AppContext) -> str:
+    """Stop and remove only the DEIZZEN-owned Dropbear unit, keeping keys."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    manager = dropbear_manager(context)
+    change = manager.remove()
+    if not context.dry_run:
+        with context.database.session() as connection:
+            AuditLog(connection, context.config.environment).record(
+                actor=context.actor,
+                action="dropbear.remove",
+                target=manager.settings().unit,
+                outcome="success",
+                detail="unit and environment file removed; host keys kept",
+                when=context.now,
+            )
+    return change.summary()
 
 
 def relay_manager(context: AppContext) -> relay.RelayManager:
