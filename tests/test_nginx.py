@@ -35,8 +35,10 @@ class HybridRunner:
         return SubprocessRunner().run(command)
 
 
-def make_config(config: Config, tmp_path: Path, *, port: int = 8443) -> Config:
+def write_nginx_config(tmp_path: Path, *, include: Path | None = None) -> Path:
+    """Write an isolated config that never writes to the host log directory."""
     nginx_config = tmp_path / "nginx.conf"
+    included = include if include is not None else tmp_path / "sites-enabled" / "*.conf"
     nginx_config.write_text(
         "\n".join(
             [
@@ -45,13 +47,22 @@ def make_config(config: Config, tmp_path: Path, *, port: int = 8443) -> Config:
                 f"error_log {tmp_path / 'error.log'} notice;",
                 "events { worker_connections 64; }",
                 "http {",
-                f"    include {tmp_path / 'sites-enabled' / '*.conf'};",
+                # Without this, Nginx opens its compiled-in
+                # /var/log/nginx/access.log, which an unprivileged CI user
+                # cannot write even though the generated site is valid.
+                f"    access_log {tmp_path / 'access.log'} combined;",
+                f"    include {included};",
                 "}",
                 "",
             ]
         ),
         encoding="utf-8",
     )
+    return nginx_config
+
+
+def make_config(config: Config, tmp_path: Path, *, port: int = 8443) -> Config:
+    nginx_config = write_nginx_config(tmp_path)
     return replace(
         config,
         primary_domain="panel.example.com",
@@ -107,19 +118,7 @@ def test_apply_rolls_back_when_the_site_is_not_included(config: Config, tmp_path
     # configuration but never sees the managed site.
     other = tmp_path / "other"
     other.mkdir()
-    configured.nginx_config.write_text(
-        "\n".join(
-            [
-                "worker_processes 1;",
-                f"pid {tmp_path / 'nginx.pid'};",
-                f"error_log {tmp_path / 'error.log'} notice;",
-                "events { worker_connections 64; }",
-                f"http {{ include {other / '*.conf'}; }}",
-                "",
-            ]
-        ),
-        encoding="utf-8",
-    )
+    write_nginx_config(tmp_path, include=other / "*.conf")
     manager = nginx.NginxManager(configured, HybridRunner())
     with pytest.raises(BackendError, match="not included"):
         manager.apply()
@@ -128,11 +127,18 @@ def test_apply_rolls_back_when_the_site_is_not_included(config: Config, tmp_path
 
 def test_a_failed_reload_restores_the_previous_site(config: Config, tmp_path: Path) -> None:
     configured = make_config(config, tmp_path)
-    manager = nginx.NginxManager(configured, HybridRunner(fail_reload=True))
-    site = manager.settings().site
+    manager = nginx.NginxManager(configured, HybridRunner())
+    settings = manager.settings()
+    settings.site.parent.mkdir(parents=True, exist_ok=True)
+    settings.site.write_text("# previous managed site\n", encoding="utf-8")
+    settings.enabled.parent.mkdir(parents=True, exist_ok=True)
+    settings.enabled.symlink_to(settings.site)
+
+    failing = nginx.NginxManager(configured, HybridRunner(fail_reload=True))
     with pytest.raises(BackendError, match="reload failed"):
-        manager.apply()
-    assert not site.exists()
+        failing.apply()
+    assert settings.site.read_text(encoding="utf-8") == "# previous managed site\n"
+    assert settings.enabled.is_symlink()
 
 
 def test_a_tls_key_that_does_not_match_is_refused(config: Config, tmp_path: Path) -> None:
