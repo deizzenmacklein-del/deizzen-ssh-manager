@@ -293,14 +293,13 @@ def payload_card(
     that is why this card is not drawn as a side-barred frame.
     """
     context = data.receipt
-    host = None if context is None else (context.payload_host or context.quick_host)
     rule = theme.border(palette.divider(width))
     header = theme.heading("🔗 READY PAYLOADS")
-    if context is None or host is None or context.ssh_ws_port is None:
+    if context is None or context.ssh_ws_port is None:
         reason = (
-            "No relay payload yet: set a domain and an SSH-WS port first."
+            "No relay payload yet: set an SSH-WS port first."
             if context is not None
-            else "Payloads are shown once a host and relay port are configured."
+            else "Payloads are shown once the relay port is configured."
         )
         wrapped = [theme.dim(piece) for piece in console.wrap(reason, width)]
         return ["", header, rule, *wrapped, rule]
@@ -308,9 +307,9 @@ def payload_card(
         "",
         header,
         rule,
-        build_http_custom_payload(host, context.ssh_ws_path),
+        build_http_custom_payload(context.ssh_ws_path),
         rule,
-        build_nginx_payload(host, context.ssh_ws_port),
+        build_nginx_payload(),
         rule,
     ]
 

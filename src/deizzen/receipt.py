@@ -79,28 +79,30 @@ def build_quick_connection(host: str, port: int, username: str, password: str) -
     return f"{format_host_port(host, port)}@{username}:{password}"
 
 
-def build_http_custom_payload(host: str, path: str = "/") -> str:
-    """HTTP Custom style payload for the SSH-WebSocket relay.
+def build_http_custom_payload(path: str = "/") -> str:
+    """Payload 1: HTTP Custom style payload for the SSH-WebSocket relay.
 
-    The ``[crlf]`` tokens are the literal text those clients expect.
+    The ``[crlf]`` tokens are the literal text those clients expect. ``[host]``
+    is the client's own token, so the primary domain is never written into the
+    payload; the app fills it in from the connection field.
     """
     return (
         f"GET {path} HTTP/1.1[crlf]"
-        f"Host: {host}[crlf]"
+        "Host: [host][crlf]"
         "Upgrade: websocket[crlf]"
         "Connection: Upgrade[crlf]"
         "[crlf]"
     )
 
 
-def build_nginx_payload(host: str, port: int) -> str:
+def build_nginx_payload() -> str:
     """Payload 2: HTTP Injector/Custom CONNECT with a literal ':GET' target.
 
-    There is deliberately no space after ``Host:``; several Android clients
-    parse the line only in that exact form.
+    ``[host]`` and ``[host_port]`` are the client's tokens, so the domain is not
+    inserted. There is deliberately no space after ``Host:``; several Android
+    clients parse the line only in that exact form.
     """
-    host_port = format_host_port(host, port)
-    return f"CONNECT {host}:GET HTTP/1.1[crlf]Host:{host_port}[crlf][crlf]"
+    return "CONNECT [host]:GET HTTP/1.1[crlf]Host:[host_port][crlf][crlf]"
 
 
 def _rule() -> str:
@@ -249,13 +251,12 @@ def _append_payloads(
     context: ReceiptContext,
     relay_configured: bool,
 ) -> None:
-    payload_host = context.payload_host if context.payload_host else context.quick_host
-    if not relay_configured or payload_host is None or context.ssh_ws_port is None:
+    if not relay_configured or context.ssh_ws_port is None:
         return
     lines.extend(["", _rule(), "🔗 PAYLOAD 1 (GET WS)", _rule()])
-    lines.append(build_http_custom_payload(payload_host, context.ssh_ws_path))
+    lines.append(build_http_custom_payload(context.ssh_ws_path))
     lines.extend(["", _rule(), "🔗 PAYLOAD 2 (CONNECT)", _rule()])
-    lines.append(build_nginx_payload(payload_host, context.ssh_ws_port))
+    lines.append(build_nginx_payload())
     if context.ssh_ws_active is not True:
         lines.extend(["", "Relay service: NOT RUNNING"])
     lines.append(_rule())

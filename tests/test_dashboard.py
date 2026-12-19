@@ -301,14 +301,19 @@ def test_database_info_label() -> None:
 
 
 def test_http_custom_payload_format() -> None:
-    payload = build_http_custom_payload("panel.example.com")
+    payload = build_http_custom_payload()
     assert payload.startswith("GET / HTTP/1.1[crlf]")
-    assert "Host: panel.example.com[crlf]" in payload
+    assert "Host: [host][crlf]" in payload
     assert payload.endswith("[crlf][crlf]")
 
 
+def test_http_custom_payload_never_inserts_a_domain() -> None:
+    payload = build_http_custom_payload()
+    assert "example.com" not in payload
+
+
 def test_http_custom_payload_uses_the_configured_relay_path() -> None:
-    payload = build_http_custom_payload("panel.example.com", "/orbit")
+    payload = build_http_custom_payload("/orbit")
     assert payload.startswith("GET /orbit HTTP/1.1[crlf]")
 
 
@@ -352,11 +357,11 @@ def test_receipt_contains_the_configured_connection_details(config: Config) -> N
     assert "QUICK CONNECTION FORMAT (HTTP CUSTOM)" in receipt
     assert "panel.example.com:80@alice:correct-horse-battery" in receipt
     assert "PAYLOAD 2 (CONNECT)" in receipt
-    assert "CONNECT panel.example.com:GET HTTP/1.1[crlf]" in receipt
-    assert "Host:panel.example.com:80[crlf]" in receipt
+    assert "CONNECT [host]:GET HTTP/1.1[crlf]" in receipt
+    assert "Host:[host_port][crlf]" in receipt
     assert "PAYLOAD 1 (GET WS)" in receipt
     assert "GET / HTTP/1.1[crlf]" in receipt
-    assert "Host: panel.example.com[crlf]" in receipt
+    assert "Host: [host][crlf]" in receipt
     assert "PASSWORD WARNING" not in receipt
 
 
@@ -411,10 +416,10 @@ def test_quick_connection_brackets_ipv6_and_joins_details() -> None:
     )
 
 
-def test_nginx_payload_uses_the_configured_host_and_port() -> None:
-    payload = build_nginx_payload("panel.example.com", 80)
-    assert payload.startswith("CONNECT panel.example.com:GET HTTP/1.1[crlf]")
-    assert "Host:panel.example.com:80[crlf]" in payload
+def test_nginx_payload_uses_client_tokens_not_a_domain() -> None:
+    payload = build_nginx_payload()
+    assert payload.startswith("CONNECT [host]:GET HTTP/1.1[crlf]")
+    assert "Host:[host_port][crlf][crlf]" in payload
 
 
 def test_receipt_prints_no_password_warning(config: Config) -> None:
