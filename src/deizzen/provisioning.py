@@ -21,6 +21,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from . import tunnel
 from .accounts import AccountRepository, SshAccountMapRepository
 from .audit import AuditLog, OperationLog, OperationResult
 from .config import Config
@@ -166,11 +167,17 @@ class SshAccountService:
                 self._limits.remove(username)
             # In dry-run mode the runner only records the commands, and the
             # post-creation check is skipped because nothing was executed.
+            groups: tuple[str, ...] = ()
+            if self._config.tunnel_only_accounts and self._config.tunnel_group:
+                if not self._dry_run:
+                    tunnel.ensure_group(self._recorder, self._config.tunnel_group)
+                groups = (self._config.tunnel_group,)
             host_user = self._backend.create(
                 username,
                 request.password,
                 expires_on=request.expires_on,
                 verify=not self._dry_run,
+                groups=groups,
             )
             if request.max_connections is not None:
                 self._limits.set(username, request.max_connections)

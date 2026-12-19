@@ -74,8 +74,10 @@ class AcmeReading:
         return "\n".join(lines)
 
 
-def _email(value: str) -> str:
+def _email(value: str) -> str | None:
     text = value.strip()
+    if not text:
+        return None
     if not _EMAIL.match(text):
         raise ValidationError("the ACME account email address is not valid")
     return text
@@ -166,8 +168,6 @@ def issue_certificate(
         [
             "--domain",
             name,
-            "--email",
-            account_email,
             "--cert-name",
             name,
             "--non-interactive",
@@ -176,6 +176,10 @@ def issue_certificate(
             "--keep-until-expiring",
         ]
     )
+    if account_email:
+        argv.extend(["--email", account_email])
+    else:
+        argv.append("--register-unsafely-without-email")
     if staging:
         argv.extend(
             [

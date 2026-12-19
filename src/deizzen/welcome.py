@@ -35,7 +35,7 @@ from .run import Command, CommandRunner
 
 log = get_logger("welcome")
 
-DROP_IN_NAME = "deizzen-welcome.conf"
+DROP_IN_NAME = "10-deizzen-welcome.conf"
 BANNER_NAME = "welcome.txt"
 DEFAULT_SSHD_BINARY = Path("/usr/sbin/sshd")
 

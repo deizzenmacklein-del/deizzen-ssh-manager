@@ -73,10 +73,11 @@ INSTALL_COMMAND_TIMEOUT = 900.0
 SSH_WS_CANDIDATES = (80, 8080, 2082, 8880, 8081)
 SSH_WS_LISTENER_CANDIDATES = (10022, 10023, 10024, 10025)
 DROPBEAR_CANDIDATES = (2222, 2223, 2022, 4022, 22222)
+NGINX_CANDIDATES = (443, 8446, 8447, 8448, 9443)
 XRAY_CANDIDATES = {
-    "trojan": (8443, 8446, 8447, 8448, 8843, 9443),
-    "vless": (8444, 8446, 8447, 8448, 8844, 9444),
-    "vmess": (8445, 8446, 8447, 8448, 8845, 9445),
+    "trojan": (8443, 9443, 10443),
+    "vless": (8444, 9444, 10444),
+    "vmess": (8445, 9445, 10445),
 }
 XRAY_API_CANDIDATES = tuple(range(10085, 10096))
 
@@ -165,6 +166,7 @@ class RequestedPorts:
     vmess: int | None = None
     xray_api: int | None = None
     dropbear: int | None = None
+    nginx: int | None = None
 
 
 @dataclass(frozen=True)
@@ -179,12 +181,14 @@ class InstallPorts:
     xray_api: int = 10085
     dropbear: int = 2222
     warnings: tuple[str, ...] = ()
+    nginx: int = 443
 
     def rows(self) -> tuple[tuple[str, str], ...]:
         return (
             ("SSH-WS public", str(self.ssh_ws)),
             ("SSH-WS sshd", f"127.0.0.1:{self.ssh_ws_listener}"),
             ("Dropbear", str(self.dropbear)),
+            ("Nginx TLS", str(self.nginx)),
             ("Trojan", str(self.xray_trojan)),
             ("VLESS", str(self.xray_vless)),
             ("VMess", str(self.xray_vmess)),
@@ -412,6 +416,10 @@ def select_installation_ports(
     chosen.add(dropbear)
     if warning:
         warnings.append(warning)
+    nginx_port, warning = _pick_port("Nginx TLS", NGINX_CANDIDATES, occupied, chosen, wanted.nginx)
+    chosen.add(nginx_port)
+    if warning:
+        warnings.append(warning)
     proxies: dict[str, int] = {}
     for protocol, field_name in (
         ("trojan", "trojan"),
@@ -447,6 +455,7 @@ def select_installation_ports(
         xray_vmess=proxies["vmess"],
         xray_api=api,
         dropbear=dropbear,
+        nginx=nginx_port,
         warnings=tuple(warnings),
     )
 
@@ -527,6 +536,7 @@ def _ports_from_config(path: Path) -> InstallPorts:
         xray_vless=number("xray_vless_port", defaults.xray_vless),
         xray_vmess=number("xray_vmess_port", defaults.xray_vmess),
         xray_api=api_port,
+        nginx=number("nginx_port", defaults.nginx),
     )
 
 
@@ -579,6 +589,7 @@ def _ensure_relay_settings(
             "xray_trojan_port",
             "xray_vless_port",
             "xray_vmess_port",
+            "nginx_port",
         }
         and value.isdigit()
     }
@@ -628,6 +639,15 @@ def _ensure_relay_settings(
         )
         assignments["xray_api"] = f"127.0.0.1:{api_port}"
         chosen.add(api_port)
+        if warning:
+            warnings.append(warning)
+
+    if configured("nginx_port") is None:
+        nginx_port, warning = _pick_port(
+            "Nginx TLS", NGINX_CANDIDATES, occupied, chosen, requested.nginx
+        )
+        assignments["nginx_port"] = nginx_port
+        chosen.add(nginx_port)
         if warning:
             warnings.append(warning)
 
@@ -899,9 +919,18 @@ maintenance_time: "00:15"
 
 # The SSH port is detected from sshd_config unless it is set here.
 # ssh_port: 22
-# payload_host: panel.example.com
+# payload_host: <your-domain>
 ssh_ws_port: {ssh_ws_port}
 ssh_ws_listener_port: {ssh_ws_listener_port}
+
+# New SSH accounts are tunnel-only: the group drop-in disables the interactive
+# shell but keeps TCP forwarding. Existing accounts are never changed.
+tunnel_only_accounts: true
+tunnel_group: deizzen-tunnel
+udpgw_port: 7300
+
+# Nginx terminates TLS on this port and proxies the relay plus Xray WebSockets.
+nginx_port: {nginx_port}
 
 # Dropbear is a second SSH daemon on its own port. It shares the Linux accounts
 # with OpenSSH and is installed only by 'deizzen setup --dropbear'.
@@ -916,6 +945,9 @@ xray_unit: deizzen-xray
 xray_trojan_port: {xray_trojan_port}
 xray_vless_port: {xray_vless_port}
 xray_vmess_port: {xray_vmess_port}
+xray_vless_path: /vless
+xray_vmess_path: /vmess
+xray_trojan_path: /trojan
 # UseIPv4 keeps an outbound working when the host has no usable IPv6 route.
 xray_domain_strategy: UseIPv4
 """
@@ -935,6 +967,7 @@ def render_config(
         ssh_ws_port=selected.ssh_ws,
         ssh_ws_listener_port=selected.ssh_ws_listener,
         dropbear_port=selected.dropbear,
+        nginx_port=selected.nginx,
         xray_api=selected.xray_api,
         xray_trojan_port=selected.xray_trojan,
         xray_vless_port=selected.xray_vless,
@@ -1139,18 +1172,16 @@ def install(
         if assignments:
             ports = _ports_from_config(paths.config_file)
         kept = _config_domain(paths.config_file)
-        if domain and kept and kept != domain:
+        if domain and kept != domain:
+            text = paths.config_file.read_text(encoding="utf-8")
+            text = _set_yaml_scalar(text, "primary_domain", f'"{domain}"')
+            _write_file(paths.config_file, text, 0o600)
+            effective_domain = domain
             warnings.append(
-                f"the existing configuration keeps primary domain {kept}; the supplied "
-                f"{domain} was not applied (run 'deizzen domain set {domain}' to change it "
-                "deliberately)"
+                f"primary domain changed from {kept or 'none'} to {domain} at your explicit "
+                "request; run 'deizzen domain check' after the DNS record is updated"
             )
-        elif domain:
-            warnings.append(
-                "the supplied domain was not written to the existing configuration; "
-                f"use 'deizzen domain set {domain}' to set it deliberately"
-            )
-        elif not kept:
+        elif not kept and not domain:
             warnings.append(
                 "the existing configuration has no primary domain; set it with "
                 "'deizzen domain set <name>'"

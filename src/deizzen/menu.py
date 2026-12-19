@@ -1018,9 +1018,8 @@ class InteractiveMenu:
         # only ask for the same secret again.
         password = prompt_password(username, confirm=False, visible=True)
         expiry = _ask("Expiry (days, e.g. 30, or YYYY-MM-DD): ")
-        quota = _ask("Bandwidth quota (GB, or 0 for unlimited): ") or "unlimited"
         connections = _ask("Maximum simultaneous connections (blank or 0 for unlimited): ")
-        notes = _ask("Note (optional): ")
+        quota = _ask("Bandwidth quota (GB, or 0 for unlimited): ") or "unlimited"
         self.context.refresh_time()
         self.say(
             create_ssh_account(
@@ -1029,7 +1028,6 @@ class InteractiveMenu:
                 password,
                 _expiry_input(expiry),
                 _quota_input(quota),
-                notes=notes,
                 max_connections=_connection_input(connections),
             )
         )
@@ -1037,22 +1035,15 @@ class InteractiveMenu:
     def create_proxy(self, protocol: Protocol) -> None:
         username = _ask("Username (account label): ")
         validate_username(username)
-        password = None
-        if protocol is Protocol.TROJAN:
-            password = prompt_password(username, confirm=False, visible=True)
         expiry = _ask("Expiry (days, e.g. 30, or YYYY-MM-DD): ")
-        quota = _ask("Bandwidth quota (GB, or 0 for unlimited): ") or "unlimited"
-        notes = _ask("Note (optional): ")
         self.context.refresh_time()
         self.say(
             create_proxy_account(
                 self.context,
                 protocol,
                 username=username,
-                password=password,
                 expiry=_expiry_input(expiry),
-                quota=_quota_input(quota),
-                notes=notes,
+                quota="unlimited",
             )
         )
 

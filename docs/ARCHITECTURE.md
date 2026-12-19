@@ -332,7 +332,7 @@ so no hand-edited PAM file was involved.
 /etc/deizzen/deizzen.yaml      configuration (0600)
 /etc/deizzen/secrets/          root-only proxy credentials (0700; files 0600)
 /etc/deizzen/welcome.txt       managed SSH banner (0644, pre-auth text)
-/etc/ssh/sshd_config.d/deizzen-welcome.conf  marked banner drop-in
+/etc/ssh/sshd_config.d/10-deizzen-welcome.conf  marked banner drop-in
 /etc/nginx/sites-available/deizzen-orbit.conf  managed site; symlink in sites-enabled
 /etc/security/limits.d/deizzen.conf  marked login-limit block (0644)
 /var/lib/deizzen/database/     SQLite database
@@ -451,3 +451,23 @@ another family's identity or divide the server-wide counters. Proxy session
 monitoring and targeted disconnect exist for the Xray families; a per-account
 simultaneous-connection limit is still unsupported (ORB-013) and must not be
 claimed by adding a menu entry.
+
+## Production integration follow-up (2026-12-19)
+
+The single-VPS stack now has these additional pieces:
+
+| Module / unit | Responsibility |
+| --- | --- |
+| `theme.py` | the Cyber-Blue palette, display-width maths, rounded frames and solid bars used by every screen |
+| `udpgw.py` / `deizzen-udpgw.service` | loopback UDP gateway on `127.0.0.1:7300`, BadVPN `udpgw` framing, one connection-id space per TCP client |
+| `firewall.py` | read-only detection of ufw/firewalld, then opening only the requested public ports; never disables a firewall |
+| `tunnel.py` | `deizzen-tunnel` group and the `zz-deizzen-tunnel.conf` match block: forwarding yes, TTY/agent/X11 no, `ForceCommand nologin` |
+| `relay.py` | additionally serves `/.well-known/acme-challenge/<token>` from `acme_webroot`, accepts `CONNECT <host>:GET`, a two-stage CONNECT + GET and a per-IP cap |
+| `certificates.py` | self-signed bootstrap pair when ACME is not possible; the public pair still goes through the same validation |
+| `nginx.py` | one managed server block on `nginx_port` with the relay path plus `/vless`, `/vmess` and `/trojan` to the loopback inbounds |
+
+Installer order is: config/ports -> Xray engine -> relay listener and unit ->
+TLS (public if the name resolves, otherwise self-signed) -> Xray inbounds ->
+Nginx -> UDP gateway -> Dropbear -> timers -> fail2ban -> tunnel policy ->
+firewall. A narrow `deizzen setup --schedule` run does not install the unrelated
+listeners or firewall rules.

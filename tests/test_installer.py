@@ -195,7 +195,7 @@ def test_slow_install_steps_do_not_inherit_the_short_command_deadline(tmp_path: 
     assert all(command.timeout == installer.INSTALL_COMMAND_TIMEOUT for command in slow)
 
 
-def test_existing_config_is_preserved_on_upgrade(tmp_path: Path) -> None:
+def test_upgrade_preserves_settings_and_applies_the_supplied_domain(tmp_path: Path) -> None:
     paths = temp_paths(tmp_path)
     runner = FakeInstallRunner()
     installer.install(
@@ -209,10 +209,14 @@ def test_existing_config_is_preserved_on_upgrade(tmp_path: Path) -> None:
         runner=runner,
         report=good_preflight(),
     )
-    assert paths.config_file.read_text(encoding="utf-8") == before
+    after = paths.config_file.read_text(encoding="utf-8")
+    assert after != before
+    assert 'primary_domain: "new.example.com"' in after
+    assert "tunnel_only_accounts: true" in after
     assert paths.config_file in report.preserved
-    assert report.domain == "old.example.com"
-    assert "domain  : old.example.com" in report.render()
+    assert report.domain == "new.example.com"
+    assert "domain  : new.example.com" in report.render()
+    assert any("primary domain changed" in warning for warning in report.warnings)
     assert report.safety_copy is not None and report.safety_copy.is_file()
 
 
@@ -399,7 +403,7 @@ def test_busy_defaults_are_replaced_and_explained() -> None:
     )
     assert ports.ssh_ws == 8080
     assert ports.ssh_ws_listener == 10023
-    assert ports.xray_trojan == 8446
+    assert ports.xray_trojan == 9443
     assert ports.xray_api == 10086
     assert ports.dropbear == 2222
     assert any("80" in warning and "nginx" in warning for warning in ports.warnings)
@@ -444,7 +448,7 @@ def test_install_writes_selected_ports_and_reports_dns(tmp_path: Path) -> None:
     text = paths.config_file.read_text(encoding="utf-8")
     assert "ssh_ws_port: 8080" in text
     assert "ssh_ws_listener_port: 10022" in text
-    assert "xray_trojan_port: 8446" in text
+    assert "xray_trojan_port: 9443" in text
     assert "xray_vless_port: 8444" in text
     assert report.dns is not None and report.dns.ok
     assert "203.0.113.10" in report.render()
@@ -599,9 +603,8 @@ def test_upgrade_explains_a_domain_it_did_not_replace(tmp_path: Path) -> None:
         listeners={},
     )
     detail = "\n".join(report.warnings)
-    assert "keeps primary domain old.example.com" in detail
-    assert "new.example.com was not applied" in detail
-    assert "deizzen domain set new.example.com" in detail
+    assert "primary domain changed from old.example.com to new.example.com" in detail
+    assert 'primary_domain: "new.example.com"' in paths.config_file.read_text(encoding="utf-8")
 
 
 def test_upgrade_backfill_uses_a_free_alternative_when_the_preferred_port_is_busy(

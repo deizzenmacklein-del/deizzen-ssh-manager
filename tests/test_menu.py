@@ -313,7 +313,7 @@ def test_create_ssh_account_asks_for_and_applies_a_connection_limit(
         lambda username="", confirm=True, visible=False: "secret1",
     )
     # username, expiry, quota, maximum connections, note, then back and exit
-    code, out = drive(context, monkeypatch, ["1", "1", "alice", "30", "0", "2", "", "B", "12"])
+    code, out = drive(context, monkeypatch, ["1", "1", "alice", "30", "2", "0", "B", "12"])
     assert code == 0
     assert "Maximum connections: 2 simultaneous login(s)" in out
     assert context.service().get_account("alice").max_connections == 2
@@ -429,8 +429,8 @@ def test_create_accepts_a_mixed_case_username_and_asks_for_the_password_once(
 ) -> None:
     prompts: list[str] = []
     pending = iter(
-        # menu, create, username, password, expiry, quota, connections, note
-        ["1", "1", "HomeUser", "secret1", "30", "0", "", "", "B", "12"]
+        # menu, create, username, password, expiry, connections, quota
+        ["1", "1", "HomeUser", "secret1", "30", "0", "", "B", "12"]
     )
 
     def fake_input(prompt: str = "") -> str:

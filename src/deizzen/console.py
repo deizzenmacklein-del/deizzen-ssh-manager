@@ -23,14 +23,21 @@ from typing import TextIO
 
 RESET = "\x1b[0m"
 
+#: Style names map to the Cyber-Blue palette in :mod:`deizzen.theme`. Logical
+#: names are kept so callers do not have to know which RGB value a heading uses.
 _CODES = {
-    "bold": "1",
-    "dim": "2",
-    "cyan": "36",
-    "green": "32",
-    "yellow": "33",
-    "red": "31",
-    "white": "37",
+    "bold": "B",
+    "dim": "D",
+    "cyan": "H",
+    "green": "G",
+    "yellow": "C",
+    "red": "E",
+    "white": "V",
+    "label": "L",
+    "value": "C",
+    "key": "K",
+    "track": "T",
+    "border": "B",
 }
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -46,10 +53,10 @@ BAR_EMPTY = "░"
 #: Box drawing characters for the ORBIT panels. They are single width on the
 #: terminals DEIZZEN supports; the ASCII frame is deliberately not used because
 #: the console is a product surface, not a log dump.
-FRAME_TOP_LEFT = "┌"
-FRAME_TOP_RIGHT = "┐"
-FRAME_BOTTOM_LEFT = "└"
-FRAME_BOTTOM_RIGHT = "┘"
+FRAME_TOP_LEFT = "╭"
+FRAME_TOP_RIGHT = "╮"
+FRAME_BOTTOM_LEFT = "╰"
+FRAME_BOTTOM_RIGHT = "╯"
 FRAME_HORIZONTAL = "─"
 FRAME_VERTICAL = "│"
 FRAME_LEFT_TEE = "├"
@@ -65,7 +72,22 @@ class Theme:
     def paint(self, text: str, style: str) -> str:
         if not self.enabled or not text:
             return text
-        return f"\x1b[{_CODES[style]}m{text}{RESET}"
+        from . import theme as palette
+
+        code = palette.palette().get(_CODES.get(style, "V"), "")
+        return f"{code}{text}{RESET}" if code else text
+
+    def border(self, text: str) -> str:
+        return self.paint(text, "border")
+
+    def label(self, text: str) -> str:
+        return self.paint(text, "label")
+
+    def key(self, text: str) -> str:
+        return self.paint(text, "key")
+
+    def track(self, text: str) -> str:
+        return self.paint(text, "track")
 
     def cyan(self, text: str) -> str:
         return self.paint(text, "cyan")
@@ -228,25 +250,36 @@ def coloured_bar(theme: Theme, ratio: float | None, width: int = BAR_WIDTH) -> s
     return theme.paint(usage_bar(ratio, width), bar_colour(theme, ratio))
 
 
-def _rule(width: int, left: str, right: str) -> str:
-    return left + FRAME_HORIZONTAL * max(width - 2, 0) + right
+def _top(width: int, theme: Theme = PLAIN, title: str = "") -> str:
+    inner = max(width - 2, 0)
+    if not title:
+        return theme.border(FRAME_TOP_LEFT + FRAME_HORIZONTAL * inner + FRAME_TOP_RIGHT)
+    label = f" {title} "
+    dashes = max(inner - 1 - visible_len(label), 0)
+    return (
+        theme.border(FRAME_TOP_LEFT + FRAME_HORIZONTAL)
+        + theme.heading(label)
+        + theme.border(FRAME_HORIZONTAL * dashes + FRAME_TOP_RIGHT)
+    )
 
 
-def _top(width: int) -> str:
-    return _rule(width, FRAME_TOP_LEFT, FRAME_TOP_RIGHT)
+def _middle(width: int, theme: Theme = PLAIN) -> str:
+    return theme.border(FRAME_LEFT_TEE + FRAME_HORIZONTAL * max(width - 2, 0) + FRAME_RIGHT_TEE)
 
 
-def _middle(width: int) -> str:
-    return _rule(width, FRAME_LEFT_TEE, FRAME_RIGHT_TEE)
-
-
-def _bottom(width: int) -> str:
-    return _rule(width, FRAME_BOTTOM_LEFT, FRAME_BOTTOM_RIGHT)
+def _bottom(width: int, theme: Theme = PLAIN) -> str:
+    return theme.border(
+        FRAME_BOTTOM_LEFT + FRAME_HORIZONTAL * max(width - 2, 0) + FRAME_BOTTOM_RIGHT
+    )
 
 
 def _frame(content: str, width: int, theme: Theme) -> str:
     return (
-        theme.dim(FRAME_VERTICAL) + " " + fit(content, width - 4) + " " + theme.dim(FRAME_VERTICAL)
+        theme.border(FRAME_VERTICAL)
+        + " "
+        + fit(content, width - 4)
+        + " "
+        + theme.border(FRAME_VERTICAL)
     )
 
 
@@ -282,18 +315,16 @@ def boxed(
     Long lines wrap instead of being cut, so a narrow terminal never hides part
     of a message.
     """
-    lines = [_top(width)]
-    if title:
-        lines.extend([_frame(theme.heading(title), width, theme), _middle(width)])
+    lines = [_top(width, theme, title)]
     if not content:
         lines.append(_frame(theme.dim("no data"), width, theme))
     for line in content:
         lines.extend(_frame(piece, width, theme) for piece in _wrap_value(line, width - 4))
     if notes:
-        lines.append(_middle(width))
+        lines.append(_middle(width, theme))
         for note in notes:
             lines.extend(_frame(piece, width, theme) for piece in _wrap_value(note, width - 4))
-    lines.append(_bottom(width))
+    lines.append(_bottom(width, theme))
     return lines
 
 
@@ -348,19 +379,17 @@ def table(
         for index, cell in enumerate(cells):
             piece = fit(cell, widths[index])
             parts.append(theme.heading(piece) if header else piece)
-        separator = " " + theme.dim(FRAME_VERTICAL) + " "
+        separator = " " + theme.border(FRAME_VERTICAL) + " "
         return _frame(separator.join(parts), width, theme)
 
-    lines = [_top(width)]
-    if title:
-        lines.extend([_frame(theme.heading(title), width, theme), _middle(width)])
-    lines.extend([render(list(headers), header=True), _middle(width)])
+    lines = [_top(width, theme, title)]
+    lines.extend([render(list(headers), header=True), _middle(width, theme)])
     lines.extend(render(row) for row in body)
     if notes:
-        lines.append(_middle(width))
+        lines.append(_middle(width, theme))
         for note in notes:
             lines.extend(_frame(piece, width, theme) for piece in _wrap_value(note, width - 4))
-    lines.append(_bottom(width))
+    lines.append(_bottom(width, theme))
     return lines
 
 
@@ -438,7 +467,7 @@ def banner(
     right_text = theme.green(f"● {right}") if right else ""
     budget = width - 4
     gap = budget - visible_len(left) - visible_len(centre) - visible_len(right_text)
-    lines = [_top(width)]
+    lines = [_top(width, theme)]
     if gap < 2:
         if visible_len(left) + 2 + visible_len(centre) <= budget:
             lines.append(_frame(f"{left}  {centre}", width, theme))
@@ -458,5 +487,5 @@ def banner(
         spacer_left = " " * (gap // 2)
         spacer_right = " " * (gap - gap // 2)
         lines.append(_frame(f"{left}{spacer_left}{centre}{spacer_right}{right_text}", width, theme))
-    lines.append(_bottom(width))
+    lines.append(_bottom(width, theme))
     return lines

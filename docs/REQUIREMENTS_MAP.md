@@ -83,7 +83,7 @@ as ORB-008 and ORB-009.
 | Requirement | Status | Evidence |
 | --- | --- | --- |
 | Dark navy / cyan / green console identity | `IMPLEMENTED AND VERIFIED` | `console.py` theme; colour is opt-in and never changes the layout (`tests/test_console.py`, `tests/test_dashboard.py::test_colour_does_not_change_the_layout`) |
-| Rectangular panels, monospace, aligned, ASCII frames | `IMPLEMENTED AND VERIFIED` | `console.panel/table/boxed`, width-clamped to the terminal |
+| Rectangular panels, monospace, aligned, rounded Unicode frames and the shared Cyber-Blue theme | `IMPLEMENTED AND VERIFIED` | `console.panel/table/boxed`, width-clamped to the terminal |
 | Mobile-friendly width handling | `IMPLEMENTED AND VERIFIED` | Content width follows `COLUMNS`, clamped to 40-100; long values wrap instead of being cut |
 | Panel 1 — Server information | `IMPLEMENTED AND VERIFIED` | OS, kernel, CPU model, cores, domain, IPv4, IPv6, uptime, plus load and virtualisation |
 | Panel 1 — "public" address | `PARTIALLY IMPLEMENTED` | The address is read from the host's own routing table, not from an external service, so a NATed host shows its private address. The label says "IPv4 Address" for that reason |
@@ -251,7 +251,7 @@ as ORB-008 and ORB-009.
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 → 431 → 563 → 616 → 660 → 724 → 734 (Phase 6) → 797 (Phase 7) → 840 (Phase 8) → 861 (release gate) → 864 after the proxy-accounting drift fix → 954 after the production repair → 1000 after the final installer, client-config, TLS and Nginx corrections → 1030 after the Dropbear implementation (Nginx tests omitted in the sandbox) → 1050 after the post-installation setup fix (Nginx installed); every previous assertion kept except ones whose specified behaviour changed (six timers instead of four, schema 8) |
+| Existing tests preserved and extended | `IMPLEMENTED AND VERIFIED` | 263 → 368 → 431 → 563 → 616 → 660 → 724 → 734 (Phase 6) → 797 (Phase 7) → 840 (Phase 8) → 861 (release gate) → 864 after the proxy-accounting drift fix → 954 after the production repair → 1000 after the final installer, client-config, TLS and Nginx corrections → 1030 after the Dropbear implementation (Nginx tests omitted in the sandbox) → 1050 after the post-installation setup fix (Nginx installed) → 1087 after the 2026-12-19 production integration follow-up (8 Nginx tests skipped without the binary); every previous assertion kept except ones whose specified behaviour changed (six timers instead of four, schema 8) |
 | Python 3.10 and 3.12 | `IMPLEMENTED AND VERIFIED` | 1000-test suite on 3.10.22 and 3.12.16 with Nginx 1.30.7 (development host; 954 before the production repair, 861 at the release gate); the 797-test Phase 7 suite also passed on 3.10.12 (Ubuntu 22.04.5) and 3.12.3 (Ubuntu 24.04.3). The release-gate relay/Nginx/Xray/port checks ran on both booted guests, not the full suite inside them |
 | Lint, format, strict typing | `IMPLEMENTED AND VERIFIED` | `ruff check`, `ruff format --check`, `mypy --strict` |
 | SSH lifecycle on a real host | `IMPLEMENTED AND VERIFIED` | See the verification record |
@@ -480,3 +480,18 @@ as ORB-008 and ORB-009.
 8. Read-only screens (`screens.py`) and reports (`reports.py`) that never claim
    an unimplemented capability.
 9. Documentation corrected, including the Ubuntu verification status.
+
+## Production integration follow-up (2026-12-19)
+
+| Requirement | Status | Evidence |
+| --- | --- | --- |
+| One-question installer | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `scripts/install.sh` prompts only for the domain, installs every package and runs `setup --all`; root setup is audited instead of demanding a login. `tests/test_installer_shell.py`, `tests/test_installer.py`; a clean booted Ubuntu run remains |
+| Automatic port selection and persists | `IMPLEMENTED AND VERIFIED` (unit) | Relay 80 -> free fallback when busy, Nginx `nginx_port`, Xray distinct ports, and missing keys backfilled into an existing YAML. `tests/test_installer.py`; real listener checks use `ss`/`/proc` |
+| Relay payload compatibility | `IMPLEMENTED BUT NOT FULLY VERIFIED` | WebSocket with/without key, HTTP/1.0, POST/HEAD, raw SSH after 101, `CONNECT host:GET`, two-stage CONNECT + GET, per-IP 429. `tests/test_relay.py`; no third-party app |
+| SSH-WS / Nginx / Xray routes | `PARTIALLY IMPLEMENTED` | `/`, `/orbit` -> relay; `/vless`, `/vmess`, `/trojan` -> loopback inbounds, TLS upstream where configured. `tests/test_nginx_routes.py`; live four-route guest not run |
+| Tunnel-only SSH accounts | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `deizzen-tunnel` group plus `zz-deizzen-tunnel.conf`: forwarding yes, TTY/X11/agent no, `ForceCommand nologin`. `tests/test_tunnel.py`; no real `ssh -N` host test |
+| UDP gateway | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `deizzen-udpgw.service` on loopback, BadVPN framing, per-client connection ids. `tests/test_udpgw.py`; no real gaming/call client |
+| Xray SSRF protection | `IMPLEMENTED AND VERIFIED` (unit) | freedom + blocked + api outbounds; `geoip:private`, loopback, link-local and RFC1918 blackholed; only `127.0.0.1:7300` excepted. `tests/test_xray.py` |
+| Brute-force login cooldown | `IMPLEMENTED AND VERIFIED` (unit) | Five failures in fifteen minutes lock the actor via the audit table. `tests/test_auth.py` |
+| Cyber-Blue theme | `IMPLEMENTED AND VERIFIED` (unit/QA) | `theme.py`; every console primitive uses the palette and rounded frames. `tests/test_theme.py`, `tests/test_console.py` |
+| Bootstrap TLS | `IMPLEMENTED BUT NOT FULLY VERIFIED` | Self-signed pair generated with real OpenSSL when ACME cannot run; published 0644/0640. `tests/test_certificates_bootstrap.py`; no public CA run |

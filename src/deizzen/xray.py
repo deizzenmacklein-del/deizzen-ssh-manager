@@ -88,10 +88,9 @@ def new_credential(protocol: Protocol, password: str | None = None) -> XrayCrede
         raise ValidationError(f"{protocol.value} is not an Xray proxy protocol")
     email = f"orbit-{protocol.value}-{secrets.token_hex(8)}"
     if protocol is Protocol.TROJAN:
-        if not password:
-            raise ValidationError("a Trojan account needs a password")
-        validate_password(password, email)
-        return XrayCredential(protocol=protocol, email=email, password=password)
+        secret = password or secrets.token_urlsafe(12)
+        validate_password(secret, email)
+        return XrayCredential(protocol=protocol, email=email, password=secret)
     return XrayCredential(protocol=protocol, email=email, uuid=str(uuid.uuid4()))
 
 
@@ -994,7 +993,24 @@ class XrayEngine:
         if not isinstance(outbounds, list):
             raise BackendError("the Xray 'outbounds' setting must be a list")
         _ensure_freedom_outbound(outbounds, self._config.xray_domain_strategy)
-        if not any(isinstance(item, dict) and item.get("tag") == "api" for item in outbounds):
+        blocked = [
+            item for item in outbounds if isinstance(item, dict) and item.get("tag") == "blocked"
+        ]
+        if blocked:
+            if any(str(item.get("protocol", "")).lower() != "blackhole" for item in blocked):
+                raise BackendError(
+                    "the existing 'blocked' outbound is not a blackhole; refusing to leave "
+                    "private and metadata destinations reachable"
+                )
+        else:
+            outbounds.append({"protocol": "blackhole", "tag": "blocked"})
+        api_outbounds = [
+            item for item in outbounds if isinstance(item, dict) and item.get("tag") == "api"
+        ]
+        if api_outbounds:
+            if any(str(item.get("protocol", "")).lower() != "blackhole" for item in api_outbounds):
+                raise BackendError("the existing 'api' outbound is not a blackhole")
+        else:
             outbounds.append({"protocol": "blackhole", "tag": "api"})
         routing = document.setdefault("routing", {})
         if not isinstance(routing, dict):
@@ -1002,6 +1018,47 @@ class XrayEngine:
         rules = routing.setdefault("rules", [])
         if not isinstance(rules, list):
             raise BackendError("the Xray routing 'rules' setting must be a list")
+        # SSRF protection: a proxy user must not reach the engine API, a
+        # database on loopback, or a cloud metadata service. The UDP gateway
+        # exception is deliberate and narrow: SSH clients forward their UDP
+        # traffic to 127.0.0.1:7300 inside their own session, not through Xray,
+        # so the rule only documents the one loopback port that is expected.
+        if not any(
+            isinstance(rule, dict) and rule.get("outboundTag") == "blocked" for rule in rules
+        ):
+            rules.insert(
+                0,
+                {
+                    "type": "field",
+                    "ip": [
+                        "geoip:private",
+                        "127.0.0.0/8",
+                        "::1/128",
+                        "169.254.0.0/16",
+                        "10.0.0.0/8",
+                        "172.16.0.0/12",
+                        "192.168.0.0/16",
+                    ],
+                    "outboundTag": "blocked",
+                },
+            )
+        # The exception must come before the private-range block: routing is
+        # first-match, and 127.0.0.1 is inside 127.0.0.0/8.
+        if not any(
+            isinstance(rule, dict)
+            and rule.get("outboundTag") == "direct"
+            and rule.get("port") == str(self._config.udpgw_port)
+            for rule in rules
+        ):
+            rules.insert(
+                0,
+                {
+                    "type": "field",
+                    "ip": ["127.0.0.1"],
+                    "port": str(self._config.udpgw_port),
+                    "outboundTag": "direct",
+                },
+            )
         if not any(
             isinstance(rule, dict)
             and rule.get("outboundTag") == "api"
@@ -1177,31 +1234,39 @@ def _settings_for(protocol: Protocol, clients: list[dict[str, Any]]) -> dict[str
     return settings
 
 
-def _stream_settings_for(protocol: Protocol, config: Config) -> dict[str, Any]:
-    if not (config.xray_tls_cert and config.xray_tls_key):
-        if protocol is Protocol.TROJAN:
-            raise ValidationError("a Trojan inbound requires TLS certificate paths")
-        # Without a certificate a plain TCP inbound would only be reachable by
-        # clients that speak the raw protocol on a public port. VLESS/VMess over
-        # WebSocket works through a CDN or a directly reached port and matches the
-        # inbound the generated client configuration describes.
-        return {
-            "network": "ws",
-            "security": "none",
-            "wsSettings": {"path": config.xray_ws_path},
-        }
+def _protocol_path(protocol: Protocol, config: Config) -> str:
     return {
-        "network": "tcp",
-        "security": "tls",
-        "tlsSettings": {
+        Protocol.TROJAN: config.xray_trojan_path,
+        Protocol.VLESS: config.xray_vless_path,
+        Protocol.VMESS: config.xray_vmess_path,
+    }[protocol]
+
+
+def _stream_settings_for(protocol: Protocol, config: Config) -> dict[str, Any]:
+    """Every managed inbound speaks WebSocket, so one Nginx route fits them all.
+
+    TLS is layered on the WebSocket inbound when a pair is configured; without a
+    certificate VLESS/VMess stay reachable as plain WebSocket (for example
+    through a CDN) and Trojan is refused because its specification requires TLS.
+    """
+    tls = bool(config.xray_tls_cert and config.xray_tls_key)
+    if not tls and protocol is Protocol.TROJAN:
+        raise ValidationError("a Trojan inbound requires TLS certificate paths")
+    stream: dict[str, Any] = {
+        "network": "ws",
+        "security": "tls" if tls else "none",
+        "wsSettings": {"path": _protocol_path(protocol, config)},
+    }
+    if tls:
+        stream["tlsSettings"] = {
             "certificates": [
                 {
                     "certificateFile": str(config.xray_tls_cert),
                     "keyFile": str(config.xray_tls_key),
                 }
             ]
-        },
-    }
+        }
+    return stream
 
 
 def _config_secrets(text: str) -> tuple[str, ...]:

@@ -52,6 +52,8 @@ class NginxSettings:
     nginx_binary: Path
     cert: Path | None
     key: Path | None
+    #: (public path, loopback port, upstream TLS) for every managed inbound.
+    protocol_routes: tuple[tuple[str, int, bool], ...] = ()
 
     @classmethod
     def from_config(cls, config: Config) -> NginxSettings:
@@ -59,18 +61,16 @@ class NginxSettings:
             raise ValidationError("nginx_enabled is false; the managed Nginx site is disabled")
         if not config.primary_domain:
             raise ValidationError("nginx requires a primary domain; run 'deizzen domain set'")
-        if config.ssh_ws_port is None or config.ssh_ws_relay_port is None:
+        if config.ssh_ws_port is None:
             raise ValidationError(
-                "nginx requires ssh_ws_port and ssh_ws_relay_port; the relay must stay "
-                "on loopback behind the public port"
+                "nginx requires ssh_ws_port; the relay needs one listener to forward to"
             )
-        if config.ssh_ws_bind not in {"127.0.0.1", "::1"}:
-            raise ValidationError("nginx mode requires ssh_ws_bind to be loopback")
+        relay_host = "::1" if config.ssh_ws_bind in {"::1", "::"} else "127.0.0.1"
         return cls(
             domain=config.primary_domain,
-            public_port=config.ssh_ws_port,
-            relay_port=config.ssh_ws_relay_port,
-            relay_host=config.ssh_ws_bind,
+            public_port=config.nginx_port,
+            relay_port=config.ssh_ws_relay_port or config.ssh_ws_port,
+            relay_host=relay_host,
             path=config.ssh_ws_path,
             site=config.nginx_site_dir / config.nginx_site_name,
             enabled=config.nginx_enabled_dir / config.nginx_site_name,
@@ -78,6 +78,15 @@ class NginxSettings:
             nginx_binary=config.nginx_binary,
             cert=config.nginx_tls_cert,
             key=config.nginx_tls_key,
+            protocol_routes=tuple(
+                (path, port, bool(config.xray_tls_cert and config.xray_tls_key))
+                for path, port in (
+                    (config.xray_vless_path, config.xray_vless_port),
+                    (config.xray_vmess_path, config.xray_vmess_port),
+                    (config.xray_trojan_path, config.xray_trojan_port),
+                )
+                if path
+            ),
         )
 
     @property
@@ -192,8 +201,42 @@ def _nginx_quote(value: str) -> str:
     return f'"{escaped}"'
 
 
+def _ws_location(location: str, host: str, port: int, upstream_tls: bool = False) -> list[str]:
+    """One WebSocket reverse-proxy location; the relay path is never guessed."""
+    scheme = "https" if upstream_tls else "http"
+    lines = [
+        f"    location = {location} {{",
+        f"        proxy_pass {scheme}://{_host_port(host, port)};",
+        "        proxy_http_version 1.1;",
+        "        proxy_set_header Upgrade $http_upgrade;",
+        '        proxy_set_header Connection "upgrade";',
+        "        proxy_set_header Host $host;",
+        "        proxy_set_header X-Real-IP $remote_addr;",
+        "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+        "        proxy_set_header X-Forwarded-Proto $scheme;",
+        "        proxy_buffering off;",
+        "        proxy_request_buffering off;",
+        "        proxy_socket_keepalive on;",
+        "        proxy_read_timeout 3600s;",
+        "        proxy_send_timeout 3600s;",
+    ]
+    if upstream_tls:
+        lines.extend(
+            [
+                "        proxy_ssl_server_name on;",
+                "        proxy_ssl_verify off;",
+            ]
+        )
+    lines.extend(["    }"])
+    return lines
+
+
 def render_site(settings: NginxSettings) -> str:
-    """One server block, one path, no catch-all proxy."""
+    """One managed server block with the relay and every proxy route.
+
+    Only the DEIZZEN site is ever written. Unknown paths return 404 instead of
+    being proxied to an unrelated service.
+    """
     lines = [
         "# Managed by DEIZZEN ORBIT. Do not edit; use 'deizzen nginx apply'.",
         "server {",
@@ -201,7 +244,7 @@ def render_site(settings: NginxSettings) -> str:
     if settings.tls:
         lines.extend(
             [
-                f"    listen {settings.public_port} ssl;",
+                f"    listen {settings.public_port} ssl http2;",
                 "    ssl_protocols TLSv1.2 TLSv1.3;",
                 "    ssl_prefer_server_ciphers off;",
                 f"    ssl_certificate {_nginx_quote(str(settings.cert))};",
@@ -214,26 +257,20 @@ def render_site(settings: NginxSettings) -> str:
         [
             f"    server_name {settings.domain};",
             "    server_tokens off;",
+            "    client_max_body_size 1m;",
             "",
-            "    location = / {" if settings.path == "/" else f"    location = {settings.path} {{",
-            f"        proxy_pass http://{_host_port(settings.relay_host, settings.relay_port)};",
-            "        proxy_http_version 1.1;",
-            "        proxy_set_header Upgrade $http_upgrade;",
-            '        proxy_set_header Connection "upgrade";',
-            "        proxy_set_header Host $host;",
-            "        proxy_set_header X-Real-IP $remote_addr;",
-            "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
-            "        proxy_set_header X-Forwarded-Proto $scheme;",
-            "        proxy_buffering off;",
-            "        proxy_request_buffering off;",
-            "        proxy_read_timeout 3600s;",
-            "        proxy_send_timeout 3600s;",
-            "    }",
         ]
     )
-    if settings.path != "/":
-        lines.extend(["", "    location / {", "        return 404;", "    }"])
-    lines.extend(["}", ""])
+    relay_paths = list(dict.fromkeys([settings.path, "/orbit"]))
+    for path in relay_paths:
+        lines.extend(_ws_location(path, settings.relay_host, settings.relay_port))
+        lines.append("")
+    for path, port, upstream_tls in settings.protocol_routes:
+        if path in relay_paths:
+            continue
+        lines.extend(_ws_location(path, "127.0.0.1", port, upstream_tls))
+        lines.append("")
+    lines.extend(["    location / {", "        return 404;", "    }", "}", ""])
     return "\n".join(lines)
 
 

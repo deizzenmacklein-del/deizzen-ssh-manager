@@ -12,6 +12,7 @@ and Trojan accounts, and none of them is allowed to stand in for another.
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
@@ -94,8 +95,7 @@ class ProxyAccountRequest:
                 "refusing to store a limit that would not be enforced"
             )
         if protocol is Protocol.TROJAN:
-            if not password:
-                raise ValidationError("a Trojan account needs a password")
+            password = password or secrets.token_urlsafe(12)
             validate_password(password, name)
         reference = today or date.today()
         expires_on = parse_expiry(expiry, reference)

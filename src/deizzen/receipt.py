@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 from .clientconfig import render_client_config
 from .models import Account, Protocol
 from .timeutil import format_local, human_duration
-from .validation import format_bytes, password_warnings
+from .validation import format_bytes
 from .xray import Inbound, XrayCredential
 
 NOT_CONFIGURED = "not configured"
@@ -55,6 +55,13 @@ class ReceiptContext:
     dropbear_port: int | None = None
     dropbear_active: bool | None = None
     dropbear_detail: str = ""
+    #: False when the configured domain does not resolve to this host yet; the
+    #: public address is then printed instead of a name that cannot connect.
+    host_usable: bool = True
+    #: Public Nginx TLS port, when the managed front end is configured.
+    tls_port: int | None = None
+    #: Loopback UDP gateway used by SSH clients for UDP forwarding.
+    udpgw_port: int = 7300
 
     def missing(self) -> tuple[str, ...]:
         missing: list[str] = []
@@ -68,8 +75,10 @@ class ReceiptContext:
 
     @property
     def quick_host(self) -> str | None:
-        """Host used in the one-line connection field (domain, else address)."""
-        return self.host or self.ip_address
+        """Host used in receipts: the domain when it resolves, else the address."""
+        if self.host and self.host_usable:
+            return self.host
+        return self.ip_address or self.host
 
 
 def format_host_port(host: str, port: int) -> str:
@@ -99,13 +108,13 @@ def build_http_custom_payload(host: str, path: str = "/") -> str:
 
 
 def build_nginx_payload(host: str, port: int) -> str:
-    """CONNECT payload from the project specification.
+    """Reverse-proxy CONNECT payload used by HTTP Custom and HTTP Injector.
 
-    The relay that accepts this request is a later phase. Keeping the generator
-    here means the receipt never prints a hand-typed, drifting example.
+    The literal ``:GET`` marker and the missing space after ``Host:`` are what
+    those clients send; the relay accepts the target for compatibility but
+    always forwards to its configured loopback listener.
     """
-    host_port = format_host_port(host, port)
-    return f"CONNECT {host_port} HTTP/1.1[crlf]Host: {host_port}[crlf][crlf]"
+    return f"CONNECT {host}:GET HTTP/1.1[crlf]Host:{format_host_port(host, port)}[crlf][crlf]"
 
 
 def expiry_days(account: Account, tz: ZoneInfo) -> int | None:
@@ -153,7 +162,7 @@ def build_ssh_receipt(
         if dry_run
         else "SSH ACCOUNT CREATED SUCCESSFULLY"
     )
-    lines = [title, "", "ACCOUNT INFORMATION"]
+    lines = [title, "", "👤 ACCOUNT INFORMATION"]
     lines.append(f"Username: {account.username}")
     if password is not None:
         lines.append(f"Password: {password}")
@@ -179,7 +188,7 @@ def build_ssh_receipt(
         )
     lines.append(f"Status: {account.status.value}")
 
-    lines.extend(["", "CONNECTION INFORMATION"])
+    lines.extend(["", "🌐 CONNECTION INFORMATION"])
     lines.append(f"IP address: {context.ip_address or NOT_CONFIGURED}")
     lines.append(f"Host: {context.host or NOT_CONFIGURED}")
     if context.ssh_port is not None:
@@ -195,53 +204,14 @@ def build_ssh_receipt(
         lines.append("SSH-WS port: not configured (no relay port is set in deizzen.yaml)")
     if context.dropbear_port is not None:
         lines.append(f"Dropbear port: {context.dropbear_port} ({_dropbear_state(context)})")
-    relay_configured = ws_port is not None and bool(context.payload_host)
+    lines.append(f"UDPGW port: {context.udpgw_port} (SSH UDP forwarding on loopback)")
+    if context.tls_port is not None:
+        lines.append(f"TLS port: {context.tls_port} (Nginx WebSocket front end)")
+    relay_configured = bool(context.payload_host or context.quick_host)
 
     _append_quick_connection(lines, account, password, context)
     _append_payloads(lines, context, relay_configured)
 
-    lines.extend(["", "COMPATIBILITY"])
-    _append_wrapped(
-        lines,
-        "The quick connection field uses the host:port@username:password form that "
-        "HTTP Custom documents for its SSH screen. Published setup guides confirm the "
-        "form; DEIZZEN has not tested the string with the Android app itself.",
-        "  ",
-    )
-    if relay_configured:
-        _append_wrapped(
-            lines,
-            "The payloads only work through the SSH-WebSocket relay. Treat them as "
-            "reference text until the dashboard shows SSH-WS as ACTIVE.",
-            "  ",
-        )
-    else:
-        _append_wrapped(
-            lines,
-            "No Nginx or HTTP Custom payload is offered because no SSH-WebSocket relay "
-            "port or payload host is configured; a payload without both cannot connect.",
-            "  ",
-        )
-    _append_wrapped(
-        lines,
-        "No importable profile (.hc or similar) is generated: no client import format "
-        "has been verified by DEIZZEN.",
-        "  ",
-    )
-    _append_wrapped(
-        lines,
-        "This receipt is for an SSH account only. No Trojan, VLESS or VMess account was created.",
-        "  ",
-    )
-
-    if password is not None:
-        warnings = password_warnings(password, account.username)
-        if warnings:
-            lines.append("")
-            lines.append("PASSWORD WARNING")
-            for warning in warnings:
-                _append_wrapped(lines, f"Password {warning}.", "  ")
-        lines.extend(["", "Store the password securely; DEIZZEN cannot show it again."])
     for problem in _connection_warnings(context):
         lines.append(problem)
     lines.extend(["", f"Generated {format_local(now, tz)}"])
@@ -278,7 +248,8 @@ def _append_quick_connection(
     password: str | None,
     context: ReceiptContext,
 ) -> None:
-    lines.extend(["", "QUICK CONNECTION FORMAT (HTTP CUSTOM)"])
+    lines.extend(["", "🚀 QUICK CONNECTION FORMAT (HTTP CUSTOM)"])
+    lines.append(theme_rule())
     if password is None:
         lines.append(
             "Not shown: DEIZZEN does not know the password, and a connection field "
@@ -295,9 +266,10 @@ def _append_quick_connection(
         return
     transport = "SSH-WS" if context.ssh_ws_port is not None else "SSH"
     lines.append(build_quick_connection(host, port, account.username, password))
+    lines.append(theme_rule())
     warning = ""
     if context.ssh_ws_port is not None and context.ssh_ws_active is not True:
-        warning = " - the relay service is not running, so this will not connect yet"
+        warning = " - the relay service is not running yet"
     lines.append(f"Transport: {transport} on port {port}{warning}.")
 
 
@@ -306,12 +278,16 @@ def _append_payloads(
     context: ReceiptContext,
     relay_configured: bool,
 ) -> None:
-    if not relay_configured or context.payload_host is None or context.ssh_ws_port is None:
+    host = context.payload_host or context.quick_host
+    if not relay_configured or host is None:
         return
-    lines.extend(["", "NGINX PAYLOAD"])
-    lines.append(build_nginx_payload(context.payload_host, context.ssh_ws_port))
-    lines.extend(["", "HTTP CUSTOM PAYLOAD"])
-    lines.append(build_http_custom_payload(context.payload_host, context.ssh_ws_path))
+    payload_port = context.ssh_ws_port or context.tls_port or 80
+    lines.extend(["", "📦 NGINX PAYLOAD", theme_rule()])
+    lines.append(build_nginx_payload(host, payload_port))
+    lines.append(theme_rule())
+    lines.extend(["", "📦 HTTP CUSTOM PAYLOAD", theme_rule()])
+    lines.append(build_http_custom_payload(host, context.ssh_ws_path))
+    lines.append(theme_rule())
     if context.ssh_ws_active is not True:
         lines.append("")
         _append_wrapped(
@@ -362,7 +338,7 @@ def build_proxy_receipt(
         if dry_run
         else f"{protocol.label} ACCOUNT CREATED SUCCESSFULLY"
     )
-    lines = [title, "", "ACCOUNT INFORMATION"]
+    lines = [title, "", "👤 ACCOUNT INFORMATION"]
     lines.append(f"Username: {account.username}")
     lines.append(f"Protocol: {protocol.label}")
     if credential.uuid:
@@ -385,8 +361,8 @@ def build_proxy_receipt(
     lines.append(f"Engine identity: {credential.email}")
     lines.append(f"Inbound: {inbound.tag} (port {inbound.port}, {inbound.network})")
 
-    host = context.host or context.ip_address
-    lines.extend(["", "CONNECTION INFORMATION"])
+    host = context.quick_host
+    lines.extend(["", "🌐 CONNECTION INFORMATION"])
     lines.append(f"IP address: {context.ip_address or NOT_CONFIGURED}")
     lines.append(f"Host: {context.host or NOT_CONFIGURED}")
     lines.append(f"Port: {inbound.port}")
@@ -395,7 +371,7 @@ def build_proxy_receipt(
     if inbound.path:
         lines.append(f"Path: {inbound.path}")
     if inbound.security == "tls":
-        lines.append(f"SNI: {host or NOT_CONFIGURED}")
+        lines.append(f"SNI: {context.host or host or NOT_CONFIGURED}")
     if host is None:
         lines.extend(
             [
@@ -406,63 +382,39 @@ def build_proxy_receipt(
         )
         return "\n".join(lines)
 
-    lines.extend(["", "SHARE LINK"])
-    lines.append(_share_link(protocol, credential, inbound, host, account.username))
-    lines.extend(["", "CLIENT FIELDS"])
-    for label, value in _client_fields(protocol, credential, inbound, host).items():
+    sni = context.host or host
+    lines.extend(["", "🔗 SHARE LINK", theme_rule()])
+    lines.append(_share_link(protocol, credential, inbound, host, account.username, sni))
+    lines.append(theme_rule())
+    lines.extend(["", "🧾 CLIENT FIELDS"])
+    for label, value in _client_fields(protocol, credential, inbound, host, sni).items():
         lines.append(f"{label}: {value}")
 
-    lines.extend(["", "CLIENT CONFIGURATION (JSON)"])
+    lines.extend(["", "📄 CLIENT CONFIGURATION (JSON)"])
     _append_wrapped(
         lines,
         "A complete Xray/v2ray client file with a local SOCKS inbound on 127.0.0.1:10808. "
         "It contains the account secret, so store it as an administrator-only file.",
         "  ",
     )
-    config = render_client_config(protocol, credential, inbound, host, account.username)
+    config = render_client_config(
+        protocol, credential, inbound, host, account.username, server_name=sni
+    )
     lines.extend(config.splitlines())
 
-    lines.extend(["", "COMPATIBILITY"])
-    _append_wrapped(
-        lines,
-        "The link and fields are generated from the inbound that Xray is actually "
-        "configured with. The server and credential were exercised with an Xray client; "
-        "no third-party phone application was driven, so test your intended client "
-        "before handing this account to a customer.",
-        "  ",
-    )
-    if inbound.security == "none" and protocol is Protocol.TROJAN:
-        _append_wrapped(
-            lines,
-            "This Trojan inbound has no TLS. Standard Trojan clients expect TLS, so this "
-            "account is not usable by them until the inbound has a certificate.",
-            "  ",
-        )
-    if inbound.security not in {"none", "tls"}:
-        _append_wrapped(
-            lines,
-            f"The inbound uses {inbound.security!r} security. The share link carries the "
-            "common fields only; complete the protocol-specific client values from the "
-            "engine configuration before use.",
-            "  ",
-        )
-    if inbound.network not in {"tcp", "ws"}:
-        _append_wrapped(
-            lines,
-            f"The inbound uses the {inbound.network!r} transport. The share link names the "
-            "transport but not every transport-specific field; check the client fields.",
-            "  ",
-        )
-    if credential.uuid or credential.password:
-        lines.extend(
-            [
-                "",
-                "Store this credential securely. DEIZZEN keeps it in a root-only file; "
-                "this console shows it only to an administrator.",
-            ]
-        )
     lines.extend(["", f"Generated {format_local(now, tz)}"])
     return "\n".join(lines)
+
+
+def theme_rule(width: int = WIDTH) -> str:
+    """A clean blue horizontal rule with no side walls, safe to copy.
+
+    Colour is added only on a real terminal; a captured or piped receipt stays
+    plain so the value a customer copies contains no escape sequences.
+    """
+    from . import console
+
+    return console.stream_theme().paint("─" * max(20, width), "dim")
 
 
 def _share_link(
@@ -471,19 +423,21 @@ def _share_link(
     inbound: Inbound,
     host: str,
     username: str,
+    server_name: str | None = None,
 ) -> str:
     from urllib.parse import quote, urlencode
 
     label = quote(f"{username}-{protocol.value}", safe="")
     secret = quote(credential.password if protocol is Protocol.TROJAN else credential.uuid, safe="")
     query: dict[str, str] = {"type": inbound.network}
+    sni = server_name or host
     if inbound.security and inbound.security != "none":
         query["security"] = inbound.security
-        query["sni"] = host
+        query["sni"] = sni
     if protocol is Protocol.VLESS:
         query["encryption"] = "none"
     if inbound.network == "ws":
-        query["host"] = host
+        query["host"] = sni
         query["path"] = inbound.path or "/"
     if protocol is Protocol.TROJAN:
         return (
@@ -504,10 +458,10 @@ def _share_link(
         "scy": "auto",
         "net": inbound.network,
         "type": "none",
-        "host": host if inbound.network == "ws" else "",
+        "host": sni if inbound.network == "ws" else "",
         "path": inbound.path if inbound.network == "ws" else "",
         "tls": inbound.security if inbound.security != "none" else "",
-        "sni": host if inbound.security == "tls" else "",
+        "sni": sni if inbound.security == "tls" else "",
     }
     encoded = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode(
         "ascii"
@@ -520,6 +474,7 @@ def _client_fields(
     credential: XrayCredential,
     inbound: Inbound,
     host: str,
+    server_name: str | None = None,
 ) -> dict[str, str]:
     fields = {
         "Server": host,
@@ -537,9 +492,10 @@ def _client_fields(
         fields["Cipher"] = "auto"
     else:
         fields["Password"] = credential.password
+    sni = server_name or host
     if inbound.security == "tls":
-        fields["SNI"] = host
+        fields["SNI"] = sni
     if inbound.network == "ws":
-        fields["Host header"] = host
+        fields["Host header"] = sni
         fields["Path"] = inbound.path or "/"
     return fields

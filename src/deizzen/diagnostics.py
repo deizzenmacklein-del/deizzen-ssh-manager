@@ -449,8 +449,9 @@ def check_firewall(config: Config, runner: CommandRunner | None = None) -> Check
         return Check(
             "Firewall",
             CheckStatus.WARN,
-            f"{'; '.join(labels)}; allow TCP {port_text} in the host firewall and in "
-            "the provider firewall. DEIZZEN does not change firewall rules.",
+            f"{'; '.join(labels)}; TCP {port_text} must be open. Setup opens ufw or "
+            "firewalld rules for these ports; nftables and the provider firewall must "
+            "be changed by the operator.",
         )
     return Check(
         "Firewall",
@@ -585,6 +586,51 @@ def check_dropbear(config: Config, probe: ServiceProbe) -> list[Check]:
         )
     )
     return checks
+
+
+def check_managed_services(config: Config, probe: ServiceProbe) -> list[Check]:
+    """Check the optional listeners that make the tunnel usable.
+
+    A missing relay, Nginx or UDP gateway is a warning rather than a failure:
+    a host may deliberately run only direct SSH. A unit that exists but is
+    stopped or failed *is* a failure, because the dashboard would otherwise show
+    a configured component that cannot accept a connection.
+    """
+    checks: list[Check] = []
+    for unit, label in (
+        ("deizzen-ssh-ws.service", "SSH-WebSocket relay"),
+        ("deizzen-udpgw.service", "UDP gateway"),
+        ("nginx", "Nginx TLS front end"),
+    ):
+        status = probe.status(ServiceSpec(unit, label, required=False))
+        if (
+            status.state is ServiceState.NOT_CONFIGURED
+            or status.state is ServiceState.NOT_INSTALLED
+        ):
+            checks.append(Check(label, CheckStatus.WARN, "not configured (optional component)"))
+        elif status.state is ServiceState.RUNNING:
+            checks.append(
+                Check(label, CheckStatus.OK, f"running on port {_managed_port(config, unit)}")
+            )
+        elif status.state is ServiceState.UNKNOWN:
+            checks.append(Check(label, CheckStatus.UNKNOWN, status.detail or "state unreadable"))
+        else:
+            checks.append(Check(label, CheckStatus.FAIL, f"{status.state.value} ({status.detail})"))
+    if config.nginx_enabled and (config.nginx_tls_cert is None or config.nginx_tls_key is None):
+        checks.append(
+            Check(
+                "Nginx TLS certificate", CheckStatus.FAIL, "nginx_enabled has no certificate pair"
+            )
+        )
+    return checks
+
+
+def _managed_port(config: Config, unit: str) -> int:
+    if unit.startswith("deizzen-ssh-ws"):
+        return config.ssh_ws_port or 0
+    if unit.startswith("deizzen-udpgw"):
+        return config.udpgw_port
+    return config.nginx_port
 
 
 def check_login_limits(config: Config) -> list[Check]:
@@ -799,6 +845,7 @@ def run_diagnostics(
     checks.append(check_ssh_forwarding(config, runner))
     checks.append(check_firewall(config, runner))
     checks.append(check_ssh_service(probe))
+    checks.extend(check_managed_services(config, probe))
     checks.extend(check_dropbear(config, probe))
     checks.extend(check_login_limits(config))
     checks.append(check_required_commands())

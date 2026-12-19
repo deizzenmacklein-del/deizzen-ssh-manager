@@ -14,11 +14,14 @@ as ORB-007 in [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md).
 
 ## What DEIZZEN prints
 
-The SSH creation receipt (`receipt.build_ssh_receipt`) prints:
+The SSH creation receipt (`receipt.build_ssh_receipt`) prints, between plain
+`────` rules so a phone terminal can copy the values without a side border:
 
 1. A quick connection field: `host:port@username:password`.
-2. An Nginx `CONNECT` payload:
-   `CONNECT host:port HTTP/1.1[crlf]` + `Host: host:port[crlf][crlf]`.
+2. An Nginx/reverse-proxy `CONNECT` payload:
+   `CONNECT host:GET HTTP/1.1[crlf]` + `Host:host:port[crlf][crlf]`.
+   The literal `:GET` and the missing space after `Host:` are intentional: the
+   relay accepts them for HTTP Custom/HTTP Injector compatibility.
 3. An HTTP Custom WebSocket payload:
    `GET / HTTP/1.1[crlf]` + `Host: domain[crlf]` +
    `Upgrade: websocket[crlf]` + `Connection: Upgrade[crlf][crlf]`.
@@ -31,7 +34,9 @@ real inbound settings. `deizzen client-config <user> --protocol ... --output
 <path>` writes the same document as a root-only (0600) file.
 
 The domain comes from `primary_domain`, or from `payload_host` when the
-administrator configured a separate Host header. The ports come from the actual
+administrator configured a separate Host header. If the domain does not resolve
+to this host yet, the receipt uses the detected public address for the
+copy-ready value and still displays the configured name. The ports come from the actual
 configuration: SSH from `sshd_config` (or the `ssh_port` override), SSH-WS from
 `ssh_ws_port`, proxy from the managed Xray inbound. No address, port or
 credential is invented.
@@ -42,7 +47,7 @@ credential is invented.
 | --- | --- | --- | --- |
 | `host:port@username:password` | HTTP Custom (Android) | **Documented format, not tested by DEIZZEN** | Independent setup guides (listed below) describe this exact field for HTTP Custom's SSH screen. The values DEIZZEN puts in it (host, port, username, password) were confirmed against a real SSH login; the app's own parsing path was not exercised. |
 | WebSocket payload with `[crlf]` | HTTP Custom (Android) | **Relay-verified with OpenSSH, app not tested** | The relay accepts this upgrade on the configured path with or without `Sec-WebSocket-Key`. After the `101`, it detects a raw `SSH-` banner and forwards the unframed stream such payloads send; RFC 6455 masked frames still work. A real OpenSSH client logged in through a WebSocket bridge, including through Nginx on booted Ubuntu and after reboot. HTTP Custom itself was not driven, so the app row stays unverified. |
-| `CONNECT host:port HTTP/1.1` + `Host: host:port` | Nginx / HTTP relay | **Relay-verified with OpenSSH** | The relay now accepts CONNECT, replies `200 Connection Established` and tunnels raw bytes to its configured loopback target. The client-supplied target is validated but never dialled, so the relay cannot become an open proxy. A real OpenSSH login passed through this tunnel to a real sshd; a third-party HTTP Custom/Injector app was still not driven. |
+| `CONNECT host:GET HTTP/1.1` + `Host:host:port` | Nginx / HTTP relay | **Relay-verified with OpenSSH** | The relay accepts CONNECT with any non-empty host/port-shaped target (including the literal `:GET`), replies `200 Connection Established` and tunnels raw bytes to its configured loopback target. A following `GET ... Upgrade: websocket` is answered with `101` before bridging, so HTTP headers never reach sshd. The client-supplied target is validated but never dialled. A two-stage payload is covered by `tests/test_relay.py`; a third-party app was still not driven. |
 | Importable `.hc` profile | HTTP Custom | **Not offered** | No HTTP Custom profile format has been verified. DEIZZEN generates Xray/v2ray JSON, not `.hc`. |
 | Xray/v2ray JSON client file | Xray/v2ray-compatible clients | **Generated and parser-validated, not imported by a third-party app** | Contains the real port, transport, TLS/SNI, path, UUID/password and a local SOCKS inbound. Unit tests parse the document, and Xray 26.11.9 `run -test` reported `Configuration OK` for one file per protocol (with deprecation warnings for Trojan/VMess and the WS `headers.host` form). No Android/desktop client was driven. |
 | Direct SSH on the Dropbear port | Standard SSH client | **Not live-verified** | The receipt prints the Dropbear port only when the managed unit exists. A real Dropbear daemon/login was not available in this environment (ORB-020); the unit and attribution are tested with simulated systemd and captured `ss` data. |

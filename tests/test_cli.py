@@ -130,7 +130,7 @@ def test_dry_run_create_prints_a_receipt(
     assert "IP address: 203.0.113.10" in out
     assert "SSH port: 22" in out
     assert "QUICK CONNECTION FORMAT (HTTP CUSTOM)" in out
-    assert "panel.example.com:80@alice:correct-horse-battery" in out
+    assert "203.0.113.10:80@alice:correct-horse-battery" in out
     assert "NGINX PAYLOAD" in out
     assert "HTTP CUSTOM PAYLOAD" in out
 
@@ -312,14 +312,14 @@ def test_invalid_username_is_reported(
     assert "username" in err
 
 
-def test_short_password_is_accepted_with_a_warning(
+def test_short_password_is_accepted_without_a_warning(
     installation: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("sys.stdin", io.StringIO("short\n"))
+    monkeypatch.setattr("sys.stdin", io.StringIO("1234\n"))
     code, out, _ = create_account(capsys, "alice")
     assert code == 0
-    assert "PASSWORD WARNING" in out
-    assert "shorter than 8 characters" in out
+    assert "PASSWORD WARNING" not in out
+    assert "Password: 1234" in out
 
 
 def test_mutations_need_root_unless_dry_run(

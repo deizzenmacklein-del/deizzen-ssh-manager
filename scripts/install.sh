@@ -17,7 +17,14 @@ SOURCE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 PYTHON="${PYTHON:-python3}"
 LAUNCHER="/usr/local/bin/deizzen"
 DOMAIN=""
-TIMEZONE="UTC"
+TIMEZONE=""
+if [[ -r /etc/timezone ]]; then
+    TIMEZONE="$(tr -d '[:space:]' </etc/timezone 2>/dev/null || true)"
+fi
+if [[ -z "${TIMEZONE}" ]] && command -v timedatectl >/dev/null 2>&1; then
+    TIMEZONE="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
+fi
+TIMEZONE="${TIMEZONE:-UTC}"
 UPGRADE=0
 DRY_RUN=0
 INSTALL_PACKAGES=1
@@ -46,9 +53,9 @@ usage() {
     cat <<'TEXT'
 Usage: sudo ./scripts/install.sh [options]
 
-Install the core console, then the runtime components you select.
+Install the console and every runtime component in one unattended run.
 
-Components (interactive prompts when none are given):
+Components (all are installed by default; the flags exist for repair runs):
   --with-xray             install the pinned, checksum-verified Xray engine
   --with-relay            add the SSH-WebSocket relay and its sshd listener
   --with-dropbear         install the managed second SSH daemon (Dropbear)
@@ -153,61 +160,30 @@ if [[ -n "${ACME_WEBROOT}" && -z "${ACME_EMAIL}" ]]; then
     exit 2
 fi
 
-if [[ -z "${DOMAIN}" ]] && [[ "${DRY_RUN}" -eq 0 ]] && [[ "${ASSUME_YES}" -eq 0 ]] && [[ -t 0 ]]; then
+CONFIGURED_DOMAIN=""
+if [[ -r /etc/deizzen/deizzen.yaml ]]; then
+    CONFIGURED_DOMAIN="$(sed -n 's/^primary_domain:[[:space:]]*//p' /etc/deizzen/deizzen.yaml \
+        | head -n 1 | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
+    if [[ "${CONFIGURED_DOMAIN}" == "null" || "${CONFIGURED_DOMAIN}" == "~" ]]; then
+        CONFIGURED_DOMAIN=""
+    fi
+fi
+if [[ -z "${DOMAIN}" ]] && [[ -z "${CONFIGURED_DOMAIN}" ]] \
+    && [[ "${DRY_RUN}" -eq 0 ]] && [[ "${ASSUME_YES}" -eq 0 ]] && [[ -t 0 ]]; then
     read -r -p "Enter your server domain (blank to set it later): " DOMAIN
 fi
 
 if [[ "${COMPONENTS_SET}" -eq 0 ]]; then
-    if [[ "${ASSUME_YES}" -eq 0 ]] && [[ -t 0 ]]; then
-        echo
-        echo "Optional runtime components (all are safe to re-run):"
-        read -r -p "  Install the managed Xray engine for Trojan/VLESS/VMess? [Y/n] " answer
-        case "${answer,,}" in n|no) WITH_XRAY=0 ;; *) WITH_XRAY=1 ;; esac
-        read -r -p "  Install the SSH-WebSocket relay and its sshd listener? [Y/n] " answer
-        case "${answer,,}" in n|no) WITH_RELAY=0 ;; *) WITH_RELAY=1 ;; esac
-        read -r -p "  Install the managed Dropbear second SSH daemon? [Y/n] " answer
-        case "${answer,,}" in n|no) WITH_DROPBEAR=0 ;; *) WITH_DROPBEAR=1 ;; esac
-        read -r -p "  Install automatic sampling, expiry and health timers? [Y/n] " answer
-        case "${answer,,}" in n|no) WITH_SCHEDULE=0 ;; *) WITH_SCHEDULE=1 ;; esac
-    else
-        # The default one-command install is the complete, working console.
-        WITH_XRAY=1
-        WITH_RELAY=1
-        WITH_DROPBEAR=1
-        WITH_SCHEDULE=1
-    fi
+    # One-command installation: every runtime component is part of the product.
+    WITH_XRAY=1
+    WITH_RELAY=1
+    WITH_DROPBEAR=1
+    WITH_SCHEDULE=1
 fi
 WITH_XRAY="${WITH_XRAY:-0}"
 WITH_RELAY="${WITH_RELAY:-0}"
 WITH_DROPBEAR="${WITH_DROPBEAR:-0}"
 WITH_SCHEDULE="${WITH_SCHEDULE:-0}"
-
-if [[ -z "${TLS_CERT}" && -z "${ACME_EMAIL}" ]] && [[ "${ASSUME_YES}" -eq 0 ]] && [[ -t 0 ]] && [[ "${DRY_RUN}" -eq 0 ]]; then
-    echo
-    read -r -p "Do you have an existing certificate fullchain path (blank to skip)? " TLS_CERT
-    if [[ -n "${TLS_CERT}" ]]; then
-        read -r -p "Private key path: " TLS_KEY
-        if [[ -z "${TLS_KEY}" ]]; then
-            echo "error: a private key path is required with a certificate" >&2
-            exit 2
-        fi
-    else
-        read -r -p "Issue a certificate with certbot using this email (blank to skip): " ACME_EMAIL
-        if [[ -n "${ACME_EMAIL}" ]]; then
-            read -r -p "  Let certbot bind port 80 itself (standalone)? [Y/n] " answer
-            case "${answer,,}" in
-                n|no)
-                    read -r -p "  Served webroot for the HTTP-01 challenge: " ACME_WEBROOT
-                    if [[ -z "${ACME_WEBROOT}" ]]; then
-                        echo "error: a webroot is required when not using --acme-standalone" >&2
-                        exit 2
-                    fi
-                    ;;
-                *) ACME_STANDALONE=1 ;;
-            esac
-        fi
-    fi
-fi
 
 if [[ -n "${ACME_EMAIL}" && -z "${ACME_WEBROOT}" ]]; then
     ACME_STANDALONE=1
@@ -219,12 +195,15 @@ export PYTHONPATH="${SOURCE_DIR}/src"
 # was just authorized to do; every action is still audited as root.
 export DEIZZEN_INSTALLER=1
 
-PACKAGES=(python3-venv python3-pip sqlite3 iproute2 passwd openssh-server ca-certificates tzdata)
+PACKAGES=(
+    python3-venv python3-pip sqlite3 iproute2 passwd openssh-server
+    ca-certificates tzdata
+)
+if [[ "${WITH_XRAY}" -eq 1 || "${WITH_RELAY}" -eq 1 ]]; then
+    PACKAGES+=(nginx fail2ban certbot openssl)
+fi
 if [[ "${WITH_DROPBEAR}" -eq 1 ]]; then
     PACKAGES+=(dropbear-bin)
-fi
-if [[ -n "${ACME_EMAIL}" ]]; then
-    PACKAGES+=(certbot)
 fi
 
 preflight() {
@@ -247,6 +226,19 @@ install_packages() {
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
     apt-get install -y --no-install-recommends "${PACKAGES[@]}"
+    # A stock Nginx default site always takes port 80, while ORBIT's relay is
+    # designed to own that port. Remove only the untouched stock symlink, and
+    # only when it is the sole enabled site; an existing website is never
+    # touched, in which case the relay falls back to another free port.
+    if [[ -L /etc/nginx/sites-enabled/default ]]; then
+        enabled_count="$(find /etc/nginx/sites-enabled -mindepth 1 -maxdepth 1 -type l 2>/dev/null | wc -l)"
+        if [[ "${enabled_count}" -eq 1 ]]; then
+            mkdir -p /etc/deizzen/backups
+            cp -a /etc/nginx/sites-enabled/default "/etc/deizzen/backups/nginx-default-$(date +%Y%m%dT%H%M%SZ)" 2>/dev/null || true
+            rm -f /etc/nginx/sites-enabled/default
+            systemctl reload nginx 2>/dev/null || systemctl stop nginx 2>/dev/null || true
+        fi
+    fi
 }
 
 echo "DEIZZEN ORBIT installer"
@@ -285,19 +277,10 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     exec "${PYTHON}" -m deizzen.installer "${args[@]}"
 fi
 
-if [[ "${UPGRADE}" -eq 0 ]] && [[ -f /etc/deizzen/deizzen.yaml ]]; then
-    if [[ "${ASSUME_YES}" -eq 1 ]]; then
-        UPGRADE=1
-    else
-        echo
-        echo "An existing DEIZZEN configuration was found at /etc/deizzen/deizzen.yaml."
-        read -r -p "Upgrade the existing installation and keep its data? [y/N] " answer
-        if [[ "${answer,,}" != "y" && "${answer,,}" != "yes" ]]; then
-            echo "cancelled"
-            exit 1
-        fi
-        UPGRADE=1
-    fi
+if [[ -f /etc/deizzen/deizzen.yaml ]]; then
+    # Re-running the installer is the supported repair and upgrade path. The
+    # core keeps the database, administrator rows and every existing account.
+    UPGRADE=1
 fi
 
 args=(apply --source "${SOURCE_DIR}" --timezone "${TIMEZONE}")
@@ -319,10 +302,14 @@ echo "Verifying the installed tree..."
 "${PYTHON}" -m deizzen.installer verify
 
 SETUP_ARGS=()
-[[ "${WITH_XRAY}" -eq 1 ]] && SETUP_ARGS+=(--xray)
-[[ "${WITH_RELAY}" -eq 1 ]] && SETUP_ARGS+=(--relay)
-[[ "${WITH_DROPBEAR}" -eq 1 ]] && SETUP_ARGS+=(--dropbear)
-[[ "${WITH_SCHEDULE}" -eq 1 ]] && SETUP_ARGS+=(--schedule)
+if [[ "${WITH_XRAY}" -eq 1 && "${WITH_RELAY}" -eq 1 && "${WITH_DROPBEAR}" -eq 1 && "${WITH_SCHEDULE}" -eq 1 ]]; then
+    SETUP_ARGS+=(--all)
+else
+    [[ "${WITH_XRAY}" -eq 1 ]] && SETUP_ARGS+=(--xray)
+    [[ "${WITH_RELAY}" -eq 1 ]] && SETUP_ARGS+=(--relay)
+    [[ "${WITH_DROPBEAR}" -eq 1 ]] && SETUP_ARGS+=(--dropbear)
+    [[ "${WITH_SCHEDULE}" -eq 1 ]] && SETUP_ARGS+=(--schedule)
+fi
 [[ -n "${TLS_CERT}" ]] && SETUP_ARGS+=(--tls-cert "${TLS_CERT}" --tls-key "${TLS_KEY}")
 [[ -n "${ACME_EMAIL}" ]] && SETUP_ARGS+=(--acme-email "${ACME_EMAIL}")
 [[ -n "${ACME_WEBROOT}" ]] && SETUP_ARGS+=(--acme-webroot "${ACME_WEBROOT}")
@@ -353,20 +340,10 @@ elif [[ -n "${DOMAIN}" ]]; then
         echo
         echo "The existing configuration uses the primary domain: ${EXISTING_DOMAIN}"
         echo "The domain supplied for this run is:              ${DOMAIN}"
-        if [[ "${SET_DOMAIN}" -eq 1 ]]; then
-            DOMAIN_ACTION=1
-        elif [[ "${ASSUME_YES}" -eq 0 ]] && [[ -t 0 ]]; then
-            read -r -p "Change the primary domain to ${DOMAIN}? [y/N] " answer
-            case "${answer,,}" in
-                y|yes) DOMAIN_ACTION=1 ;;
-            esac
-        fi
-        if [[ "${DOMAIN_ACTION}" -eq 1 ]]; then
-            echo "The existing domain will be replaced at your explicit request."
-        else
-            echo "KEEPING ${EXISTING_DOMAIN}; the supplied ${DOMAIN} was NOT applied."
-            echo "Change it later with: sudo deizzen domain set ${DOMAIN}"
-        fi
+        # Supplying --domain (or answering the one installation question) is
+        # the operator's explicit request; the installer has already written it.
+        DOMAIN_ACTION=1
+        echo "The existing domain will be replaced by the supplied ${DOMAIN}."
     fi
 fi
 
@@ -402,7 +379,7 @@ if [[ "${SETUP_STATUS}" -ne 0 ]]; then
     echo "The core installation succeeded, but requested component or domain work did not." >&2
     if [[ "${#SETUP_ARGS[@]}" -gt 0 ]]; then
         echo "Requested components: $(printf '%s ' "${SETUP_ARGS[@]}")" >&2
-        echo "Recovery (safe to repeat): sudo deizzen login && sudo deizzen setup $(printf '%q ' "${SETUP_ARGS[@]}")" >&2
+        echo "Recovery (safe to repeat): sudo deizzen setup $(printf '%q ' "${SETUP_ARGS[@]}")" >&2
     fi
     if [[ "${DOMAIN_ACTION}" -eq 1 ]]; then
         echo "Recovery for the domain: sudo deizzen domain set ${DOMAIN}" >&2

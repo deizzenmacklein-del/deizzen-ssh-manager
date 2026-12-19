@@ -51,6 +51,7 @@ RESERVED_USERNAMES = frozenset(
         "administrator",
         "postgres",
         "mysql",
+        "deizzen-xray",
     }
 )
 
@@ -159,7 +160,7 @@ def validate_domain(domain: str) -> str:
         raise ValidationError("domain is longer than 253 characters")
     labels = name.split(".")
     if len(labels) < 2:
-        raise ValidationError("domain must contain at least one dot, e.g. panel.example.com")
+        raise ValidationError("domain must contain at least one dot, such as host.tld")
     for label in labels:
         if not DOMAIN_LABEL_PATTERN.match(label):
             raise ValidationError(f"invalid domain label {label!r}")

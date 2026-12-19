@@ -125,6 +125,10 @@ def test_to_mapping_hides_nothing_secret_and_lists_settings(tmp_path: Path) -> N
         "ssh_ws_relay_port",
         "ssh_ws_bind",
         "ssh_ws_path",
+        "tunnel_only_accounts",
+        "tunnel_group",
+        "udpgw_port",
+        "acme_webroot",
         "dropbear_binary",
         "dropbear_keygen",
         "dropbear_port",
@@ -138,6 +142,7 @@ def test_to_mapping_hides_nothing_secret_and_lists_settings(tmp_path: Path) -> N
         "nginx_site_dir",
         "nginx_enabled_dir",
         "nginx_site_name",
+        "nginx_port",
         "nginx_tls_cert",
         "nginx_tls_key",
         "timezone",
@@ -167,6 +172,10 @@ def test_to_mapping_hides_nothing_secret_and_lists_settings(tmp_path: Path) -> N
         "xray_tls_cert",
         "xray_tls_key",
         "xray_ws_path",
+        "xray_vless_path",
+        "xray_vmess_path",
+        "xray_trojan_path",
+        "xray_domain_strategy",
     }
 
 
@@ -315,19 +324,23 @@ def test_relay_bind_must_be_an_ip(tmp_path: Path, value: str) -> None:
         Config.load(path, environ={})
 
 
-def test_nginx_requires_a_relay_port_and_loopback_bind(tmp_path: Path) -> None:
+def test_nginx_allows_a_public_relay_behind_the_tls_front_end(tmp_path: Path) -> None:
     path = write_config(
         tmp_path / "deizzen.yaml",
-        "nginx_enabled: true\nssh_ws_port: 80\nssh_ws_listener_port: 10022\n",
+        "nginx_enabled: true\nssh_ws_port: 80\nssh_ws_listener_port: 10022\n"
+        "nginx_port: 443\nnginx_tls_cert: /etc/deizzen/tls/fullchain.pem\n"
+        "nginx_tls_key: /etc/deizzen/tls/privkey.pem\n",
     )
-    with pytest.raises(ConfigError, match="ssh_ws_relay_port"):
-        Config.load(path, environ={})
+    config = Config.load(path, environ={})
+    assert config.ssh_ws_bind == "0.0.0.0"
+    assert config.nginx_port == 443
+    # Nginx and the relay must never be asked to bind the same port.
     path = write_config(
-        tmp_path / "deizzen.yaml",
-        "nginx_enabled: true\nssh_ws_port: 80\nssh_ws_relay_port: 10080\n"
-        "ssh_ws_listener_port: 10022\nssh_ws_bind: 0.0.0.0\n",
+        tmp_path / "other.yaml",
+        "nginx_enabled: true\nssh_ws_port: 443\nssh_ws_listener_port: 10022\n"
+        "nginx_port: 443\nnginx_tls_cert: /etc/cert.pem\nnginx_tls_key: /etc/key.pem\n",
     )
-    with pytest.raises(ConfigError, match="loopback"):
+    with pytest.raises(ConfigError, match="must differ"):
         Config.load(path, environ={})
 
 

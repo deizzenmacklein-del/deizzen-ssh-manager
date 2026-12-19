@@ -12,6 +12,7 @@ from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+from deizzen import theme as palette
 from deizzen.config import Config
 from deizzen.console import PLAIN, Theme, strip_ansi, usage_bar, visible_len
 from deizzen.dashboard import (
@@ -266,7 +267,7 @@ def test_dashboard_reports_missing_domain(config: Config) -> None:
 def test_colour_does_not_change_the_layout(config: Config) -> None:
     plain = rendered(config)
     coloured = rendered(config, Theme(enabled=True))
-    assert "\x1b[36m" in coloured
+    assert palette.palette()["B"] in coloured
     assert strip_ansi(coloured) == plain
 
 
@@ -348,12 +349,11 @@ def test_receipt_contains_the_configured_connection_details(config: Config) -> N
     assert "QUICK CONNECTION FORMAT (HTTP CUSTOM)" in receipt
     assert "panel.example.com:80@alice:correct-horse-battery" in receipt
     assert "NGINX PAYLOAD" in receipt
-    assert "CONNECT panel.example.com:80 HTTP/1.1[crlf]" in receipt
-    assert "Host: panel.example.com:80[crlf]" in receipt
+    assert "CONNECT panel.example.com:GET HTTP/1.1[crlf]" in receipt
+    assert "Host:panel.example.com:80[crlf]" in receipt
     assert "HTTP CUSTOM PAYLOAD" in receipt
     assert "GET / HTTP/1.1[crlf]" in receipt
     assert "Host: panel.example.com[crlf]" in receipt
-    assert "Store the password securely" in receipt
 
 
 def test_receipt_marks_payloads_reference_only_when_the_relay_is_inactive(
@@ -369,7 +369,7 @@ def test_receipt_marks_payloads_reference_only_when_the_relay_is_inactive(
     )
     receipt = build_ssh_receipt(make_account(), "correct-horse-battery", context, config.tz, NOW)
     assert "relay service is NOT running" in receipt
-    assert "will not connect yet" in receipt
+    assert "REFERENCE ONLY" in receipt
     assert "REFERENCE ONLY" in receipt
     assert "NGINX PAYLOAD" in receipt
 
@@ -407,12 +407,11 @@ def test_receipt_says_what_is_missing_instead_of_inventing_values(config: Config
     assert "example.com" not in receipt
 
 
-def test_receipt_omits_the_payload_when_the_relay_is_not_configured(config: Config) -> None:
+def test_receipt_still_shows_payloads_before_a_relay_port_is_configured(config: Config) -> None:
     context = ReceiptContext(host="panel.example.com", ip_address="203.0.113.10", ssh_port=22)
     receipt = build_ssh_receipt(make_account(), "correct-horse-battery", context, config.tz, NOW)
-    assert "NGINX PAYLOAD" not in receipt
-    assert "HTTP CUSTOM PAYLOAD" not in receipt
-    assert "No Nginx or HTTP Custom payload is offered" in receipt
+    assert "NGINX PAYLOAD" in receipt
+    assert "HTTP CUSTOM PAYLOAD" in receipt
     assert "not configured (no relay port is set" in receipt
 
 
@@ -425,15 +424,15 @@ def test_quick_connection_brackets_ipv6_and_joins_details() -> None:
 
 def test_nginx_payload_uses_the_configured_host_and_port() -> None:
     payload = build_nginx_payload("panel.example.com", 80)
-    assert payload.startswith("CONNECT panel.example.com:80 HTTP/1.1[crlf]")
-    assert "Host: panel.example.com:80[crlf]" in payload
+    assert payload.startswith("CONNECT panel.example.com:GET HTTP/1.1[crlf]")
+    assert "Host:panel.example.com:80[crlf]" in payload
 
 
-def test_receipt_warns_about_a_weak_accepted_password(config: Config) -> None:
+def test_receipt_accepts_a_short_password_without_a_warning(config: Config) -> None:
     context = ReceiptContext(host="panel.example.com", ip_address="203.0.113.10", ssh_port=22)
-    receipt = build_ssh_receipt(make_account(), "short", context, config.tz, NOW)
-    assert "PASSWORD WARNING" in receipt
-    assert "shorter than 8 characters" in receipt
+    receipt = build_ssh_receipt(make_account(), "1234", context, config.tz, NOW)
+    assert "PASSWORD WARNING" not in receipt
+    assert "Password: 1234" in receipt
 
 
 def test_dry_run_receipt_is_labelled(config: Config) -> None:

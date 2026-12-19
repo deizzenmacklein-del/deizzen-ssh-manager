@@ -1774,6 +1774,7 @@ class LinuxAccountBackend:
         password: str,
         expires_on: date | None = None,
         verify: bool = True,
+        groups: Sequence[str] = (),
     ) -> LinuxUser | None:
         """Create the Linux account and set its password.
 
@@ -1787,6 +1788,8 @@ class LinuxAccountBackend:
             raise BackendError(f"Linux user {name!r} already exists on this host")
 
         argv = ["useradd", "--create-home", "--shell", self._login_shell]
+        if groups:
+            argv += ["--groups", ",".join(groups)]
         if expires_on is not None:
             argv += ["--expiredate", expires_on.isoformat()]
         argv += ["--comment", "DEIZZEN managed account", name]

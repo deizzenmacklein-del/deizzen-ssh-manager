@@ -25,11 +25,12 @@ from .xray import PROXY_PROTOCOLS, Inbound, XrayCredential
 DEFAULT_SOCKS_PORT = 10808
 
 
-def _stream_settings(inbound: Inbound, host: str) -> dict[str, Any]:
+def _stream_settings(inbound: Inbound, host: str, server_name: str | None = None) -> dict[str, Any]:
     settings: dict[str, Any] = {"network": inbound.network}
+    name = server_name or host
     if inbound.security == "tls":
         settings["security"] = "tls"
-        settings["tlsSettings"] = {"serverName": host, "allowInsecure": False}
+        settings["tlsSettings"] = {"serverName": name, "allowInsecure": False}
     elif inbound.security == "none":
         settings["security"] = "none"
     else:
@@ -38,7 +39,7 @@ def _stream_settings(inbound: Inbound, host: str) -> dict[str, Any]:
     if inbound.network == "ws":
         settings["wsSettings"] = {
             "path": inbound.path or "/",
-            "headers": {"Host": host},
+            "headers": {"Host": name},
         }
     return settings
 
@@ -50,6 +51,7 @@ def build_client_config(
     host: str,
     username: str,
     socks_port: int = DEFAULT_SOCKS_PORT,
+    server_name: str | None = None,
 ) -> dict[str, Any]:
     """Build a complete, importable Xray/v2ray client configuration.
 
@@ -85,7 +87,7 @@ def build_client_config(
                     }
                 ]
             },
-            "streamSettings": _stream_settings(inbound, host),
+            "streamSettings": _stream_settings(inbound, host, server_name),
         }
     else:
         if not credential.uuid:
@@ -103,7 +105,7 @@ def build_client_config(
             "tag": "orbit-proxy",
             "protocol": protocol.value,
             "settings": {"vnext": [{"address": host, "port": inbound.port, "users": [user]}]},
-            "streamSettings": _stream_settings(inbound, host),
+            "streamSettings": _stream_settings(inbound, host, server_name),
         }
     return {
         "log": {"loglevel": "warning"},
@@ -127,7 +129,10 @@ def render_client_config(
     host: str,
     username: str,
     socks_port: int = DEFAULT_SOCKS_PORT,
+    server_name: str | None = None,
 ) -> str:
     """Render a client configuration as UTF-8 JSON with a trailing newline."""
-    document = build_client_config(protocol, credential, inbound, host, username, socks_port)
+    document = build_client_config(
+        protocol, credential, inbound, host, username, socks_port, server_name
+    )
     return json.dumps(document, indent=2, ensure_ascii=False) + "\n"

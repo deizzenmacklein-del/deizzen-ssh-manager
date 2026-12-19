@@ -18,6 +18,11 @@ from deizzen.config import Config
 from deizzen.errors import BackendError, ValidationError
 from deizzen.run import Command, CommandResult, SubprocessRunner
 
+pytestmark = pytest.mark.skipif(
+    not Path("/usr/sbin/nginx").is_file(),
+    reason="the real Nginx binary is not installed in this environment",
+)
+
 
 @dataclass
 class HybridRunner:
@@ -78,6 +83,7 @@ def make_config(config: Config, tmp_path: Path, *, port: int = 8443) -> Config:
         nginx_site_dir=tmp_path / "sites-available",
         nginx_enabled_dir=tmp_path / "sites-enabled",
         ssh_ws_port=port,
+        nginx_port=port,
         ssh_ws_relay_port=10080,
         ssh_ws_listener_port=10022,
         ssh_ws_bind="127.0.0.1",

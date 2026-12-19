@@ -535,9 +535,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     setup = subparsers.add_parser(
-        "setup", help="configure the optional Xray, TLS, relay and timer components"
+        "setup",
+        help="configure Xray, TLS, the relay, UDP gateway, Nginx, Dropbear and timers",
     )
-    setup.add_argument("--all", action="store_true", help="Xray, relay and automatic timers")
+    setup.add_argument(
+        "--all", action="store_true", help="Xray, relay, UDP gateway, Nginx, Dropbear and timers"
+    )
     setup.add_argument("--xray", action="store_true", help="install/verify managed Xray inbounds")
     setup.add_argument("--relay", action="store_true", help="add the relay sshd listener and unit")
     setup.add_argument(
@@ -1174,19 +1177,19 @@ def _dispatch(
             )
         else:
             protocol = Protocol(args.protocol)
-            password = None
-            if protocol is Protocol.TROJAN:
-                password = (
-                    read_password_from_stdin()
-                    if getattr(args, "password_stdin", False)
-                    else prompt_password(args.username)
-                )
+            # Trojan uses a generated password unless the operator explicitly
+            # supplied one on stdin; the menu and the default CLI never ask.
+            proxy_password = (
+                read_password_from_stdin()
+                if protocol is Protocol.TROJAN and getattr(args, "password_stdin", False)
+                else None
+            )
             print(
                 create_proxy_account(
                     context,
                     protocol,
                     username=args.username,
-                    password=password,
+                    password=proxy_password,
                     expiry=args.expiry,
                     quota=args.quota,
                     notes=args.notes,
@@ -1475,13 +1478,26 @@ def _dispatch(
                 args.acme_email,
             )
         ):
-            raise ValidationError(
-                "nothing selected; use --all, --xray, --relay, --dropbear, --schedule "
-                "or a TLS option"
-            )
+            # `deizzen setup` with no selection is the repair/re-run form of the
+            # one-command install; it configures the complete stack.
+            args.all = True
+        # Root may provision the components it just installed without a
+        # separate `deizzen login`; this is the same narrow path the shell
+        # installer uses, and every action is audited as root. An unprivileged
+        # caller still goes through the administrator role check.
+        root_setup = hasattr(os, "geteuid") and os.geteuid() == 0
+        installer_mode = (
+            bool(getattr(args, "installer", False))
+            or os.environ.get("DEIZZEN_INSTALLER") == "1"
+            or root_setup
+        )
+        if root_setup:
+            context.actor = "root"
+            context.service_mode = True
         setup_report = run_setup(
             context,
             SetupOptions(
+                full=args.all,
                 xray=args.all or args.xray,
                 relay=args.all or args.relay,
                 dropbear=args.all or args.dropbear,
@@ -1492,8 +1508,7 @@ def _dispatch(
                 acme_webroot=args.acme_webroot,
                 acme_standalone=args.acme_standalone,
             ),
-            installer_mode=bool(getattr(args, "installer", False))
-            or os.environ.get("DEIZZEN_INSTALLER") == "1",
+            installer_mode=installer_mode,
         )
         print(setup_report.render())
         return EXIT_OK if setup_report.ok else EXIT_ERROR

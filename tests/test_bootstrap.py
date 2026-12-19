@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from deizzen import bootstrap, commands, installer
+from deizzen import bootstrap, commands, installer, udpgw
 from deizzen.config import Config
 from deizzen.config_writer import write_settings
 from deizzen.database import Database
@@ -120,6 +120,20 @@ def fake_commands(monkeypatch: pytest.MonkeyPatch, calls: list[str]) -> None:
         return "ok"
 
     monkeypatch.setattr(bootstrap, "validate_pair", lambda *args, **kwargs: "valid")
+
+    def self_signed(config: object, runner: object, *, domain: object = None) -> object:
+        from deizzen.certificates import CertificatePublication
+
+        assert isinstance(config, Config)
+        directory = config.paths.config_file.parent / "tls"
+        directory.mkdir(parents=True, exist_ok=True)
+        cert = directory / "selfsigned.pem"
+        key = directory / "selfsigned-key.pem"
+        cert.write_text("certificate", encoding="utf-8")
+        key.write_text("key", encoding="utf-8")
+        return CertificatePublication(cert, key, warnings=())
+
+    monkeypatch.setattr(bootstrap, "ensure_self_signed", self_signed)
     monkeypatch.setattr(commands, "provision_xray_download", record("xray.install"))
     monkeypatch.setattr(commands, "configure_certificate", configure)
     monkeypatch.setattr(commands, "tls_issue", record("tls.issue"))
@@ -128,6 +142,7 @@ def fake_commands(monkeypatch: pytest.MonkeyPatch, calls: list[str]) -> None:
     monkeypatch.setattr(commands, "ssh_ws_listener_add", add_listener)
     monkeypatch.setattr(commands, "relay_install", install_relay)
     monkeypatch.setattr(commands, "schedule_install", record("schedule.install"))
+    monkeypatch.setattr(udpgw.UdpgwManager, "install", lambda self: "udpgw ok")
 
 
 def test_components_are_configured_in_dependency_order(
@@ -153,26 +168,32 @@ def test_components_are_configured_in_dependency_order(
     assert not report.failed, report.render()
     assert calls == [
         "xray.install",
+        "relay.listener.10022",
+        "relay.install",
         "tls.configure",
         "xray.setup.vless",
         "xray.setup.vmess",
         "xray.setup.trojan",
-        "relay.listener.10022",
-        "relay.install",
         "schedule.install",
     ]
     assert (context.config.paths.config_file.parent / "tls" / "privkey.pem").is_file()
 
 
-def test_trojan_is_skipped_when_no_certificate_exists(
+def test_a_bootstrap_certificate_lets_trojan_start_too(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     context = make_context(tmp_path, monkeypatch)
     calls: list[str] = []
     fake_commands(monkeypatch, calls)
     report = bootstrap.run_setup(context, bootstrap.SetupOptions(xray=True))
-    assert calls == ["xray.install", "xray.setup.vless", "xray.setup.vmess"]
-    assert any("Trojan needs TLS" in step.detail for step in report.steps if step.state == "SKIP")
+    assert calls == [
+        "xray.install",
+        "tls.configure",
+        "xray.setup.vless",
+        "xray.setup.vmess",
+        "xray.setup.trojan",
+    ]
+    assert not report.failed, report.render()
 
 
 def test_a_failed_listener_does_not_start_the_relay(
@@ -305,8 +326,10 @@ def test_an_authenticated_owner_can_still_provision_components(
     assert not report.failed, report.render()
     assert calls == [
         "xray.install",
+        "tls.configure",
         "xray.setup.vless",
         "xray.setup.vmess",
+        "xray.setup.trojan",
         "schedule.install",
     ]
 

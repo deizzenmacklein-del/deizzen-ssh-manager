@@ -28,7 +28,7 @@ run) · **partial** (part of the requirement works) · **not implemented**.
 | Protocol status probe for SSH, SSH-WS, Trojan, VLESS, VMess | implemented and verified |
 | Authenticated session reporting (`who`) | implemented and verified |
 | Persistent server-wide traffic ledger (daily / monthly / lifetime) | implemented and verified |
-| ORBIT dashboard: five panels, ASCII frames, opt-in colour, wrapping | implemented and verified |
+| ORBIT dashboard: five panels, rounded Unicode frames, Cyber-Blue palette with a 256-colour fallback, wrapping | implemented and verified |
 | Main menu with twelve functions, `[L] MORE ACTIONS`, `B` to go back | implemented and verified |
 | No menu option without a handler (enforced by a test) | implemented and verified |
 | Account engagement summary from stored records | implemented and verified |

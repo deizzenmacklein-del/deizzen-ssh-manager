@@ -1,0 +1,30 @@
+"""The shell entry point keeps the one-question installation contract."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def test_installer_asks_only_for_the_domain() -> None:
+    text = (REPO / "scripts" / "install.sh").read_text(encoding="utf-8")
+    prompts = [line for line in text.splitlines() if "read -r -p" in line]
+    assert len(prompts) == 1
+    assert "Enter your server domain" in prompts[0]
+    assert "[Y/n]" not in text
+
+
+def test_installer_installs_every_runtime_package_and_component() -> None:
+    text = (REPO / "scripts" / "install.sh").read_text(encoding="utf-8")
+    for package in (
+        "python3-venv",
+        "sqlite3",
+        "openssh-server",
+        "nginx",
+        "fail2ban",
+        "certbot",
+        "dropbear-bin",
+    ):
+        assert package in text
+    assert "SETUP_ARGS+=(--all)" in text

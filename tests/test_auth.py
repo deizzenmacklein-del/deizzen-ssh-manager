@@ -250,3 +250,17 @@ def test_operator_can_manage_ssh_and_proxy_accounts_but_not_settings(
     assert Permission.PROXY_WRITE in auth.ROLE_PERMISSIONS[Role.OPERATOR]
     assert Permission.SETTINGS_WRITE not in auth.ROLE_PERMISSIONS[Role.OPERATOR]
     assert Permission.ADMIN_MANAGE not in auth.ROLE_PERMISSIONS[Role.OPERATOR]
+
+
+def test_repeated_failed_logins_are_rate_limited(context: commands.AppContext) -> None:
+    connection = context.database.connect()
+    try:
+        AdminRepository(connection).create("owner", Role.OWNER, PASSWORD, NOW)
+        connection.commit()
+    finally:
+        connection.close()
+    for _ in range(5):
+        with pytest.raises(AuthError, match="invalid administrator"):
+            auth.login(context, "owner", "wrong-password")
+    with pytest.raises(AuthError, match="too many failed login attempts"):
+        auth.login(context, "owner", PASSWORD)

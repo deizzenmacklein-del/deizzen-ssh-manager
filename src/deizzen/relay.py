@@ -32,6 +32,7 @@ import contextlib
 import hashlib
 import ipaddress
 import os
+import re
 import signal
 import struct
 import sys
@@ -69,6 +70,8 @@ class RelaySettings:
     target_port: int
     max_connections: int = MAX_CONNECTIONS
     idle_timeout: float = DEFAULT_IDLE_TIMEOUT
+    max_per_ip: int = 24
+    acme_webroot: Path = Path("/var/lib/deizzen/acme")
 
     @classmethod
     def from_config(cls, config: Config) -> RelaySettings:
@@ -87,6 +90,7 @@ class RelaySettings:
             path=config.ssh_ws_path,
             target_host="127.0.0.1",
             target_port=config.ssh_ws_listener_port,
+            acme_webroot=config.acme_webroot,
         )
 
     def __post_init__(self) -> None:
@@ -109,8 +113,14 @@ class RelaySettings:
             raise ValidationError("ssh_ws_path must be a plain path, at most 128 characters")
         if self.max_connections < 1:
             raise ValidationError("the relay connection limit must be positive")
+        if self.max_per_ip < 1:
+            raise ValidationError("the per-address connection limit must be positive")
         if self.idle_timeout < 1:
             raise ValidationError("the relay idle timeout must be positive")
+        if not self.acme_webroot.is_absolute() or any(
+            char.isspace() for char in str(self.acme_webroot)
+        ):
+            raise ValidationError("the ACME webroot must be an absolute path without whitespace")
 
     @property
     def target(self) -> str:
@@ -191,8 +201,12 @@ def _service_text(settings: RelaySettings, python: str, module: str = "deizzen.r
         str(settings.target_port),
         "--max-connections",
         str(settings.max_connections),
+        "--max-per-ip",
+        str(settings.max_per_ip),
         "--idle-timeout",
         str(int(settings.idle_timeout)),
+        "--acme-webroot",
+        str(settings.acme_webroot),
     ]
     exec_start = " ".join(_quote(argument) for argument in arguments)
     return "\n".join(
@@ -465,6 +479,30 @@ def _response(status: str, detail: str = "") -> bytes:
     ).encode("ascii") + body
 
 
+def _acme_response(raw: bytes, settings: RelaySettings) -> bytes | None:
+    """Serve an HTTP-01 challenge file, or return ``None`` for a normal request."""
+    if not raw.startswith(b"GET /.well-known/acme-challenge/"):
+        return None
+    first = raw.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+    parts = first.split(" ")
+    if len(parts) != 3:
+        return _response("400 Bad Request", "malformed challenge request")
+    token = parts[1].rsplit("/", 1)[-1]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", token):
+        return _response("404 Not Found", "unknown challenge")
+    try:
+        body = (settings.acme_webroot / token).read_bytes()
+    except OSError:
+        return _response("404 Not Found", "unknown challenge")
+    return (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: text/plain\r\n"
+        + f"Content-Length: {len(body)}\r\n".encode("ascii")
+        + b"Connection: close\r\n\r\n"
+        + body
+    )
+
+
 def _parse_request(raw: bytes, path: str) -> Request:
     try:
         text = raw.decode("latin-1")
@@ -485,15 +523,18 @@ def _parse_request(raw: bytes, path: str) -> Request:
             raise ProtocolError("malformed header")
         key = name.strip().lower()
         if key in headers:
-            raise ProtocolError("duplicate header")
+            # CDNs and HTTP Custom chains may repeat a header. Connection is
+            # merged because proxies often send "keep-alive" and "Upgrade" on
+            # separate lines; every other repeated header keeps its first value.
+            if key == "connection":
+                headers[key] = f"{headers[key]}, {value.strip()}"
+            continue
         if any(char in value for char in "\r\n"):
             raise ProtocolError("invalid header value")
         headers[key] = value.strip()
     request = Request(method, target, version, headers)
-    if version != "HTTP/1.1":
-        raise ProtocolError("HTTP/1.1 is required")
-    if not headers.get("host"):
-        raise ProtocolError("the Host header is required")
+    if version not in {"HTTP/1.0", "HTTP/1.1"}:
+        raise ProtocolError("HTTP/1.0 or HTTP/1.1 is required")
     if method == "CONNECT":
         # The CONNECT target is accepted for client compatibility but never
         # dialled: the relay always forwards to its configured loopback target,
@@ -509,10 +550,11 @@ def _parse_request(raw: bytes, path: str) -> Request:
         raise ProtocolError(f"this relay only serves {path}")
     if headers.get("upgrade", "").lower() != "websocket":
         raise ProtocolError("Upgrade: websocket is required")
-    if "upgrade" not in {
+    connection_tokens = {
         token.strip().lower() for token in headers.get("connection", "").split(",")
-    }:
-        raise ProtocolError("Connection: Upgrade is required")
+    }
+    if "connection" in headers and "upgrade" not in connection_tokens:
+        raise ProtocolError("Connection: Upgrade is required when Connection is sent")
     websocket_key = headers.get("sec-websocket-key")
     if websocket_key is not None:
         _validate_key(websocket_key)
@@ -523,11 +565,18 @@ def _parse_request(raw: bytes, path: str) -> Request:
 
 
 def _validate_connect_target(value: str) -> None:
+    """Validate the shape of a CONNECT target without ever dialling it.
+
+    HTTP Custom and HTTP Injector send literals such as
+    ``CONNECT host:GET HTTP/1.1``. The port part is deliberately not
+    required to be numeric: the relay ignores it and always forwards to its
+    configured loopback SSH listener.
+    """
     host, separator, port = value.rpartition(":")
-    if not separator or not host or not port.isdigit():
-        raise ProtocolError("CONNECT requires a host:port target")
-    if not 1 <= int(port) <= 65535:
-        raise ProtocolError("the CONNECT port must be between 1 and 65535")
+    if not separator or not host or not port:
+        raise ProtocolError("CONNECT requires a host or address followed by ':'")
+    if any(char.isspace() for char in value):
+        raise ProtocolError("the CONNECT target must not contain whitespace")
 
 
 def _accept_key(key: str) -> str:
@@ -648,7 +697,7 @@ async def _pump_target_to_client(
 
 
 async def _client_speaks_raw_ssh(
-    reader: asyncio.StreamReader, *, key_present: bool, timeout: float = 2.0
+    reader: asyncio.StreamReader | _ReplayReader, *, key_present: bool, timeout: float = 2.0
 ) -> tuple[bool, _ReplayReader]:
     """Whether the bytes after the 101 belong to a raw SSH stream.
 
@@ -683,7 +732,7 @@ async def _client_speaks_raw_ssh(
 class _ReplayReader:
     """Replay bytes already read before delegating to the socket reader."""
 
-    def __init__(self, reader: asyncio.StreamReader, prefix: bytes) -> None:
+    def __init__(self, reader: asyncio.StreamReader | _ReplayReader, prefix: bytes) -> None:
         self._reader = reader
         self._prefix = prefix
 
@@ -702,6 +751,34 @@ class _ReplayReader:
             return data
         prefix, self._prefix = self._prefix, b""
         return prefix + await self._reader.readexactly(n - len(prefix))
+
+
+async def _second_upgrade(
+    reader: asyncio.StreamReader, settings: RelaySettings
+) -> tuple[Request | None, _ReplayReader]:
+    """Consume an optional ``GET ... Upgrade: websocket`` after CONNECT.
+
+    Some HTTP Custom configurations put a CONNECT request and a WebSocket GET
+    in the same payload. Those headers must be answered here; forwarding them to
+    sshd would corrupt the SSH banner. When the first bytes are not ``GET`` the
+    bytes are replayed into the raw tunnel.
+    """
+    try:
+        prefix = await asyncio.wait_for(reader.read(4), timeout=0.25)
+    except asyncio.TimeoutError:
+        return None, _ReplayReader(reader, b"")
+    if not prefix.startswith(b"GET "):
+        return None, _ReplayReader(reader, prefix)
+    try:
+        rest = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2.0)
+    except (asyncio.IncompleteReadError, asyncio.TimeoutError):
+        return None, _ReplayReader(reader, prefix)
+    raw = prefix + rest
+    try:
+        request = _parse_request(raw, settings.path)
+    except ProtocolError:
+        return None, _ReplayReader(reader, raw)
+    return request, _ReplayReader(reader, b"")
 
 
 async def _handle_client(
@@ -733,8 +810,20 @@ async def _handle_client(
             return
         if len(raw) > MAX_HEADER_BYTES:
             client_writer.write(_response("431 Request Header Fields Too Large"))
-            await client_writer.drain()
+            with contextlib.suppress(Exception):
+                await client_writer.drain()
             client_writer.close()
+            with contextlib.suppress(Exception):
+                await client_writer.wait_closed()
+            return
+        challenge = _acme_response(raw, settings)
+        if challenge is not None:
+            client_writer.write(challenge)
+            with contextlib.suppress(Exception):
+                await client_writer.drain()
+            client_writer.close()
+            with contextlib.suppress(Exception):
+                await client_writer.wait_closed()
             return
         try:
             request = _parse_request(raw, settings.path)
@@ -770,13 +859,47 @@ async def _handle_client(
         if request.method == "CONNECT":
             client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await client_writer.drain()
-            upstream = asyncio.create_task(
-                _raw_pump(client_reader, target_writer, settings.idle_timeout)
-            )
-            downstream = asyncio.create_task(
-                _raw_pump(target_reader, client_writer, settings.idle_timeout)
-            )
-            transport = "CONNECT tunnel"
+            upgrade, replay = await _second_upgrade(client_reader, settings)
+            if upgrade is not None:
+                key = upgrade.headers.get("sec-websocket-key")
+                response = [
+                    "HTTP/1.1 101 Switching Protocols",
+                    "Upgrade: websocket",
+                    "Connection: Upgrade",
+                ]
+                if key is not None:
+                    response.append(f"Sec-WebSocket-Accept: {_accept_key(key)}")
+                client_writer.write(("\r\n".join(response) + "\r\n\r\n").encode("ascii"))
+                await client_writer.drain()
+                raw_stream, replay = await _client_speaks_raw_ssh(
+                    replay, key_present=key is not None
+                )
+                if raw_stream:
+                    upstream = asyncio.create_task(
+                        _raw_pump(replay, target_writer, settings.idle_timeout)
+                    )
+                    downstream = asyncio.create_task(
+                        _raw_pump(target_reader, client_writer, settings.idle_timeout)
+                    )
+                    transport = "CONNECT + raw WebSocket upgrade"
+                else:
+                    upstream = asyncio.create_task(
+                        _pump_client_to_target(
+                            replay, target_writer, client_writer, settings.idle_timeout
+                        )
+                    )
+                    downstream = asyncio.create_task(
+                        _pump_target_to_client(target_reader, client_writer, settings.idle_timeout)
+                    )
+                    transport = "CONNECT + WebSocket"
+            else:
+                upstream = asyncio.create_task(
+                    _raw_pump(replay, target_writer, settings.idle_timeout)
+                )
+                downstream = asyncio.create_task(
+                    _raw_pump(target_reader, client_writer, settings.idle_timeout)
+                )
+                transport = "CONNECT tunnel"
         else:
             key = request.headers.get("sec-websocket-key")
             response = [
@@ -853,10 +976,24 @@ async def serve(settings: RelaySettings, *, stop: asyncio.Event | None = None) -
     """Run the relay until cancelled or ``stop`` is set."""
     semaphore = asyncio.Semaphore(settings.max_connections)
     counter = 0
+    per_ip: dict[str, int] = {}
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         nonlocal counter
         counter += 1
+        peer = writer.get_extra_info("peername")
+        address = str(peer[0]) if isinstance(peer, tuple) and peer else "unknown"
+        if per_ip.get(address, 0) >= settings.max_per_ip:
+            writer.write(
+                _response("429 Too Many Requests", "too many connections from this address")
+            )
+            with contextlib.suppress(Exception):
+                await writer.drain()
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+            return
+        per_ip[address] = per_ip.get(address, 0) + 1
         try:
             await _handle_client(
                 reader, writer, settings, semaphore=semaphore, connection_id=counter
@@ -869,6 +1006,9 @@ async def serve(settings: RelaySettings, *, stop: asyncio.Event | None = None) -
                 extra={"context": {"connection": counter, "error": str(exc)}},
             )
         finally:
+            per_ip[address] = max(per_ip.get(address, 1) - 1, 0)
+            if per_ip[address] == 0:
+                per_ip.pop(address, None)
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
@@ -905,7 +1045,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target-host", default="127.0.0.1")
     parser.add_argument("--target-port", type=int, required=True)
     parser.add_argument("--max-connections", type=int, default=MAX_CONNECTIONS)
+    parser.add_argument("--max-per-ip", type=int, default=24)
     parser.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT)
+    parser.add_argument("--acme-webroot", type=Path, default=Path("/var/lib/deizzen/acme"))
     args = parser.parse_args(argv)
     configure_logging()
     try:
@@ -916,7 +1058,9 @@ def main(argv: list[str] | None = None) -> int:
             target_host=args.target_host,
             target_port=args.target_port,
             max_connections=args.max_connections,
+            max_per_ip=args.max_per_ip,
             idle_timeout=args.idle_timeout,
+            acme_webroot=args.acme_webroot,
         )
     except ValidationError as exc:
         print(f"deizzen relay: {exc}", file=sys.stderr)

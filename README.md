@@ -325,7 +325,7 @@ open work by ID so it cannot disappear between phases.
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest`: 1050 passed on Python 3.10.22 and 3.12.16 with Nginx 1.30.7 installed. `ruff check`, `ruff format --check` and `mypy --strict` are clean. The Dropbear suite and migration 9 are simulated; a real Dropbear daemon on booted Ubuntu remains ORB-020 |
+| Tests, lint, format, strict typing | `pytest`: 1087 passed on Python 3.10.17 and 3.12.16; 8 Nginx tests skipped only because this build host has no `/usr/sbin/nginx` (GitHub Actions installs it). `ruff check`, `ruff format --check` and `mypy --strict` are clean. Dropbear, the relay, the UDP gateway and the real-host install remain partially live-verified; see `docs/VERIFICATION.md` |
 | Installer | Ran end to end on official Ubuntu 22.04.5 and 24.04.5 root filesystems in the Phase 7 verification: preflight passed, venv built, the package installed, the launcher and config were written, schema 8 was created, `deizzen diagnose` ran, and a second `--upgrade` kept the configuration and database. The current one-command component setup, upgrade backfill, administrator authorization and domain decision are covered by `tests/test_installer.py`, `tests/test_bootstrap.py` and `tests/test_cli.py`; the latest container had no Ubuntu/systemd host to boot |
 | Administrator roles | On those Ubuntu trees: the first owner bootstrapped the model, `login` created a `0600` session, `backup create` was refused without a session, a viewer was refused `backup:create` while account reads still worked, and the audit rows were written |
 | Backup and restore | Created, listed, verified and restored on the Ubuntu trees and in the test suite; the restore kept accounts, settings and audit history, wrote a safety archive, migrated schema 8 and reported the files it replaced |
@@ -370,14 +370,15 @@ On Ubuntu 22.04 or 24.04:
 ```bash
 git clone https://github.com/deizzenmacklein-del/deizzen-ssh-manager.git
 cd deizzen-ssh-manager
-sudo ./scripts/install.sh --domain panel.example.com
+sudo ./scripts/install.sh --domain <your-domain>
 ```
 
-The installer asks for the primary domain, installs the distribution packages it
-needs, chooses free ports from the real listeners and then prompts for the
-managed Xray engine, the SSH-WebSocket relay and the automatic timers (default:
-all three). It finishes by printing the dashboard. Non-interactive examples,
-TLS choices and port fallbacks are in
+The installer asks one question — the primary domain — then installs the
+distribution packages, the venv, the database, the pinned Xray engine, the
+SSH-WebSocket relay, the loopback UDP gateway, Nginx/TLS, Dropbear, fail2ban and
+the systemd timers. It chooses free ports from the real listeners, keeps an
+existing database/administrator/account set on a re-run, and finishes by printing
+the dashboard. Non-interactive examples and port fallbacks are in
 [`docs/INSTALLATION.md`](docs/INSTALLATION.md). The existing-control-panel
 workflow (OpenLiteSpeed/CyberPanel/X-UI, reverse proxy and SNI decisions) is in
 [`docs/PRODUCTION_SETUP.md`](docs/PRODUCTION_SETUP.md).
@@ -400,21 +401,26 @@ Copy `deizzen.example.yaml` to `/etc/deizzen/deizzen.yaml` (mode 0600) and set a
 least the primary domain, once:
 
 ```bash
-sudo deizzen domain set panel.example.com
+sudo deizzen domain set <your-domain>
 ```
 
-The domain is then reused automatically on every receipt. The SSH port is read
-from `sshd_config` rather than assumed to be 22.
+The domain is then reused automatically on every receipt, payload and Nginx
+server block. When it does not resolve to this host yet, receipts fall back to
+the detected public address and say so. The SSH port is read from `sshd_config`
+or `sshd -T` rather than assumed to be 22. A fresh install also writes the host
+timezone into `deizzen.yaml`, never a hard-coded `UTC`.
 
 For the SSH-WebSocket relay, configure a dedicated local sshd listener and the
 public relay port:
 
 ```yaml
-ssh_ws_port: 80              # public port shown on receipts
+ssh_ws_port: 80              # public relay port shown on receipts
 ssh_ws_listener_port: 10022  # dedicated local sshd listener (bind loopback)
-ssh_ws_bind: 0.0.0.0         # use 127.0.0.1 behind Nginx
+ssh_ws_bind: 0.0.0.0         # relay listens here; Nginx proxies to 127.0.0.1
 ssh_ws_path: /               # path used by HTTP Custom
-# ssh_ws_relay_port: 10080   # relay port when Nginx owns the public port
+nginx_port: 443              # Nginx TLS entry point (separate listener)
+udpgw_port: 7300             # loopback UDP gateway for SSH clients
+tunnel_only_accounts: true   # new accounts cannot open an interactive shell
 ```
 
 `deizzen ssh-port ws-add 10022 --yes` creates the dedicated listener and keeps
@@ -424,25 +430,24 @@ listening. When the listener is set, DEIZZEN separates SSH-WebSocket bytes from
 direct SSH bytes in the daily ledger. Bind the sshd listener to loopback only,
 otherwise it is a second public SSH entrance that bypasses the relay's controls.
 
-The optional Nginx TLS front end uses:
+The managed Nginx TLS front end uses `nginx_port` for its public listener and
+proxies the relay plus `/vless`, `/vmess` and `/trojan` to the loopback Xray
+inbounds. `deizzen setup` enables it after a certificate exists.
 
 ```yaml
 nginx_enabled: true
-primary_domain: panel.example.com
-ssh_ws_port: 443
-ssh_ws_relay_port: 10080
-ssh_ws_bind: 127.0.0.1
+nginx_port: 443
+primary_domain: <your-domain>
 nginx_tls_cert: /etc/deizzen/tls/fullchain.pem
 nginx_tls_key: /etc/deizzen/tls/privkey.pem
 ```
 
-`nginx_enabled` requires the relay on loopback with a different relay port, so
-the public port is not a second unmanaged entrance. `deizzen nginx apply`
-validates and includes the site before reloading; `deizzen tls status` reports
-the certificate state. For a public certificate, install the distribution
-`certbot` package and run `deizzen tls issue --email <address> --webroot <dir>`
-or `deizzen tls renew`; DEIZZEN wraps certbot rather than bundling an ACME
-client.
+`deizzen nginx apply` validates and includes the site before reloading;
+`deizzen tls status` reports the certificate state. For a public certificate,
+run `deizzen tls issue --email <address> --webroot <dir>` (the relay serves the
+HTTP-01 challenge on port 80) or `deizzen tls renew`; DEIZZEN wraps certbot
+rather than bundling an ACME client. If the name does not resolve here yet,
+setup creates a self-signed bootstrap pair so TLS and the protocols still work.
 
 Xray settings are optional until you manage a proxy protocol:
 
@@ -481,7 +486,7 @@ sudo deizzen status                              # dashboard
 sudo deizzen menu                                # interactive console
 sudo deizzen create ssh -u alice -e 30d -q 100G --max-connections 2
 sudo deizzen create vless -u alice -e 30d -q 100G
-sudo deizzen create trojan -u alice -e 30d -q 100G   # prompts for the password
+sudo deizzen create trojan -u alice -e 30d              # password is generated
 sudo deizzen create vmess -u alice -e 30d
 sudo deizzen list vless
 sudo deizzen show alice --protocol vless
@@ -552,22 +557,26 @@ host. Passwords are never accepted as a command-line argument; use the prompt or
 
 ## Account creation and connection formats
 
-The interactive form asks for the username, password where the protocol uses
-one, expiry in days, bandwidth quota and, for SSH, maximum simultaneous
-connections. Expiry is calculated from the chosen number of days. Usernames are
+The SSH form asks for the username, the password once (visible in the interactive
+menu, hidden on the CLI), expiry, maximum simultaneous connections and bandwidth
+quota, in that order; there is no note prompt. Trojan/VLESS/VMess ask only for
+the username and expiry: the Trojan password and the UUIDs are generated. Expiry
+is calculated from the chosen number of days. Usernames are
 case-sensitive: `Home`, `HomeUser` and `homeuser` are three different candidates
 and DEIZZEN stores exactly what was entered. The account password is shown once
 while it is typed and is not asked for twice; it is still written only to
 `chpasswd` on stdin and never to a log or the database.
 
 SSH receipts contain the account details, the detected public address, the
-configured domain and actual SSH/SSH-WS ports, the `host:port@user:password`
-field used by HTTP Custom, and the Nginx/HTTP Custom payloads.
+configured domain (or the public address when the name does not resolve here
+yet), actual SSH/SSH-WS/TLS/UDPGW ports, the `host:port@user:password` field and
+both copy-ready payloads. The payload blocks have no side border characters, so
+they can be tapped and copied in a phone terminal.
 `docs/CLIENT_COMPATIBILITY.md` records what was verified.
 
-Proxy receipts contain the account label, protocol, UUID or password, expiry,
-quota, engine identity, inbound tag/port/transport/security, a share link and
-the individual client fields. The share link is generated from the configured
+Proxy receipts contain the account label, protocol, UUID or generated Trojan
+password, expiry, quota, engine identity, inbound tag/port/transport/security, a
+share link, the individual client fields and an importable Xray JSON file. The share link is generated from the configured
 inbound, not from a template with guessed values. It was exercised with an Xray
 client; no third-party application was driven.
 
@@ -603,6 +612,16 @@ client; no third-party application was driven.
 | Network performance | Daily download/upload/total, monthly and lifetime totals, interface names, then account figures: accounts measured, near quota, over quota |
 | Protocol & service status | SSH, SSH-WS, Dropbear, Trojan, VLESS, VMess: ACTIVE/INACTIVE/UNKNOWN, account count, actual port from the managed listener/inbound, online SSH, Dropbear or Xray sessions where measured |
 | Main menu | Twelve numbered functions and `[L] MORE ACTIONS` |
+
+All panels use the shared Cyber-Blue palette and rounded frames from
+`src/deizzen/theme.py`: cyan headers, cyan-blue borders, mint ACTIVE values,
+coral failures, solid block bars and a 256-colour fallback for terminals without
+truecolor.
+
+All panels use the shared Cyber-Blue palette and rounded frames from
+`src/deizzen/theme.py`: cyan headers, cyan-blue borders, mint ACTIVE values,
+coral failures, solid block bars and a 256-colour fallback for terminals without
+truecolor.
 
 Anything that cannot be measured is printed as `unavailable` with the reason,
 and a `COLLECTION PROBLEMS` panel lists whatever that run could not read.

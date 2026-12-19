@@ -5,11 +5,11 @@
 # Unknown keys are rejected so a typo cannot silently change behaviour.
 
 # Domain printed on account receipts and used for HTTP Custom payloads.
-# Set once with: deizzen domain set panel.example.com
-# primary_domain: panel.example.com
+# Set once with: deizzen domain set <your-domain>
+# primary_domain: <your-domain>
 
 # Overrides the Host header used in generated payloads (defaults to primary_domain).
-# payload_host: cdn.example.com
+# payload_host: <optional-cdn-host>
 
 # SSH port for receipts. When omitted the port is read from sshd_config.
 # ssh_port: 22
@@ -18,13 +18,25 @@
 # ssh_ws_relay_port is set for an Nginx TLS front end.
 # ssh_ws_port: 80
 
-# Relay listener. Leave unset to listen on ssh_ws_port; set it when Nginx
-# terminates TLS and forwards to the relay on loopback.
+# Relay listener. It can bind the public port; Nginx proxies to 127.0.0.1.
+# Set ssh_ws_relay_port only when the relay itself must listen on a different
+# local port.
 # ssh_ws_relay_port: 10080
-# ssh_ws_bind: 127.0.0.1
+# ssh_ws_bind: 0.0.0.0
 
 # WebSocket path accepted by the relay (default "/", as used by HTTP Custom).
 # ssh_ws_path: /
+
+# New accounts join this group, whose sshd match block allows TCP forwarding but
+# refuses an interactive shell (ssh -N keeps working).
+# tunnel_only_accounts: true
+# tunnel_group: deizzen-tunnel
+
+# Loopback UDP gateway used by SSH clients for UDP forwarding.
+# udpgw_port: 7300
+
+# Directory the relay serves for an HTTP-01 certificate challenge.
+# acme_webroot: /var/lib/deizzen/acme
 
 # Optional second SSH daemon (Dropbear). It shares the Linux accounts with
 # OpenSSH but has its own listener and usage ledger transport. Install it with
@@ -37,10 +49,10 @@
 # dropbear_unit: deizzen-dropbear
 # dropbear_key_dir: /etc/deizzen/dropbear
 
-# Optional Nginx TLS front end. When enabled, the relay must bind loopback and
-# use a different local port; Nginx owns the public port and serves only the
-# configured WebSocket path. DEIZZEN does not obtain or renew certificates.
+# Optional Nginx TLS front end. It owns nginx_port and proxies the relay path
+# plus /vless, /vmess and /trojan to the loopback inbounds.
 # nginx_enabled: false
+# nginx_port: 443
 # nginx_binary: /usr/sbin/nginx
 # nginx_config: /etc/nginx/nginx.conf
 # nginx_site_dir: /etc/nginx/sites-available

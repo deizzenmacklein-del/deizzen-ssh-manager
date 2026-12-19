@@ -368,3 +368,56 @@ def apply_certificate(
         warnings=tuple(dict.fromkeys(warnings)),
         backup=config_backup,
     )
+
+
+def ensure_self_signed(
+    config: Config, runner: CommandRunner, *, domain: str | None
+) -> CertificatePublication:
+    """Create a short-lived self-signed pair when ACME cannot be used yet.
+
+    The certificate is only a bootstrap: a public CA certificate replaces it by
+    the ordinary ``deizzen tls issue`` path. It is written into DEIZZEN's own
+    store with the same permissions as a published ACME pair, so the
+    unprivileged Xray service can read the key. An existing published pair is
+    never overwritten.
+    """
+    target_dir = config.paths.config_file.parent / "tls"
+    published_cert = target_dir / "fullchain.pem"
+    published_key = target_dir / "privkey.pem"
+    if published_cert.is_file() and published_key.is_file():
+        return CertificatePublication(published_cert, published_key, group=SERVICE_GROUP)
+
+    source_cert = target_dir / "selfsigned.pem"
+    source_key = target_dir / "selfsigned-key.pem"
+    target_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
+    subject = f"/CN={domain or 'deizzen-orbit'}"
+    sans = [f"DNS:{domain}"] if domain else []
+    command = [
+        "openssl",
+        "req",
+        "-x509",
+        "-nodes",
+        "-newkey",
+        "rsa:2048",
+        "-days",
+        "825",
+        "-subj",
+        subject,
+        "-keyout",
+        str(source_key),
+        "-out",
+        str(source_cert),
+        "-addext",
+        "subjectAltName=" + ",".join(sans) if sans else "subjectAltName=DNS:localhost",
+    ]
+    result = runner.run(
+        Command.of(*command, description="generate a bootstrap self-signed certificate")
+    )
+    result.raise_for_failure()
+    os.chmod(source_cert, 0o644)
+    os.chmod(source_key, 0o640)
+    publication = publish_certificate(config, source_cert, source_key)
+    with contextlib.suppress(OSError):
+        source_cert.unlink(missing_ok=True)
+        source_key.unlink(missing_ok=True)
+    return publication

@@ -51,6 +51,10 @@ ALLOWED_KEYS = frozenset(
         "ssh_ws_relay_port",
         "ssh_ws_bind",
         "ssh_ws_path",
+        "tunnel_only_accounts",
+        "tunnel_group",
+        "udpgw_port",
+        "acme_webroot",
         "dropbear_binary",
         "dropbear_keygen",
         "dropbear_port",
@@ -64,6 +68,7 @@ ALLOWED_KEYS = frozenset(
         "nginx_site_dir",
         "nginx_enabled_dir",
         "nginx_site_name",
+        "nginx_port",
         "nginx_tls_cert",
         "nginx_tls_key",
         "timezone",
@@ -94,6 +99,9 @@ ALLOWED_KEYS = frozenset(
         "xray_tls_cert",
         "xray_tls_key",
         "xray_ws_path",
+        "xray_vless_path",
+        "xray_vmess_path",
+        "xray_trojan_path",
         "xray_domain_strategy",
     }
 )
@@ -119,6 +127,17 @@ class Config:
     ssh_ws_relay_port: int | None = None
     ssh_ws_bind: str = "0.0.0.0"
     ssh_ws_path: str = "/"
+    #: Newly created SSH accounts join this group. The sshd drop-in for the
+    #: group disables the interactive shell while allowing TCP forwarding.
+    #: Existing accounts keep their current group, and the default is off so an
+    #: upgrade never changes a working login.
+    tunnel_only_accounts: bool = False
+    tunnel_group: str = "deizzen-tunnel"
+    #: Loopback UDP gateway port used by SSH clients for UDP forwarding.
+    udpgw_port: int = 7300
+    #: Webroot served by the relay for an HTTP-01 certificate challenge. It lets
+    #: Certbot renew while the relay owns port 80.
+    acme_webroot: Path = Path("/var/lib/deizzen/acme")
     #: A second SSH daemon with its own listener and ledger transport. It
     #: authenticates the same Linux accounts as OpenSSH; it is not the WebSocket
     #: relay. The managed unit is installed only by an explicit `dropbear
@@ -141,6 +160,7 @@ class Config:
     nginx_site_dir: Path = Path("/etc/nginx/sites-available")
     nginx_enabled_dir: Path = Path("/etc/nginx/sites-enabled")
     nginx_site_name: str = "deizzen-orbit.conf"
+    nginx_port: int = 443
     nginx_tls_cert: Path | None = None
     nginx_tls_key: Path | None = None
     timezone: str = DEFAULT_TIMEZONE
@@ -180,6 +200,10 @@ class Config:
     xray_tls_cert: Path | None = None
     xray_tls_key: Path | None = None
     xray_ws_path: str = "/orbit"
+    #: Per-protocol WebSocket paths used by the managed Nginx routes.
+    xray_vless_path: str = "/vless"
+    xray_vmess_path: str = "/vmess"
+    xray_trojan_path: str = "/trojan"
     #: Outbound address-family hint. ``UseIPv4`` keeps clients working on a host
     #: whose IPv6 route is unreachable, which is common on budget VPS hosts.
     xray_domain_strategy: str = "UseIPv4"
@@ -222,6 +246,29 @@ class Config:
             raise ConfigError("ssh_ws_path must start with '/' and contain no spaces, '?' or '#'")
         if len(self.ssh_ws_path) > 128:
             raise ConfigError("ssh_ws_path must be at most 128 characters")
+        if self.tunnel_group and (
+            not self.tunnel_group[0].isalpha()
+            or any(
+                char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+                for char in self.tunnel_group
+            )
+        ):
+            raise ConfigError("tunnel_group must be a valid Linux group name")
+        if not 1 <= self.udpgw_port <= 65535:
+            raise ConfigError("udpgw_port must be between 1 and 65535")
+        if not self.acme_webroot.is_absolute() or any(
+            char.isspace() for char in str(self.acme_webroot)
+        ):
+            raise ConfigError("acme_webroot must be an absolute path without whitespace")
+        if not 1 <= self.nginx_port <= 65535:
+            raise ConfigError("nginx_port must be between 1 and 65535")
+        for label, value in (
+            ("xray_vless_path", self.xray_vless_path),
+            ("xray_vmess_path", self.xray_vmess_path),
+            ("xray_trojan_path", self.xray_trojan_path),
+        ):
+            if not value.startswith("/") or any(char.isspace() or char in "?#" for char in value):
+                raise ConfigError(f"{label} must start with '/' and contain no spaces, '?' or '#'")
         if not 1 <= self.dropbear_port <= 65535:
             raise ConfigError("dropbear_port must be between 1 and 65535")
         try:
@@ -260,24 +307,21 @@ class Config:
         if any(char.isspace() for char in self.nginx_site_name):
             raise ConfigError("nginx_site_name must not contain spaces")
         if self.nginx_enabled:
-            if (
-                self.ssh_ws_port is None
-                or self.ssh_ws_relay_port is None
-                or self.ssh_ws_listener_port is None
-            ):
+            if self.ssh_ws_port is None or self.ssh_ws_listener_port is None:
                 raise ConfigError(
-                    "nginx_enabled requires ssh_ws_port, ssh_ws_relay_port and "
-                    "ssh_ws_listener_port: Nginx serves the public port and the relay "
-                    "forwards to a dedicated sshd listener"
+                    "nginx_enabled requires ssh_ws_port and ssh_ws_listener_port: Nginx "
+                    "serves a TLS entry point and the relay forwards to a dedicated sshd "
+                    "listener"
                 )
-            if self.ssh_ws_bind not in {"127.0.0.1", "::1"}:
-                raise ConfigError("when nginx_enabled is true, ssh_ws_bind must be loopback")
-            if self.ssh_ws_port == self.ssh_ws_relay_port:
-                raise ConfigError("nginx_enabled requires different public and relay ports")
-            if self.ssh_ws_port == 443 and self.nginx_tls_cert is None:
+            relay_port = self.ssh_ws_relay_port or self.ssh_ws_port
+            if self.nginx_port == relay_port:
                 raise ConfigError(
-                    "port 443 needs nginx_tls_cert and nginx_tls_key; use port 80 for "
-                    "plain HTTP or configure a certificate"
+                    "nginx_port and the relay port must differ; two listeners cannot share one port"
+                )
+            if self.nginx_tls_cert is None:
+                raise ConfigError(
+                    "nginx_enabled requires nginx_tls_cert and nginx_tls_key; issue or "
+                    "generate a certificate first"
                 )
         if self.sampling_interval_seconds not in SUPPORTED_INTERVALS:
             raise ConfigError(
@@ -354,6 +398,13 @@ class Config:
             ssh_ws_relay_port=_optional_port(raw.get("ssh_ws_relay_port"), "ssh_ws_relay_port"),
             ssh_ws_bind=_bind_address(raw.get("ssh_ws_bind")),
             ssh_ws_path=_relay_path(raw.get("ssh_ws_path")),
+            tunnel_only_accounts=_boolean(
+                raw.get("tunnel_only_accounts"), "tunnel_only_accounts", False
+            ),
+            tunnel_group=_tunnel_group(raw.get("tunnel_group")),
+            udpgw_port=_optional_port(raw.get("udpgw_port"), "udpgw_port") or 7300,
+            acme_webroot=_optional_path(raw.get("acme_webroot"), "acme_webroot")
+            or Path("/var/lib/deizzen/acme"),
             dropbear_binary=_optional_path(raw.get("dropbear_binary"), "dropbear_binary")
             or Path("/usr/sbin/dropbear"),
             dropbear_keygen=_optional_path(raw.get("dropbear_keygen"), "dropbear_keygen")
@@ -374,6 +425,7 @@ class Config:
             nginx_enabled_dir=_optional_path(raw.get("nginx_enabled_dir"), "nginx_enabled_dir")
             or Path("/etc/nginx/sites-enabled"),
             nginx_site_name=_nginx_site_name(raw.get("nginx_site_name")),
+            nginx_port=_optional_port(raw.get("nginx_port"), "nginx_port") or 443,
             nginx_tls_cert=_optional_path(raw.get("nginx_tls_cert"), "nginx_tls_cert"),
             nginx_tls_key=_optional_path(raw.get("nginx_tls_key"), "nginx_tls_key"),
             timezone=_timezone(raw.get("timezone")),
@@ -402,6 +454,16 @@ class Config:
             xray_tls_cert=_optional_path(raw.get("xray_tls_cert"), "xray_tls_cert"),
             xray_tls_key=_optional_path(raw.get("xray_tls_key"), "xray_tls_key"),
             xray_ws_path=_ws_path(raw.get("xray_ws_path")),
+            xray_vless_path=_ws_path(
+                raw.get("xray_vless_path", raw.get("xray_ws_path")), "xray_vless_path"
+            ),
+            xray_vmess_path=_ws_path(
+                raw.get("xray_vmess_path", raw.get("xray_ws_path")), "xray_vmess_path"
+            ),
+            xray_trojan_path=_ws_path(
+                raw.get("xray_trojan_path", raw.get("xray_ws_path")), "xray_trojan_path"
+            ),
+            xray_domain_strategy=str(raw.get("xray_domain_strategy") or "UseIPv4"),
             warnings=tuple(warnings),
         )
         if config.quota_warn_percent >= config.quota_alert_percent:
@@ -448,6 +510,10 @@ class Config:
             "ssh_ws_relay_port": self.ssh_ws_relay_port,
             "ssh_ws_bind": self.ssh_ws_bind,
             "ssh_ws_path": self.ssh_ws_path,
+            "tunnel_only_accounts": self.tunnel_only_accounts,
+            "tunnel_group": self.tunnel_group,
+            "udpgw_port": self.udpgw_port,
+            "acme_webroot": str(self.acme_webroot),
             "dropbear_binary": str(self.dropbear_binary),
             "dropbear_keygen": str(self.dropbear_keygen),
             "dropbear_port": self.dropbear_port,
@@ -461,6 +527,7 @@ class Config:
             "nginx_site_dir": str(self.nginx_site_dir),
             "nginx_enabled_dir": str(self.nginx_enabled_dir),
             "nginx_site_name": self.nginx_site_name,
+            "nginx_port": self.nginx_port,
             "nginx_tls_cert": str(self.nginx_tls_cert) if self.nginx_tls_cert else None,
             "nginx_tls_key": str(self.nginx_tls_key) if self.nginx_tls_key else None,
             "timezone": self.timezone,
@@ -490,6 +557,10 @@ class Config:
             "xray_tls_cert": str(self.xray_tls_cert) if self.xray_tls_cert else None,
             "xray_tls_key": str(self.xray_tls_key) if self.xray_tls_key else None,
             "xray_ws_path": self.xray_ws_path,
+            "xray_vless_path": self.xray_vless_path,
+            "xray_vmess_path": self.xray_vmess_path,
+            "xray_trojan_path": self.xray_trojan_path,
+            "xray_domain_strategy": self.xray_domain_strategy,
         }
 
 
@@ -686,11 +757,19 @@ def _inbound_tag(value: Any, default: str) -> str:
     return value
 
 
-def _ws_path(value: Any) -> str:
+def _tunnel_group(value: Any) -> str:
+    if value in (None, ""):
+        return "deizzen-tunnel"
+    if not isinstance(value, str) or len(value) > 32:
+        raise ConfigError("tunnel_group must be a short Linux group name")
+    return value
+
+
+def _ws_path(value: Any, key: str = "xray_ws_path") -> str:
     if value in (None, ""):
         return "/orbit"
     if not isinstance(value, str) or not value.startswith("/") or any(c.isspace() for c in value):
-        raise ConfigError("xray_ws_path must start with '/' and contain no spaces")
+        raise ConfigError(f"{key} must start with '/' and contain no spaces")
     return value
 
 

@@ -140,3 +140,19 @@ def test_receipt_contains_the_importable_configuration() -> None:
     assert "CLIENT CONFIGURATION (JSON)" in text
     assert '"protocol": "trojan"' in text
     assert "Trojan-Pass-1" in text
+
+
+def test_an_unresolved_domain_uses_the_ip_but_keeps_the_domain_as_sni() -> None:
+    protocol = Protocol.VLESS
+    document = build_client_config(
+        protocol,
+        credential(protocol),
+        inbound(protocol, network="ws", security="tls"),
+        "203.0.113.10",
+        "alice",
+        server_name="panel.test",
+    )
+    outbound = document["outbounds"][0]
+    assert outbound["settings"]["vnext"][0]["address"] == "203.0.113.10"
+    assert outbound["streamSettings"]["tlsSettings"]["serverName"] == "panel.test"
+    assert outbound["streamSettings"]["wsSettings"]["headers"]["Host"] == "panel.test"

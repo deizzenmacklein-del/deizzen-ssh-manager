@@ -42,6 +42,12 @@ from .errors import DeizzenError
 from .timeutil import format_timestamp, parse_timestamp, utcnow
 
 SESSION_TTL = timedelta(hours=8)
+#: A root terminal login is a high-value target for a remote brute-force bot.
+#: Five failed attempts in fifteen minutes lock that operating-system actor out
+#: for the rest of the window. The count is read from the audit trail, so it
+#: survives a reboot and a fresh process.
+LOGIN_MAX_FAILURES = 5
+LOGIN_LOCKOUT = timedelta(minutes=15)
 SCRYPT_N = 2**14
 SCRYPT_R = 8
 SCRYPT_P = 1
@@ -421,6 +427,7 @@ def login(context: object, username: str, password: str) -> Admin:  # noqa: F821
     context.migrate()
     repository, connection = _admins(context)
     try:
+        _enforce_login_cooldown(connection, context.actor, context.now)
         admin = repository.get(username)
         encoded = admin.password_hash if admin is not None else _DUMMY_HASH
         valid = verify_password(encoded, password)
@@ -451,6 +458,39 @@ def login(context: object, username: str, password: str) -> Admin:  # noqa: F821
         return admin
     finally:
         connection.close()
+
+
+def _enforce_login_cooldown(connection: sqlite3.Connection, actor: str, now: datetime) -> None:
+    """Refuse a login after repeated failures, using the persistent audit trail."""
+    window_start = format_timestamp(now - LOGIN_LOCKOUT)
+    try:
+        last_success = connection.execute(
+            "SELECT MAX(occurred_at) FROM audit_events "
+            "WHERE action = 'auth.login' AND outcome = 'success' AND actor = ?",
+            (actor,),
+        ).fetchone()
+        since = window_start
+        if last_success and last_success[0] and str(last_success[0]) > since:
+            since = str(last_success[0])
+        row = connection.execute(
+            "SELECT COUNT(*), MAX(occurred_at) FROM audit_events "
+            "WHERE action = 'auth.login' AND outcome = 'failed' "
+            "AND actor = ? AND occurred_at >= ?",
+            (actor, since),
+        ).fetchone()
+    except sqlite3.Error as exc:
+        raise AuthError(f"cannot read the login history: {exc}") from exc
+    failures = int(row[0] or 0) if row else 0
+    if failures < LOGIN_MAX_FAILURES:
+        return
+    locked_until = parse_timestamp(str(row[1])) if row and row[1] else None
+    if locked_until is not None:
+        locked_until = locked_until + LOGIN_LOCKOUT
+        if locked_until > now:
+            remaining = max(1, int((locked_until - now).total_seconds() // 60) + 1)
+            raise AuthError(
+                f"too many failed login attempts; try again in about {remaining} minute(s)"
+            )
 
 
 def logout(context: object) -> None:  # noqa: F821

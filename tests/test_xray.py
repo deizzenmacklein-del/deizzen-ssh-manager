@@ -208,12 +208,12 @@ def test_plain_vless_and_vmess_use_websocket_without_tls(
     xray.commit(xray.stage_setup(Protocol.VLESS))
     xray.commit(xray.stage_setup(Protocol.VMESS))
     document = json.loads(xray.config_file.read_text(encoding="utf-8"))
-    for tag in ("deizzen-vless", "deizzen-vmess"):
+    for tag, path in (("deizzen-vless", "/vless"), ("deizzen-vmess", "/vmess")):
         inbound = next(item for item in document["inbounds"] if item["tag"] == tag)
         assert inbound["streamSettings"] == {
             "network": "ws",
             "security": "none",
-            "wsSettings": {"path": "/orbit"},
+            "wsSettings": {"path": path},
         }
 
 
@@ -577,3 +577,32 @@ def test_setup_can_move_an_existing_inbound_but_refuses_a_duplicate_port(
     assert xray.inbound(Protocol.VLESS).port == 10009
     with pytest.raises(ValidationError, match="already used"):
         xray.stage_setup(Protocol.VLESS, port=10002)
+
+
+def test_api_stage_blocks_private_and_metadata_destinations(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, _runner, _config = engine
+    xray.commit(xray.stage_api())
+    document = json.loads(xray.config_file.read_text(encoding="utf-8"))
+    tags = {item["tag"] for item in document["outbounds"]}
+    assert {"direct", "blocked", "api"} <= tags
+    rules = document["routing"]["rules"]
+    blocked = next(rule for rule in rules if rule.get("outboundTag") == "blocked")
+    for network in (
+        "geoip:private",
+        "127.0.0.0/8",
+        "::1/128",
+        "169.254.0.0/16",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+    ):
+        assert network in blocked["ip"]
+    # 127.0.0.1:7300 is inside 127.0.0.0/8, so its exception must come first.
+    udp_index = next(
+        index
+        for index, rule in enumerate(rules)
+        if rule.get("outboundTag") == "direct" and rule.get("port") == "7300"
+    )
+    assert udp_index < rules.index(blocked)

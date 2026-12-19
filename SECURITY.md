@@ -362,3 +362,41 @@ advertised as fully verified:
     a second factor would be a new feature, not a completed one.
 12. **The audit log is not tamper-evident.** It is append-only by convention, not
     cryptographically chained.
+
+## Production integration follow-up (2026-12-19)
+
+* Xray routes `geoip:private`, loopback, link-local, RFC1918 and metadata
+  ranges to a blackhole outbound, so a proxy user cannot reach the Xray API,
+  a local database or a cloud metadata service. The only loopback exception is
+  the local UDP gateway port `7300`.
+* New accounts can join the tunnel-only group: `PermitTTY no`,
+  `AllowAgentForwarding no`, `X11Forwarding no` and `ForceCommand
+  /usr/sbin/nologin`. `ssh -N` still forwards; an interactive shell does not.
+* The relay never dials a client-supplied destination. `CONNECT host:GET` is
+  accepted for client compatibility but the target is ignored in favour of the
+  configured loopback listener. A per-source-address cap and the existing
+  handshake deadline limit slowloris and slot exhaustion.
+* The UDP gateway binds loopback only and has no public listener. Its systemd
+  unit uses `DynamicUser`, `NoNewPrivileges` and `ProtectSystem=strict`.
+* `deizzen login` now locks an operating-system actor out after five failures in
+  fifteen minutes, using the persistent audit trail (no new database table).
+* The welcome banner drop-in is `10-deizzen-welcome.conf`, so it sorts before
+  `zz-deizzen-tunnel.conf` and the `Match Group` block does not swallow the
+  global `Banner` directive.
+* fail2ban's SSH jail is installed when the package is present. DEIZZEN only
+  opens the public ports it owns in an already-active ufw/firewalld; it never
+  disables a firewall or changes the provider firewall.
+* The bootstrap self-signed key is stored with the same owner/group and 0640
+  permissions as a published ACME key; an existing published pair is never
+  overwritten.
+
+### SSH forwarding destinations
+
+The tunnel-only policy removes the interactive shell but does not filter the
+destination of an SSH forward. A customer can still ask sshd to forward a TCP
+port to an address reachable from the VPS, including a private address, because
+OpenSSH has no "allow public, deny private" `PermitOpen` form. The Xray proxy
+does block those ranges; SSH does not. If private-network isolation is required,
+add an egress firewall rule for the `deizzen-tunnel` accounts' uid range (or run
+them in a network namespace) before selling access. This is recorded as a
+limitation, not claimed as protection.

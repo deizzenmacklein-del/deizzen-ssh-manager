@@ -22,16 +22,20 @@ The setup is deliberately sequential and fail-soft:
 from __future__ import annotations
 
 import os
+import shutil
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import auth, commands, installer, ssh_manager
+from . import auth, commands, firewall, installer, netcheck, ssh_manager, tunnel, udpgw
 from .auth import Permission
-from .certificates import publish_certificate, validate_pair
+from .certificates import ensure_self_signed, publish_certificate, validate_pair
 from .config import Config
+from .config_writer import write_setting
 from .errors import DeizzenError, ValidationError
 from .integration import discover_certificates
 from .models import Protocol
+from .run import Command
+from .system_monitor import primary_ip, primary_ipv6
 from .xray_install import unit_path
 
 
@@ -48,6 +52,9 @@ class SetupOptions:
     acme_email: str | None = None
     acme_webroot: Path | None = None
     acme_standalone: bool = False
+    #: The complete tunnel stack (`setup --all` / the one-command installer):
+    #: Nginx, the UDP gateway, fail2ban, the tunnel policy and firewall ports.
+    full: bool = False
 
     def __post_init__(self) -> None:
         if (self.certificate is None) != (self.key is None):
@@ -210,6 +217,11 @@ def _ensure_component_settings(context: commands.AppContext, collector: _Collect
                 xray_vless_port=int(vless) if vless is not None else current.xray_vless_port,
                 xray_vmess_port=int(vmess) if vmess is not None else current.xray_vmess_port,
                 xray_api=str(api) if api is not None else current.xray_api,
+                nginx_port=(
+                    int(assignments["nginx_port"])
+                    if assignments.get("nginx_port") is not None
+                    else current.nginx_port
+                ),
             )
             collector.add(
                 "Configuration ports",
@@ -321,6 +333,7 @@ def _configure_tls(
         option = discovered[0]
         collector.add("TLS certificate", "OK", f"found {option.source} at {option.cert}")
         return _publish_and_configure(context, collector, option.cert, option.key)
+    automatic = False
     if options.acme_email:
         try:
             commands.tls_issue(
@@ -330,9 +343,55 @@ def _configure_tls(
                 services="both",
                 standalone=options.acme_standalone,
             )
+            automatic = True
         except (DeizzenError, OSError) as exc:
             collector.add("TLS certificate", "FAIL", f"ACME issuance failed: {exc}")
-            return False
+    else:
+        # Try a public certificate only when the name already resolves here and
+        # port 80 can actually answer the HTTP-01 challenge. Otherwise issue a
+        # bootstrap self-signed pair so TLS and the Xray protocols work at once.
+        domain = context.config.primary_domain
+        addresses = [
+            value
+            for value in (
+                primary_ip(context.runner).value,
+                primary_ipv6(context.runner).value,
+            )
+            if value
+        ]
+        resolves = bool(domain and addresses and netcheck.check_domain(domain, addresses).ok)
+        certbot = shutil.which("certbot") is not None
+        if resolves and certbot:
+            relay_on_80 = context.config.ssh_ws_port == 80
+            occupied = netcheck.check_ports([80])[0].in_use
+            if relay_on_80:
+                webroot = context.config.acme_webroot
+                for directory in (
+                    webroot,
+                    webroot / ".well-known",
+                    webroot / ".well-known" / "acme-challenge",
+                ):
+                    directory.mkdir(parents=True, exist_ok=True)
+                    os.chmod(directory, 0o755)
+                try:
+                    commands.tls_issue(
+                        context, email="", webroot=webroot, services="both", standalone=False
+                    )
+                    automatic = True
+                except (DeizzenError, OSError) as exc:
+                    collector.warnings.append(f"automatic ACME issuance failed: {exc}")
+            elif not occupied:
+                try:
+                    commands.tls_issue(context, email="", services="both", standalone=True)
+                    automatic = True
+                except (DeizzenError, OSError) as exc:
+                    collector.warnings.append(f"automatic ACME issuance failed: {exc}")
+        elif domain:
+            collector.warnings.append(
+                f"{domain} does not resolve to this host yet or certbot is unavailable; "
+                "using a self-signed bootstrap certificate"
+            )
+    if automatic:
         config = _reload_config(context)
         source_cert = config.xray_tls_cert or config.nginx_tls_cert
         source_key = config.xray_tls_key or config.nginx_tls_key
@@ -341,12 +400,20 @@ def _configure_tls(
             return False
         collector.add("TLS certificate", "OK", f"issued for {config.primary_domain}")
         return _publish_and_configure(context, collector, source_cert, source_key)
-    collector.add(
-        "TLS certificate",
-        "SKIP",
-        "no certificate supplied, discovered or requested; Trojan will be skipped",
-    )
-    return False
+    try:
+        publication = ensure_self_signed(
+            context.config, context.runner, domain=context.config.primary_domain
+        )
+        collector.warnings.extend(publication.warnings)
+        collector.add(
+            "TLS certificate",
+            "OK",
+            f"self-signed bootstrap pair at {publication.cert}; replace with 'deizzen tls issue'",
+        )
+        return _publish_and_configure(context, collector, publication.cert, publication.key)
+    except (DeizzenError, OSError) as exc:
+        collector.add("TLS certificate", "FAIL", f"cannot create a certificate pair: {exc}")
+        return False
 
 
 def _install_xray_engine(
@@ -461,6 +528,143 @@ def _install_dropbear(
     )
 
 
+def _install_nginx(
+    context: commands.AppContext, options: SetupOptions, collector: _Collector
+) -> None:
+    """Enable the managed reverse proxy once a certificate exists."""
+    if not options.full:
+        return
+    config = _reload_config(context)
+    if not config.primary_domain:
+        collector.add("Nginx TLS front end", "SKIP", "no primary domain is configured")
+        return
+    if not config.nginx_tls_cert or not config.nginx_tls_key:
+        collector.add("Nginx TLS front end", "SKIP", "no certificate is configured")
+        return
+    if not config.nginx_binary.is_file():
+        collector.add(
+            "Nginx TLS front end",
+            "FAIL",
+            f"{config.nginx_binary} is missing; install the nginx package",
+        )
+        return
+    try:
+        if not config.nginx_enabled:
+            if context.dry_run:
+                collector.add("Nginx TLS front end", "OK", "would enable the managed site")
+                return
+            write_setting(context.config, "nginx_enabled", True)
+            _reload_config(context)
+        if context.dry_run:
+            collector.add("Nginx TLS front end", "OK", "would validate and reload Nginx")
+            return
+        commands.nginx_apply(context)
+        context.runner.run(
+            Command.of(
+                "systemctl", "enable", "--now", "nginx", description="enable and start Nginx"
+            )
+        )
+        status = commands.nginx_manager(context).status()
+        if not status.active:
+            raise ValidationError(
+                f"Nginx did not become active ({status.state_label}); the site is written but "
+                "the service is not serving it"
+            )
+        collector.add(
+            "Nginx TLS front end",
+            "OK",
+            f"port {context.config.nginx_port} serves the relay and Xray WebSocket routes",
+        )
+    except (DeizzenError, OSError) as exc:
+        collector.add("Nginx TLS front end", "FAIL", str(exc))
+
+
+def _install_udpgw(context: commands.AppContext, collector: _Collector) -> None:
+    if context.dry_run:
+        collector.add("UDP gateway", "OK", "would install the loopback UDP gateway")
+        return
+    collector.run(
+        "UDP gateway",
+        lambda: udpgw.UdpgwManager(
+            context.config, context.runner, context.config.paths.systemd_dir
+        ).install(),
+        f"127.0.0.1:{context.config.udpgw_port}",
+    )
+
+
+def _install_fail2ban(context: commands.AppContext, collector: _Collector) -> None:
+    binary = shutil.which("fail2ban-client")
+    if binary is None:
+        collector.add("fail2ban sshd jail", "SKIP", "fail2ban-client is not installed")
+        return
+    port, _source = commands.resolved_ssh_port(context)
+    directory = Path("/etc/fail2ban/jail.d")
+    target = directory / "deizzen-sshd.local"
+    text = "\n".join(
+        [
+            "# Managed by DEIZZEN ORBIT.",
+            "[sshd]",
+            "enabled = true",
+            f"port = {port or 22}",
+            "backend = systemd",
+            "",
+        ]
+    )
+    if context.dry_run:
+        collector.add("fail2ban sshd jail", "OK", f"would write {target}")
+        return
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        os.chmod(target, 0o644)
+        result = context.runner.run(
+            Command.of("fail2ban-client", "-t", description="validate the fail2ban jail")
+        )
+        if not result.ok:
+            raise ValidationError(f"fail2ban rejected the jail: {result.output()}")
+        context.runner.run(
+            Command.of("systemctl", "enable", "--now", "fail2ban", description="enable fail2ban")
+        )
+        context.runner.run(
+            Command.of("systemctl", "restart", "fail2ban", description="reload fail2ban")
+        )
+        collector.add("fail2ban sshd jail", "OK", f"enabled for SSH port {port or 22}")
+    except (DeizzenError, OSError) as exc:
+        collector.add("fail2ban sshd jail", "FAIL", str(exc))
+
+
+def _apply_tunnel_policy(context: commands.AppContext, collector: _Collector) -> None:
+    if not context.config.tunnel_only_accounts:
+        collector.add("Tunnel-only SSH policy", "SKIP", "disabled in configuration")
+        return
+    try:
+        policy = tunnel.TunnelPolicy.from_config(context.config)
+        detail = tunnel.apply(policy, context.runner, dry_run=context.dry_run)
+        collector.add("Tunnel-only SSH policy", "OK", detail)
+    except (DeizzenError, OSError) as exc:
+        collector.add("Tunnel-only SSH policy", "FAIL", str(exc))
+
+
+def _open_firewall(context: commands.AppContext, collector: _Collector) -> None:
+    port, _source = commands.resolved_ssh_port(context)
+    config = context.config
+    ports = [
+        port or 22,
+        config.ssh_ws_port or 0,
+        config.nginx_port,
+        config.xray_vless_port,
+        config.xray_vmess_port,
+        config.xray_trojan_port,
+        config.dropbear_port,
+    ]
+    try:
+        report = firewall.open_ports(context.runner, ports, dry_run=context.dry_run)
+    except (DeizzenError, OSError) as exc:
+        collector.add("Firewall", "FAIL", str(exc))
+        return
+    collector.add("Firewall", "OK" if report.active else "SKIP", report.render())
+
+
 def run_setup(
     context: commands.AppContext,
     options: SetupOptions,
@@ -489,10 +693,22 @@ def run_setup(
             "no primary domain is configured; receipts and payloads cannot use a host name"
         )
     engine_ready = _install_xray_engine(context, options, collector)
-    if engine_ready or options.certificate is not None or options.acme_email:
-        _configure_tls(context, options, collector)
-    xray_ready = engine_ready and _install_inbounds(context, options, collector)
     _install_relay(context, options, collector)
+    tls_ready = False
+    if engine_ready or options.certificate is not None or options.acme_email:
+        tls_ready = _configure_tls(context, options, collector)
+    if tls_ready:
+        _reload_config(context)
+    xray_ready = engine_ready and _install_inbounds(context, options, collector)
+    _install_nginx(context, options, collector)
+    if options.full:
+        # These belong to the complete tunnel stack. A narrow repair run such as
+        # `setup --xray` or `setup --schedule` must not install unrelated
+        # listeners or firewall rules behind the operator's back.
+        _install_udpgw(context, collector)
+        _install_fail2ban(context, collector)
+        _apply_tunnel_policy(context, collector)
+        _open_firewall(context, collector)
     _install_dropbear(context, options, collector)
     _install_schedule(context, options, collector)
     if xray_ready and not context.dry_run:

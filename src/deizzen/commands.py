@@ -93,6 +93,7 @@ from .system_monitor import (
     collect_snapshot,
     external_interfaces,
     primary_ip,
+    primary_ipv6,
 )
 from .timeutil import format_local, human_duration, parse_timestamp, utcnow
 from .traffic import TrafficSummary, record_sample
@@ -586,10 +587,34 @@ def _health_detail(report: str) -> str:
 # --------------------------------------------------------------------------- #
 
 
+def _domain_matches_host(context: AppContext, address: str | None) -> bool:
+    """Whether the configured name currently points at this host.
+
+    A receipt must never hand a customer a host name that resolves elsewhere.
+    When the domain is unresolved or mismatched the public address is used
+    instead; the configured domain is still shown, with the mismatch visible.
+    """
+    domain = context.config.receipt_host
+    if not domain:
+        return False
+    expected = [value for value in (address, primary_ipv6(context.runner).value) if value]
+    if not expected:
+        return False
+    reading = check_domain(domain, expected)
+    if not reading.ok:
+        log.warning(
+            "receipt domain does not resolve to this host",
+            extra={"context": {"domain": domain, "detail": reading.summary()}},
+        )
+    return reading.ok
+
+
 def receipt_context(context: AppContext) -> ReceiptContext:
     port, source = resolved_ssh_port(context)
     address = primary_ip(context.runner)
     relay = protocols.probe_service(protocols.SSH_WS, context.probe())
+    domain_ok = _domain_matches_host(context, address.value)
+    payload_host = context.config.effective_payload_host if domain_ok else address.value
     dropbear_status: dropbear.DropbearStatus | None = None
     if dropbear.unit_installed(context.config):
         dropbear_status = dropbear.DropbearManager(context.config, context.runner).status()
@@ -598,7 +623,10 @@ def receipt_context(context: AppContext) -> ReceiptContext:
         ip_address=address.value,
         ssh_port=port,
         ssh_ws_port=context.config.ssh_ws_port,
-        payload_host=context.config.effective_payload_host,
+        payload_host=payload_host,
+        host_usable=domain_ok,
+        tls_port=context.config.nginx_port if context.config.nginx_enabled else None,
+        udpgw_port=context.config.udpgw_port,
         ssh_ws_path=context.config.ssh_ws_path,
         # Only sshd_config is a detection; a port set in deizzen.yaml needs no label.
         ssh_port_source="" if context.config.ssh_port is not None else source,
@@ -700,8 +728,8 @@ def create_proxy_account(
     context: AppContext,
     protocol: Protocol,
     username: str,
-    password: str | None,
-    expiry: str,
+    password: str | None = None,
+    expiry: str = "never",
     quota: str = "unlimited",
     notes: str = "",
 ) -> str:
@@ -837,16 +865,21 @@ def export_proxy_config(
     account = service.get_account(username, protocol)
     credential = service.credential(account)
     inbound = context.engine().inbound(protocol)
-    host = context.config.receipt_host
+    receipt = receipt_context(context)
+    host = receipt.quick_host
     if not host:
         raise ValidationError(
-            "no primary domain is configured; set one with 'deizzen domain set <domain>' "
-            "before exporting a client configuration"
+            "no primary domain or public address is available; set a domain with "
+            "'deizzen domain set <domain>' before exporting a client configuration"
         )
-    text = render_client_config(protocol, credential, inbound, host, account.username, socks_port)
+    server_name = receipt.host or host
+    text = render_client_config(
+        protocol, credential, inbound, host, account.username, socks_port, server_name
+    )
     header = [
         f"{protocol.label} CLIENT CONFIGURATION - {account.username.upper()}",
         f"Server: {host}",
+        *([f"SNI: {server_name}"] if inbound.security == "tls" else []),
         f"Port: {inbound.port}",
         f"Transport: {inbound.network}",
         f"Security: {inbound.security}",

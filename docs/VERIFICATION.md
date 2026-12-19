@@ -1477,3 +1477,54 @@ bash -n scripts/install.sh           # clean
   uses the relay's real listener but not a third-party application.
 * No public CA issuance, no external firewall/NAT change, and no production VPS
   access.
+
+
+## Production integration follow-up (2026-12-19)
+
+This run was executed on the Amazon Linux 2023 development host with Python
+3.10.17 and 3.12.16. No booted Ubuntu host, public ACME issuer, Android client
+or production VPS was available, so the claims below are limited to what the
+commands actually showed.
+
+### Commands
+
+```bash
+.venv310/bin/python -m pytest -o addopts='' -q
+# 1087 passed, 8 skipped (tests/test_nginx.py: /usr/sbin/nginx is absent here)
+
+.venv/bin/python -m pytest -o addopts='' -q
+# 1087 passed, 8 skipped
+
+.venv310/bin/ruff check src tests scripts
+.venv310/bin/ruff format --check src tests scripts
+.venv310/bin/mypy
+# clean on both interpreters
+
+bash -n scripts/install.sh
+# clean
+```
+
+### What the new tests prove
+
+| Area | Test evidence |
+| --- | --- |
+| One-question installer | `tests/test_installer_shell.py`: exactly one `read -r -p`, the domain prompt; no `[Y/n]`; all runtime packages and `--all` are present |
+| Port choice and config merge | `tests/test_installer.py`: busy 80 -> 8080, busy 8443 -> 9443, Nginx on 443, an upgrade backfills missing keys, a supplied new domain is written |
+| Relay compatibility | `tests/test_relay.py`: POST/HEAD, no `Sec-WebSocket-Key`, raw `SSH-` after 101, `CONNECT host:GET`, two-stage CONNECT + GET (headers never reach sshd), per-IP 429 |
+| Xray SSRF rules | `tests/test_xray.py`: freedom + blocked + api outbounds; private ranges blackholed; UDP gateway exception |
+| Tunnel-only accounts | `tests/test_tunnel.py`: `Match Group`, `PermitTTY no`, `ForceCommand nologin`, validate-and-restore |
+| UDP gateway | `tests/test_udpgw.py`: IPv4/IPv6 framing, keepalive, live UDP echo through the gateway |
+| Theme | `tests/test_theme.py`: truecolor values, 256-colour fallback, rounded frames, solid bars at 0/50/100% |
+| Bootstrap TLS | `tests/test_certificates_bootstrap.py`: real OpenSSL self-signed pair at 0644/0640, existing pair untouched |
+| Login brute force | `tests/test_auth.py`: five failures lock the actor out of the next attempt |
+
+### Still unverified
+
+* A clean booted Ubuntu 22.04/24.04 run of the new `install.sh` (one question,
+  packages, Nginx, UDP gateway, tunnel drop-in, fail2ban, firewall).
+* A public-CA certificate issuance/renewal through the relay webroot.
+* A third-party HTTP Custom/HTTP Injector/Android client; the relay was driven
+  with a real OpenSSH server and raw/framed payloads, not the app.
+* A real `ssh -N` login to a tunnel-only account and a real UDP client through
+  the gateway.
+* A production VPS. Nothing was pushed, merged or deployed by this run.

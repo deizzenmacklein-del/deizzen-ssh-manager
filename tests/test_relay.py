@@ -111,7 +111,7 @@ def test_parse_request_accepts_a_websocket_upgrade() -> None:
         (lambda text: text.replace("/orbit", "/other"), "only serves"),
         (lambda text: text.replace("Upgrade: websocket", "Upgrade: h2c"), "websocket"),
         (lambda text: text.replace("Sec-WebSocket-Version: 13", "Sec-WebSocket-Version: 12"), "13"),
-        (lambda text: text.replace("Host: panel.example.com\r\n", ""), "Host"),
+        (lambda text: text.replace("Connection: Upgrade", "Connection: close"), "Connection"),
     ],
 )
 def test_parse_request_refuses_anything_that_is_not_the_configured_upgrade(
@@ -239,6 +239,7 @@ async def relay_server(settings: relay.RelaySettings) -> AsyncIterator[None]:
         writer.close()
         with contextlib.suppress(Exception):
             await writer.wait_closed()
+        await asyncio.sleep(0.05)
         break
     try:
         yield
@@ -592,7 +593,7 @@ async def _connect_tunnel_reaches_the_configured_target() -> None:
     received: list[bytes] = []
 
     async def echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        data = await reader.read(1024)
+        data = await reader.readuntil(b"\n")
         received.append(data)
         writer.write(b"ssh:" + data)
         await writer.drain()
@@ -629,8 +630,169 @@ async def _connect_tunnel_reaches_the_configured_target() -> None:
 
 
 def test_connect_rejects_a_target_without_a_port() -> None:
-    with pytest.raises(relay.ProtocolError, match="host:port"):
+    with pytest.raises(relay.ProtocolError, match="host or address"):
         relay._parse_request(
             b"CONNECT panel.example.com HTTP/1.1\r\nHost: panel.example.com\r\n\r\n",
             "/orbit",
         )
+
+
+def test_connect_accepts_a_non_numeric_get_target() -> None:
+    asyncio.run(_connect_accepts_a_non_numeric_get_target())
+
+
+async def _connect_accepts_a_non_numeric_get_target() -> None:
+    target_port = free_port()
+    relay_port = free_port()
+    received: list[bytes] = []
+
+    async def echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        received.append(await reader.readuntil(b"\n"))
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+
+    target = await asyncio.start_server(echo, "127.0.0.1", target_port)
+    settings = relay.RelaySettings(
+        bind="127.0.0.1",
+        port=relay_port,
+        path="/orbit",
+        target_host="127.0.0.1",
+        target_port=target_port,
+        idle_timeout=5,
+    )
+    async with relay_server(settings):
+        reader, writer = await asyncio.open_connection("127.0.0.1", relay_port)
+        writer.write(b"CONNECT panel.example.com:GET HTTP/1.1\r\nHost:panel.example.com:80\r\n\r\n")
+        await writer.drain()
+        response = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5)
+        assert response.startswith(b"HTTP/1.1 200 Connection Established")
+        writer.write(b"SSH-2.0-orbit\r\n")
+        await writer.drain()
+        for _ in range(100):
+            if received:
+                break
+            await asyncio.sleep(0.01)
+        assert received == [b"SSH-2.0-orbit\r\n"]
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+    target.close()
+    await target.wait_closed()
+
+
+def test_a_two_stage_connect_and_get_upgrade_never_reaches_sshd_as_headers() -> None:
+    asyncio.run(_a_two_stage_connect_and_get_upgrade_never_reaches_sshd_as_headers())
+
+
+async def _a_two_stage_connect_and_get_upgrade_never_reaches_sshd_as_headers() -> None:
+    target_port = free_port()
+    relay_port = free_port()
+    received: list[bytes] = []
+
+    async def echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        received.append(await reader.readuntil(b"\n"))
+        writer.write(b"ssh:" + received[-1])
+        await writer.drain()
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+
+    target = await asyncio.start_server(echo, "127.0.0.1", target_port)
+    settings = relay.RelaySettings(
+        bind="127.0.0.1",
+        port=relay_port,
+        path="/orbit",
+        target_host="127.0.0.1",
+        target_port=target_port,
+        idle_timeout=5,
+    )
+    async with relay_server(settings):
+        reader, writer = await asyncio.open_connection("127.0.0.1", relay_port)
+        writer.write(
+            b"CONNECT panel.example.com:GET HTTP/1.1\r\nHost:panel.example.com:80\r\n\r\n"
+            b"GET /orbit HTTP/1.1\r\nHost: panel.example.com\r\n"
+            b"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+        )
+        await writer.drain()
+        response = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5)
+        assert response.startswith(b"HTTP/1.1 200 Connection Established")
+        upgrade = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5)
+        assert upgrade.startswith(b"HTTP/1.1 101 Switching Protocols")
+        writer.write(b"SSH-2.0-orbit\r\n")
+        await writer.drain()
+        assert await asyncio.wait_for(reader.readexactly(19), timeout=5) == b"ssh:SSH-2.0-orbit\r\n"
+        assert received == [b"SSH-2.0-orbit\r\n"], "HTTP headers must never reach sshd"
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+    target.close()
+    await target.wait_closed()
+
+
+def test_a_per_address_connection_cap_refuses_the_second_client() -> None:
+    asyncio.run(_a_per_address_connection_cap_refuses_the_second_client())
+
+
+async def _a_per_address_connection_cap_refuses_the_second_client() -> None:
+    target_port = free_port()
+    relay_port = free_port()
+
+    async def sink(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.read(1024)
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+
+    target = await asyncio.start_server(sink, "127.0.0.1", target_port)
+    settings = relay.RelaySettings(
+        bind="127.0.0.1",
+        port=relay_port,
+        path="/orbit",
+        target_host="127.0.0.1",
+        target_port=target_port,
+        max_per_ip=1,
+        idle_timeout=5,
+    )
+    async with relay_server(settings):
+        first_reader, first_writer = await asyncio.open_connection("127.0.0.1", relay_port)
+        first_writer.write(b"CONNECT panel.example.com:GET HTTP/1.1\r\nHost:x\r\n\r\n")
+        await first_writer.drain()
+        assert (await asyncio.wait_for(first_reader.readuntil(b"\r\n\r\n"), timeout=5)).startswith(
+            b"HTTP/1.1 200"
+        )
+        second_reader, second_writer = await asyncio.open_connection("127.0.0.1", relay_port)
+        second_writer.write(b"CONNECT panel.example.com:GET HTTP/1.1\r\nHost:x\r\n\r\n")
+        await second_writer.drain()
+        response = await asyncio.wait_for(second_reader.readuntil(b"\r\n\r\n"), timeout=5)
+        assert response.startswith(b"HTTP/1.1 429")
+        second_writer.close()
+        first_writer.close()
+        with contextlib.suppress(Exception):
+            await second_writer.wait_closed()
+            await first_writer.wait_closed()
+    target.close()
+    await target.wait_closed()
+
+
+def test_acme_challenge_is_served_and_path_traversal_is_refused(tmp_path: Path) -> None:
+    webroot = tmp_path / "acme"
+    webroot.mkdir()
+    (webroot / "token-123").write_text("challenge", encoding="utf-8")
+    settings = relay.RelaySettings(
+        bind="127.0.0.1",
+        port=8080,
+        path="/orbit",
+        target_host="127.0.0.1",
+        target_port=10022,
+        acme_webroot=webroot,
+    )
+    response = relay._acme_response(
+        b"GET /.well-known/acme-challenge/token-123 HTTP/1.1\r\nHost: x\r\n\r\n", settings
+    )
+    assert response is not None and response.startswith(b"HTTP/1.1 200 OK")
+    assert response.endswith(b"challenge")
+    response = relay._acme_response(
+        b"GET /.well-known/acme-challenge/../etc/passwd HTTP/1.1\r\nHost: x\r\n\r\n", settings
+    )
+    assert response is not None and response.startswith(b"HTTP/1.1 404")

@@ -8,6 +8,17 @@ claim that the exact steps were executed on the owner's production VPS.
 The safe rule is simple: **inspect first, change one integration at a time, and
 never bind a port that another service owns.**
 
+> **2026-12-19 update.** The one-command installer now chooses the free ports
+> below from the real listeners and installs the complete stack. On a host where
+> OpenLiteSpeed owns 80/443, the relay falls back to a free port (8080, 2082,
+> 8880, 8081), Nginx to 8446-8448/9443, and Xray to 8443-8445 or the next free
+> range. The relay always forwards only to the configured loopback sshd
+> listener. Nginx serves `/` and `/orbit` to the relay and `/vless`, `/vmess`,
+> `/trojan` to the proxy inbounds. `deizzen-udpgw.service` stays on
+> `127.0.0.1:7300`. Nothing here authorises disabling OpenLiteSpeed, CyberPanel
+> or X-UI; when the preferred public ports are taken, use the printed fallback
+> ports or add a deliberate reverse-proxy route in the existing panel.
+
 ## 1. Inspect the host (read-only)
 
 ```bash

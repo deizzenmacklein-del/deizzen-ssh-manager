@@ -7,47 +7,49 @@ than half-supported.
 ## One command
 
 ```bash
-sudo ./scripts/install.sh --domain panel.example.com
+sudo ./scripts/install.sh --domain <your-domain>
 ```
 
 The installer asks for the domain when it was not supplied, checks the host,
-installs the distribution packages it needs, builds the virtual environment,
-writes the configuration and database, verifies the tree and then calls
-`deizzen setup` for the components you chose. It finishes by printing the
-dashboard.
+installs the distribution packages, builds the virtual environment, writes the
+configuration and database, verifies the tree and then runs
+`deizzen setup --all`. It finishes by printing the dashboard.
 
-The interactive prompts default to the complete working console:
+The one-command install includes:
 
-| Prompt | Default | What it installs |
-| --- | --- | --- |
-| managed Xray engine | yes | pinned `deizzen-xray` unit, loopback stats API and VLESS/VMess/Trojan inbounds |
-| SSH-WebSocket relay | yes | dedicated `127.0.0.1:10022` sshd listener and the public relay |
-| Dropbear | yes | `dropbear-bin`, a managed second daemon on a free port (default 2222), its own host key and `dropbear` ledger transport |
-| automatic timers | yes | collector, expiry and health systemd timers |
+| Component | What it installs |
+| --- | --- |
+| managed Xray engine | pinned `deizzen-xray` unit, loopback stats API and VLESS/VMess/Trojan WebSocket inbounds |
+| SSH-WebSocket relay | dedicated `127.0.0.1:10022` sshd listener and the public relay (port 80 when free) |
+| UDP gateway | `deizzen-udpgw.service` on `127.0.0.1:7300`, BadVPN framing |
+| Nginx/TLS | managed site on `nginx_port` (443 when free), self-signed bootstrap pair until a public CA is possible |
+| Dropbear | `dropbear-bin`, a managed second daemon on a free port (default 2222), its own host key and `dropbear` ledger transport |
+| automatic timers | collector, expiry and health systemd timers |
+| host protection | fail2ban SSH jail, tunnel-only account group drop-in, firewall ports opened when ufw/firewalld is active |
 
 Non-interactive examples:
 
 ```bash
 # Accept the default component set. --yes is explicit authorisation.
-sudo ./scripts/install.sh --domain panel.example.com --yes
+sudo ./scripts/install.sh --domain <your-domain> --yes
 
 # Core console only; install components later with 'deizzen setup'.
-sudo ./scripts/install.sh --domain panel.example.com --no-components --yes
+sudo ./scripts/install.sh --domain <your-domain> --no-components --yes
 
 # Fresh host with no web server: issue a certificate first, with Certbot
 # binding port 80. The relay automatically moves to 8080 so renewal keeps
 # port 80 free.
-sudo ./scripts/install.sh --domain panel.example.com \
+sudo ./scripts/install.sh --domain <your-domain> \
   --acme-email admin@example.com --yes
 
 # An existing web server keeps port 80; use its webroot.
-sudo ./scripts/install.sh --domain panel.example.com \
+sudo ./scripts/install.sh --domain <your-domain> \
   --acme-email admin@example.com --acme-webroot /var/www/html --yes
 
 # Deploy a certificate your panel/ACME client already maintains.
-sudo ./scripts/install.sh --domain panel.example.com \
-  --tls-cert /etc/letsencrypt/live/panel.example.com/fullchain.pem \
-  --tls-key /etc/letsencrypt/live/panel.example.com/privkey.pem --yes
+sudo ./scripts/install.sh --domain <your-domain> \
+  --tls-cert /etc/letsencrypt/live/<your-domain>/fullchain.pem \
+  --tls-key /etc/letsencrypt/live/<your-domain>/privkey.pem --yes
 ```
 
 `--help` lists the component, port, TLS and upgrade flags. `--yes` never skips a
@@ -76,9 +78,9 @@ The installer prints one `PASS`/`WARN`/`FAIL` row per check:
 The preflight itself uses only the distribution Python and the standard library,
 so it works before `python3-venv` or PyYAML exists. `--install-packages` is the
 default and installs `python3-venv`, `python3-pip`, `sqlite3`, `iproute2`,
-`passwd`, `openssh-server`, `ca-certificates` and `tzdata`; `certbot` is added
-only when `--acme-email` is used. Pass `--no-install-packages` to fail instead
-of changing the package set.
+`passwd`, `openssh-server`, `ca-certificates`, `tzdata`, `nginx`, `fail2ban`,
+`certbot`, `openssl` and `dropbear-bin`. Pass `--no-install-packages` to fail
+instead of changing the package set.
 
 ## Ports
 
@@ -92,9 +94,11 @@ ignored.
 | --- | --- | --- |
 | SSH-WS public | 80 | 8080, 2082, 8880, 8081 (80 is skipped for a standalone ACME setup) |
 | SSH-WS sshd listener | 10022 (loopback only) | 10023, 10024, 10025 |
-| Trojan / VLESS / VMess | 8443 / 8444 / 8445 | next free in 8446-8448, 8843-8845, 9443-9445 |
+| Nginx TLS | 443 | 8446, 8447, 8448, 9443 |
+| Trojan / VLESS / VMess | 8443 / 8444 / 8445 | 9443/9444/9445 then 10443/10444/10445 |
 | Xray API | 10085 (loopback only) | 10086-10095 |
 | Dropbear | 2222 | 2223, 2022, 4022, 22222 |
+| UDP gateway | 7300 (loopback only) | fixed |
 
 The three proxy inbounds never share one socket. Ports on an existing
 OpenLiteSpeed, CyberPanel, X-UI or other service are never taken; use a free
@@ -117,7 +121,8 @@ provider firewall/NAT is outside DEIZZEN and is never changed automatically.
 The completion report prints the effective domain, the chosen ports and the DNS
 reading. DNS is read-only: a missing or mismatched record is a warning, not a
 failed install, because DNS is often configured after the package. The domain is
-saved once and reused by every receipt and payload; an upgrade keeps it.
+saved once and reused by every receipt and payload; an upgrade keeps it unless
+a new `--domain` is supplied explicitly.
 
 When an upgrade supplies a different domain, the installer prints both names and
 asks whether to replace the existing one. Keeping it is the default; the supplied
