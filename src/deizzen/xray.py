@@ -985,6 +985,38 @@ class XrayEngine:
         raw["streamSettings"] = stream
         raw["listen"] = "127.0.0.1"
 
+    def _ensure_api_routing(self, document: dict[str, Any], tag: str) -> None:
+        """Route the API inbound to Xray's built-in API outbound.
+
+        Xray builds the outbound named after the API tag, but it still needs a
+        routing rule. Without that rule the gRPC traffic falls through to the
+        freedom outbound and dials the API port in a loop, so ``xray api``
+        reports that the API is not reachable even while Xray runs.
+        """
+        routing = document.get("routing")
+        if routing is None:
+            routing = {}
+            document["routing"] = routing
+        if not isinstance(routing, dict):
+            raise BackendError("the Xray 'routing' setting must be an object")
+        rules = routing.get("rules")
+        if rules is None:
+            rules = []
+            routing["rules"] = rules
+        if not isinstance(rules, list):
+            raise BackendError("the Xray routing 'rules' setting must be a list")
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            inbound_tags = rule.get("inboundTag")
+            if (
+                isinstance(inbound_tags, list)
+                and tag in inbound_tags
+                and rule.get("outboundTag") == tag
+            ):
+                return
+        rules.insert(0, {"type": "field", "inboundTag": [tag], "outboundTag": tag})
+
     def _ensure_api(self, document: dict[str, Any]) -> None:
         """Add the loopback API and stats plumbing when it is absent.
 
@@ -1047,12 +1079,14 @@ class XrayEngine:
                     f"the API inbound listens on {existing_host!r} but xray_api "
                     f"expects {api_host!r}; correct one of them"
                 )
+        self._ensure_api_routing(document, tag)
         outbounds = document.setdefault("outbounds", [])
         if not isinstance(outbounds, list):
             raise BackendError("the Xray 'outbounds' setting must be a list")
         freedom = next(
             isinstance(item, dict) and item.get("protocol") == "freedom" for item in outbounds
         )
+
         if not freedom:
             outbounds.insert(
                 0,

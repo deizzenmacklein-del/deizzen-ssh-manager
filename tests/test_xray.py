@@ -180,6 +180,11 @@ def test_setup_creates_the_api_policy_and_managed_inbound(
     assert any(
         item["tag"] == "api" and item["listen"] == "127.0.0.1" for item in document["inbounds"]
     )
+    assert document["routing"]["rules"][0] == {
+        "type": "field",
+        "inboundTag": ["api"],
+        "outboundTag": "api",
+    }
     inbound = xray.inbound(Protocol.VLESS)
     assert inbound.tag == "deizzen-vless"
     assert inbound.port == 10001
@@ -195,6 +200,23 @@ def test_stage_api_creates_a_valid_engine_without_a_proxy_inbound(
     document = json.loads(xray.config_file.read_text(encoding="utf-8"))
     assert any(item["tag"] == "api" for item in document["inbounds"])
     assert [item["protocol"] for item in document["inbounds"]] == ["dokodemo-door"]
+    assert document["routing"]["rules"][0]["outboundTag"] == "api"
+
+
+def test_api_routing_rule_is_not_duplicated(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, _runner, _ = engine
+    xray.commit(xray.stage_api())
+    second = xray.stage_api()
+    assert not second.changed
+    document = json.loads(xray.config_file.read_text(encoding="utf-8"))
+    rules = [
+        rule
+        for rule in document["routing"]["rules"]
+        if rule.get("inboundTag") == ["api"] and rule.get("outboundTag") == "api"
+    ]
+    assert len(rules) == 1
 
 
 def test_stage_set_tls_updates_only_the_managed_inbound(
