@@ -218,6 +218,11 @@ def _validate(cert: Path, key: Path, runner: CommandRunner) -> TlsReading:
 def _inbound_transaction(
     config: Config, runner: CommandRunner, cert: Path, key: Path
 ) -> tuple[XrayEngine | None, ConfigTransaction | None, tuple[str, ...]]:
+    if config.nginx_enabled:
+        # Managed Xray inbounds are loopback WebSockets and Nginx terminates TLS
+        # on the public port. Writing TLS onto the loopback inbound would make
+        # Nginx's plain proxy request fail the TLS handshake.
+        return None, None, ()
     if not config.xray_binary.is_file() or not config.xray_config.is_file():
         return None, None, ()
     engine = XrayEngine(config, runner)

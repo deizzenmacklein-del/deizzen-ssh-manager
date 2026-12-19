@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import ssl
 import tempfile
 from dataclasses import dataclass
@@ -52,6 +53,9 @@ class NginxSettings:
     nginx_binary: Path
     cert: Path | None
     key: Path | None
+    xray_vless_port: int | None = None
+    xray_vmess_port: int | None = None
+    xray_trojan_port: int | None = None
 
     @classmethod
     def from_config(cls, config: Config) -> NginxSettings:
@@ -78,6 +82,9 @@ class NginxSettings:
             nginx_binary=config.nginx_binary,
             cert=config.nginx_tls_cert,
             key=config.nginx_tls_key,
+            xray_vless_port=config.xray_vless_port,
+            xray_vmess_port=config.xray_vmess_port,
+            xray_trojan_port=config.xray_trojan_port,
         )
 
     @property
@@ -192,8 +199,25 @@ def _nginx_quote(value: str) -> str:
     return f'"{escaped}"'
 
 
+def _ws_location(target_host: str, target_port: int) -> list[str]:
+    return [
+        f"        proxy_pass http://{_host_port(target_host, target_port)};",
+        "        proxy_http_version 1.1;",
+        "        proxy_set_header Upgrade $http_upgrade;",
+        '        proxy_set_header Connection "upgrade";',
+        "        proxy_set_header Host $host;",
+        "        proxy_set_header X-Real-IP $remote_addr;",
+        "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+        "        proxy_set_header X-Forwarded-Proto $scheme;",
+        "        proxy_buffering off;",
+        "        proxy_request_buffering off;",
+        "        proxy_read_timeout 3600s;",
+        "        proxy_send_timeout 3600s;",
+    ]
+
+
 def render_site(settings: NginxSettings) -> str:
-    """One server block, one path, no catch-all proxy."""
+    """One server block serving SSH-WS and the Xray WebSocket paths."""
     lines = [
         "# Managed by DEIZZEN ORBIT. Do not edit; use 'deizzen nginx apply'.",
         "server {",
@@ -215,25 +239,28 @@ def render_site(settings: NginxSettings) -> str:
             f"    server_name {settings.domain};",
             "    server_tokens off;",
             "",
-            "    location = / {" if settings.path == "/" else f"    location = {settings.path} {{",
-            f"        proxy_pass http://{_host_port(settings.relay_host, settings.relay_port)};",
-            "        proxy_http_version 1.1;",
-            "        proxy_set_header Upgrade $http_upgrade;",
-            '        proxy_set_header Connection "upgrade";',
-            "        proxy_set_header Host $host;",
-            "        proxy_set_header X-Real-IP $remote_addr;",
-            "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
-            "        proxy_set_header X-Forwarded-Proto $scheme;",
-            "        proxy_buffering off;",
-            "        proxy_request_buffering off;",
-            "        proxy_read_timeout 3600s;",
-            "        proxy_send_timeout 3600s;",
-            "    }",
         ]
     )
-    if settings.path != "/":
-        lines.extend(["", "    location / {", "        return 404;", "    }"])
-    lines.extend(["}", ""])
+    relay_paths = [settings.path]
+    if settings.path == "/":
+        relay_paths.append("/orbit")
+    for path in relay_paths:
+        lines.append(f"    location = {path} {{")
+        lines.extend(_ws_location(settings.relay_host, settings.relay_port))
+        lines.append("    }")
+        lines.append("")
+    for path, port in (
+        ("/vless", settings.xray_vless_port),
+        ("/vmess", settings.xray_vmess_port),
+        ("/trojan", settings.xray_trojan_port),
+    ):
+        if port is None:
+            continue
+        lines.append(f"    location = {path} {{")
+        lines.extend(_ws_location("127.0.0.1", port))
+        lines.append("    }")
+        lines.append("")
+    lines.extend(["    location / {", "        return 404;", "    }", "}", ""])
     return "\n".join(lines)
 
 
@@ -433,14 +460,22 @@ class NginxManager:
         )
         if not dump.ok:
             return True, False, dump.output() or "nginx -T failed"
-        included = any(
-            marker in dump.stdout
-            for marker in (
-                str(settings.site),
-                str(settings.enabled),
-                str(settings.enabled.resolve()),
+        # nginx -T prints one '# configuration file <path>:' header per file it
+        # actually parsed. Match the header exactly so a path mentioned in a
+        # comment or another directive is never mistaken for an included file.
+        loaded = {
+            os.path.normpath(match.group(1).strip())
+            for match in re.finditer(
+                r"^# configuration file (.+):\s*$", dump.stdout, flags=re.MULTILINE
             )
-        )
+        }
+        candidates = {
+            os.path.normpath(str(settings.site)),
+            os.path.normpath(str(settings.enabled)),
+        }
+        with contextlib.suppress(OSError):
+            candidates.add(os.path.normpath(str(settings.enabled.resolve())))
+        included = bool(loaded & candidates)
         return True, included, "" if included else "the managed site is not included"
 
     def _nginx(self, arguments: tuple[str, ...], description: str) -> CommandResult:

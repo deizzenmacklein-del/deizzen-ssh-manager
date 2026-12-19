@@ -14,22 +14,22 @@
 # SSH port for receipts. When omitted the port is read from sshd_config.
 # ssh_port: 22
 
-# Public port of the SSH-WebSocket relay. The relay itself listens here unless
-# ssh_ws_relay_port is set for an Nginx TLS front end.
-# ssh_ws_port: 80
+# Public Nginx TLS port. Nginx forwards the SSH-WebSocket relay and the three
+# Xray WebSocket paths from this port.
+# ssh_ws_port: 443
 
-# Relay listener. Leave unset to listen on ssh_ws_port; set it when Nginx
-# terminates TLS and forwards to the relay on loopback.
+# Relay listener. Nginx terminates TLS and forwards to the relay on loopback.
 # ssh_ws_relay_port: 10080
 # ssh_ws_bind: 127.0.0.1
 
 # WebSocket path accepted by the relay (default "/", as used by HTTP Custom).
 # ssh_ws_path: /
 
-# Optional Nginx TLS front end. When enabled, the relay must bind loopback and
-# use a different local port; Nginx owns the public port and serves only the
-# configured WebSocket path. DEIZZEN does not obtain or renew certificates.
-# nginx_enabled: false
+# Nginx TLS front end, enabled by the installer. The relay binds loopback and
+# uses a different local port; Nginx owns the public port and serves the relay
+# plus /vless, /vmess and /trojan for Xray WebSockets. Setup writes a
+# self-signed pair, then replaces it with the configured certificate.
+# nginx_enabled: true
 # nginx_binary: /usr/sbin/nginx
 # nginx_config: /etc/nginx/nginx.conf
 # nginx_site_dir: /etc/nginx/sites-available
@@ -129,7 +129,8 @@
 # xray_tls_cert: /etc/deizzen/tls/fullchain.pem
 # xray_tls_key: /etc/deizzen/tls/privkey.pem
 
-# Path used by a managed WebSocket inbound (reserved for a later phase).
+# Reserved. With nginx_enabled the managed paths are fixed: /vless, /vmess and
+# /trojan, matching the generated Nginx site.
 # xray_ws_path: /orbit
 
 # Root-only directory for proxy credentials. The database stores only the

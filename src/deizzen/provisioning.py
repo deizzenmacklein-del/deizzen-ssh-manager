@@ -551,9 +551,12 @@ class SshAccountService:
         user = self._backend.get(username)
         if user is None:
             raise VerificationError(f"{username!r} is not in the user database")
-        if user.is_login_shell != expect_login:
-            state = "login shell" if expect_login else "non-login shell"
-            raise VerificationError(f"{username!r} does not have the expected {state}")
+        # Customer accounts are tunnel-only: /usr/sbin/nologin is the expected
+        # active state. Only a disabled/locked login state is a mismatch.
+        if expect_login and user.shell in {"", "/bin/false", "/usr/bin/false"}:
+            raise VerificationError(f"{username!r} does not have the expected tunnel shell")
+        if not expect_login and user.is_login_shell:
+            raise VerificationError(f"{username!r} does not have the expected non-login shell")
 
     def _start_operation(self, username: str, action: str, account_id: int | None = None) -> int:
         self._limits.reset_planned()

@@ -14,7 +14,6 @@ from deizzen.validation import (
     parse_connections,
     parse_expiry,
     parse_quota,
-    password_warnings,
     validate_domain,
     validate_password,
     validate_username,
@@ -80,13 +79,10 @@ class TestPassword:
         with pytest.raises(ValidationError):
             validate_password(password, "alice")
 
-    def test_warns_about_weak_but_accepted_passwords(self) -> None:
-        assert any("shorter than 8" in warning for warning in password_warnings("short"))
-        assert any("few different" in warning for warning in password_warnings("aaaaaaaa"))
-        assert any(
-            "same as the username" in warning for warning in password_warnings("alice", "alice")
-        )
-        assert password_warnings("correct-horse-battery", "alice") == ()
+    def test_accepts_every_password_the_administrator_chooses(self) -> None:
+        assert validate_password("short") == "short"
+        assert validate_password("aaaaaaaa") == "aaaaaaaa"
+        assert validate_password("alice", "alice") == "alice"
 
 
 class TestDomain:

@@ -16,7 +16,19 @@ from datetime import date, datetime, timedelta
 from functools import partial
 from pathlib import Path
 
-from . import auth, console, migrations, nginx, protocols, quotas, relay, scheduler, usage, welcome
+from . import (
+    auth,
+    console,
+    migrations,
+    nginx,
+    protocols,
+    quotas,
+    relay,
+    scheduler,
+    tunnelcheck,
+    usage,
+    welcome,
+)
 from .accounts import XrayAccountMapRepository
 from .acme import issue_certificate, renew_certificate
 from .audit import AuditLog, OperationLog
@@ -79,6 +91,8 @@ from .system_monitor import (
 from .timeutil import format_local, human_duration, parse_timestamp, utcnow
 from .traffic import TrafficSummary, record_sample
 from .traffic import summarise as summarise_traffic
+from .udpgw import UdpgwInstallResult
+from .udpgw import provision_udpgw as _provision_udpgw
 from .usage import SampleOutcome, UsageOverview
 from .validation import (
     AccountRequest,
@@ -88,7 +102,7 @@ from .validation import (
     parse_quota_input,
     validate_domain,
 )
-from .xray import PROXY_PROTOCOLS, XrayEngine, XrayStatus
+from .xray import PROXY_PROTOCOLS, XrayEngine, XrayStatus, client_inbound
 from .xray_install import XrayInstallResult
 from .xray_install import provision_xray as _install_xray_engine
 from .xray_install import provision_xray_release as _install_xray_release
@@ -273,6 +287,7 @@ def dashboard_data(context: AppContext) -> DashboardData:
     sessions = scan_sessions(context)
     overview = usage_overview(context)
     accounts = managed_accounts(context)
+    ssh_accounts = managed_accounts(context, Protocol.SSH)
     return DashboardData(
         snapshot=snapshot,
         protocols=protocol_statuses(context, sessions),
@@ -287,6 +302,11 @@ def dashboard_data(context: AppContext) -> DashboardData:
             warn_percent=context.config.quota_warn_percent,
             alert_percent=context.config.quota_alert_percent,
         ),
+        # Newest first: the card is a quick look at who was added last.
+        recent_accounts=tuple(
+            sorted(ssh_accounts, key=lambda account: (account.created_at, account.id), reverse=True)
+        ),
+        receipt=receipt_context(context),
     )
 
 
@@ -301,7 +321,7 @@ def dashboard_text(
         data,
         context.config,
         theme or console.PLAIN,
-        width or console.DEFAULT_WIDTH,
+        width or console.content_width(),
     )
 
 
@@ -657,7 +677,7 @@ def create_proxy_account(
     result = context.proxy_service().create(request)
     if result.account is None or result.credential is None:
         raise ValidationError("the proxy account operation returned no account")
-    inbound = result.inbound or context.engine().inbound(protocol)
+    inbound = client_inbound(result.inbound or context.engine().inbound(protocol), context.config)
     return build_proxy_receipt(
         result.account,
         result.credential,
@@ -741,7 +761,7 @@ def proxy_connection_info(context: AppContext, protocol: Protocol, username: str
     service = context.proxy_service()
     account = service.get_account(username, protocol)
     credential = service.credential(account)
-    inbound = context.engine().inbound(protocol)
+    inbound = client_inbound(context.engine().inbound(protocol), context.config)
     return build_proxy_receipt(
         account,
         credential,
@@ -772,7 +792,7 @@ def export_proxy_config(
     service = context.proxy_service()
     account = service.get_account(username, protocol)
     credential = service.credential(account)
-    inbound = context.engine().inbound(protocol)
+    inbound = client_inbound(context.engine().inbound(protocol), context.config)
     host = context.config.receipt_host
     if not host:
         raise ValidationError(
@@ -1734,6 +1754,29 @@ def provision_xray_download(
     return result.render()
 
 
+def provision_udpgw(context: AppContext, *, force: bool = False) -> str:
+    """Build and install the managed badvpn UDP gateway on loopback."""
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    result: UdpgwInstallResult = _provision_udpgw(
+        context.config,
+        context.runner,
+        force=force,
+        dry_run=context.dry_run,
+    )
+    if not context.dry_run:
+        with context.database.session() as connection:
+            AuditLog(connection, context.config.environment).record(
+                actor=context.actor,
+                action="udpgw.install",
+                target=str(result.binary),
+                outcome="success",
+                detail=f"version={result.version}; unit={result.unit}",
+                when=context.now,
+            )
+    return result.render()
+
+
 def xray_uninstall(context: AppContext) -> str:
     """Stop and remove only the DEIZZEN Xray unit, keeping accounts and usage."""
     context.require_privileges(Permission.SETTINGS_WRITE)
@@ -1787,6 +1830,16 @@ def configure_certificate(
             )
         context.config = Config.load(context.config.paths.config_file)
     return change.render()
+
+
+def tunnel_verification(context: AppContext) -> tunnelcheck.TunnelReport:
+    """Check that the public Nginx port and every managed path answer an upgrade."""
+    context.refresh_time()
+    return tunnelcheck.verify_tunnels(context.config)
+
+
+def tunnel_verification_text(context: AppContext) -> str:
+    return tunnel_verification(context).render()
 
 
 def xray_verify(context: AppContext) -> tuple[str, bool]:
@@ -1867,6 +1920,16 @@ def xray_verify(context: AppContext) -> tuple[str, bool]:
                 )
             )
         for inbound in inbounds:
+            if context.config.nginx_enabled and inbound.network == "ws":
+                checks.append(
+                    Check(
+                        f"TLS {inbound.protocol.value}",
+                        CheckStatus.OK,
+                        f"terminated by Nginx on port {context.config.ssh_ws_port}; "
+                        f"engine listens on loopback {inbound.listen}:{inbound.port}",
+                    )
+                )
+                continue
             try:
                 pair = engine.inbound_tls(inbound.protocol)
             except DeizzenError as exc:

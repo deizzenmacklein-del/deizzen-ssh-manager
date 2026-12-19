@@ -120,8 +120,8 @@ def test_create_returns_a_receipt_with_server_details(context: commands.AppConte
     assert "Expiry: 30 day(s)" in receipt
     assert "Expires on: 2026-01-31" in receipt
     assert "QUICK CONNECTION FORMAT (HTTP CUSTOM)" in receipt
-    assert "NGINX PAYLOAD" in receipt
-    assert "HTTP CUSTOM PAYLOAD" in receipt
+    assert "PAYLOAD 2 (CONNECT)" in receipt
+    assert "PAYLOAD 1 (GET WS)" in receipt
 
 
 def test_list_shows_active_accounts(context: commands.AppContext) -> None:
@@ -145,7 +145,7 @@ def test_account_detail_reports_the_host_state(context: commands.AppContext) -> 
     create(context)
     detail = commands.account_detail(context, "alice")
     assert "Linux account" in detail
-    assert "/bin/bash" in detail
+    assert "/usr/sbin/nologin" in detail
     assert "/home/alice" in detail
 
 

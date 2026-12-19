@@ -22,6 +22,7 @@ from deizzen.xray import (
     XrayCredential,
     XrayCredentialStore,
     XrayEngine,
+    client_inbound,
     new_credential,
 )
 
@@ -545,3 +546,73 @@ def test_setup_can_move_an_existing_inbound_but_refuses_a_duplicate_port(
     assert xray.inbound(Protocol.VLESS).port == 10009
     with pytest.raises(ValidationError, match="already used"):
         xray.stage_setup(Protocol.VLESS, port=10002)
+
+
+def test_nginx_mode_builds_loopback_ws_inbounds_on_the_nginx_paths(tmp_path: Path) -> None:
+    cfg = config_for(
+        tmp_path,
+        primary_domain="panel.example.com",
+        nginx_enabled=True,
+        ssh_ws_port=443,
+        ssh_ws_relay_port=10080,
+        ssh_ws_listener_port=10022,
+        ssh_ws_bind="127.0.0.1",
+        nginx_tls_cert=tmp_path / "orbit.crt",
+        nginx_tls_key=tmp_path / "orbit.key",
+    )
+    xray = XrayEngine(cfg, FakeXrayRunner())
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    xray.commit(xray.stage_setup(Protocol.VMESS))
+    xray.commit(xray.stage_setup(Protocol.TROJAN))
+    document = json.loads(xray.config_file.read_text(encoding="utf-8"))
+    expected = {
+        "deizzen-vless": "/vless",
+        "deizzen-vmess": "/vmess",
+        "deizzen-trojan": "/trojan",
+    }
+    for tag, path in expected.items():
+        raw = next(item for item in document["inbounds"] if item["tag"] == tag)
+        assert raw["listen"] == "127.0.0.1"
+        stream = raw["streamSettings"]
+        assert stream["network"] == "ws"
+        assert stream["security"] == "none"
+        assert "tlsSettings" not in stream
+        assert stream["wsSettings"]["path"] == path
+    inbound = xray.inbound(Protocol.TROJAN)
+    assert (inbound.network, inbound.security, inbound.path) == ("ws", "none", "/trojan")
+    public = client_inbound(inbound, cfg)
+    assert (public.port, public.network, public.security, public.path) == (
+        443,
+        "ws",
+        "tls",
+        "/trojan",
+    )
+
+
+def test_nginx_mode_repairs_an_existing_tcp_inbound_to_websocket(tmp_path: Path) -> None:
+    cfg = config_for(
+        tmp_path,
+        nginx_enabled=True,
+        ssh_ws_port=443,
+        ssh_ws_relay_port=10080,
+        ssh_ws_listener_port=10022,
+        ssh_ws_bind="127.0.0.1",
+        nginx_tls_cert=tmp_path / "orbit.crt",
+        nginx_tls_key=tmp_path / "orbit.key",
+    )
+    xray = XrayEngine(cfg, FakeXrayRunner())
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    document = json.loads(xray.config_file.read_text(encoding="utf-8"))
+    raw = next(item for item in document["inbounds"] if item["tag"] == "deizzen-vless")
+    raw["listen"] = "0.0.0.0"
+    raw["streamSettings"] = {"network": "tcp", "security": "tls"}
+    xray.config_file.write_text(json.dumps(document), encoding="utf-8")
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    repaired = json.loads(xray.config_file.read_text(encoding="utf-8"))
+    raw = next(item for item in repaired["inbounds"] if item["tag"] == "deizzen-vless")
+    assert raw["listen"] == "127.0.0.1"
+    assert raw["streamSettings"] == {
+        "network": "ws",
+        "security": "none",
+        "wsSettings": {"path": "/vless"},
+    }

@@ -42,6 +42,13 @@ from .errors import DeizzenError
 from .timeutil import format_timestamp, parse_timestamp, utcnow
 
 SESSION_TTL = timedelta(hours=8)
+#: Repeated CLI login failures trigger a persistent cooldown per actor.
+LOGIN_MAX_FAILURES = 5
+LOGIN_WINDOW = timedelta(minutes=15)
+LOGIN_COOLDOWN = timedelta(minutes=15)
+MAX_SCRYPT_N = 2**20
+MAX_SCRYPT_R = 32
+MAX_SCRYPT_P = 16
 SCRYPT_N = 2**14
 SCRYPT_R = 8
 SCRYPT_P = 1
@@ -185,15 +192,24 @@ def verify_password(encoded: str, password: str) -> bool:
             return False
         salt = base64.b64decode(salt_text.encode("ascii"), validate=True)
         expected = base64.b64decode(hash_text.encode("ascii"), validate=True)
+        n_value, r_value, p_value = int(n), int(r), int(p)
+        if (
+            not 2 <= n_value <= MAX_SCRYPT_N
+            or n_value & (n_value - 1)
+            or not 1 <= r_value <= MAX_SCRYPT_R
+            or not 1 <= p_value <= MAX_SCRYPT_P
+            or not 16 <= len(expected) <= 64
+        ):
+            return False
         derived = hashlib.scrypt(
             password.encode("utf-8"),
             salt=salt,
-            n=int(n),
-            r=int(r),
-            p=int(p),
+            n=n_value,
+            r=r_value,
+            p=p_value,
             dklen=len(expected),
         )
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return False
     return hmac.compare_digest(derived, expected)
 
@@ -414,11 +430,84 @@ def current(context: object) -> Admin | None:  # noqa: F821 - see _store
         connection.close()
 
 
+def _failures_path(context: object) -> Path:  # noqa: F821
+    from .commands import AppContext
+
+    assert isinstance(context, AppContext)
+    return context.config.paths.state_dir / "login_failures.json"
+
+
+def _read_failures(path: Path) -> dict[str, list[str]]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(key): [str(item) for item in value]
+        for key, value in raw.items()
+        if isinstance(value, list)
+    }
+
+
+def _write_failures(path: Path, data: dict[str, list[str]]) -> None:
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(json.dumps(data), encoding="utf-8")
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+
+
+def _check_cooldown(context: object, path: Path) -> None:  # noqa: F821
+    from .commands import AppContext
+
+    assert isinstance(context, AppContext)
+    now = context.now
+    data = _read_failures(path)
+    recent = [
+        stamp
+        for stamp in (parse_timestamp(item) for item in data.get(context.actor, []))
+        if stamp is not None and now - stamp <= LOGIN_WINDOW
+    ]
+    if len(recent) >= LOGIN_MAX_FAILURES:
+        latest = max(recent)
+        remaining = LOGIN_COOLDOWN - (now - latest)
+        if remaining.total_seconds() > 0:
+            minutes = max(1, int(remaining.total_seconds() // 60) + 1)
+            raise AuthError(f"too many failed login attempts; try again in {minutes} minute(s)")
+
+
+def _record_failure(context: object, path: Path) -> None:  # noqa: F821
+    from .commands import AppContext
+
+    assert isinstance(context, AppContext)
+    now = context.now
+    data = _read_failures(path)
+    recent = [
+        item
+        for item in data.get(context.actor, [])
+        if (stamp := parse_timestamp(item)) is not None and now - stamp <= LOGIN_WINDOW
+    ]
+    recent.append(format_timestamp(now))
+    data[context.actor] = recent[-LOGIN_MAX_FAILURES:]
+    _write_failures(path, data)
+
+
+def _clear_failures(context: object, path: Path) -> None:  # noqa: F821
+    data = _read_failures(path)
+    if data.pop(context.actor, None) is not None:  # type: ignore[attr-defined]
+        _write_failures(path, data)
+
+
 def login(context: object, username: str, password: str) -> Admin:  # noqa: F821
     from .commands import AppContext
 
     assert isinstance(context, AppContext)
     context.migrate()
+    failures = _failures_path(context)
+    _check_cooldown(context, failures)
     repository, connection = _admins(context)
     try:
         admin = repository.get(username)
@@ -435,7 +524,9 @@ def login(context: object, username: str, password: str) -> Admin:  # noqa: F821
                 when=context.now,
             )
             connection.commit()
+            _record_failure(context, failures)
             raise AuthError("invalid administrator name or password")
+        _clear_failures(context, failures)
         repository.record_login(username, context.now)
         AuditLog(connection, context.config.environment).record(
             actor=context.actor,
@@ -482,9 +573,10 @@ def require(context: object, permission: Permission, *, service: bool = False) -
     assert isinstance(context, AppContext)
     if service:
         return
-    from .commands import AppContext
-
-    assert isinstance(context, AppContext)
+    # The installer and root setup run as root: audit under root instead of
+    # deadlocking on 'deizzen login'. Non-root users never take this path.
+    if context.actor == "root" and os.geteuid() == 0:
+        return
     if not context.database.path.exists():
         return
     repository, connection = _admins(context)

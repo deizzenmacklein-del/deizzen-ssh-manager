@@ -55,7 +55,7 @@ def test_expired_accounts_lose_access(
     assert service.get_account("alice").status is AccountStatus.EXPIRED
     assert service.get_account("bob").status is AccountStatus.ACTIVE
     assert fake_host.users["alice"].shell == "/usr/sbin/nologin"
-    assert fake_host.users["bob"].shell == "/bin/bash"
+    assert fake_host.users["bob"].shell == "/usr/sbin/nologin"
 
 
 def test_sweep_is_safe_to_repeat(config: Config, database: Database, fake_host: FakeHost) -> None:

@@ -105,7 +105,7 @@ def test_create_creates_the_linux_account_and_the_record(
     with database.session() as connection:
         link = connection.execute("SELECT * FROM ssh_account_map").fetchone()
     assert link["linux_uid"] == result.host_user.uid
-    assert link["shell"] == "/bin/bash"
+    assert link["shell"] == "/usr/sbin/nologin"
 
 
 def test_create_writes_an_audit_event_and_a_successful_operation(
@@ -215,7 +215,7 @@ def test_activate_restores_login(config: Config, database: Database, fake_host: 
     account = service.activate("alice")
 
     assert account.status is AccountStatus.ACTIVE
-    assert fake_host.users["alice"].shell == "/bin/bash"
+    assert fake_host.users["alice"].shell == "/usr/sbin/nologin"
     assert fake_host.users["alice"].locked is False
 
 
@@ -226,6 +226,7 @@ def test_suspend_verifies_the_host_state(
     service.create(make_request())
 
     # the host silently ignores the shell change
+    fake_host.run(Command.of("usermod", "--shell", "/bin/bash", "alice"))
     monkeypatch.setattr(fake_host, "_usermod", lambda command: CommandResult(command, 0))
     with pytest.raises(VerificationError, match="non-login shell"):
         service.suspend("alice")
@@ -256,7 +257,7 @@ def test_renew_reactivates_an_expired_account(
 
     account = service.renew("alice", date(2027, 1, 1))
     assert account.status is AccountStatus.ACTIVE
-    assert fake_host.users["alice"].shell == "/bin/bash"
+    assert fake_host.users["alice"].shell == "/usr/sbin/nologin"
 
 
 def test_renew_rejects_a_host_that_ignores_the_command(
@@ -377,7 +378,7 @@ def test_dry_run_suspend_leaves_the_status_alone(
     dry_service = build_service(config, database, fake_host, dry_run=True, runner=DryRunRunner())
     account = dry_service.suspend("alice")
     assert account.status is AccountStatus.ACTIVE
-    assert fake_host.users["alice"].shell == "/bin/bash"
+    assert fake_host.users["alice"].shell == "/usr/sbin/nologin"
 
 
 def test_list_and_counts(config: Config, database: Database, fake_host: FakeHost) -> None:

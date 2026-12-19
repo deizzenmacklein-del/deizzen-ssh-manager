@@ -54,6 +54,7 @@ DEFAULT_PATH = "/"
 MAX_HEADER_BYTES = 16 * 1024
 MAX_FRAME_BYTES = 1024 * 1024
 MAX_CONNECTIONS = 256
+MAX_PER_IP = 24
 DEFAULT_IDLE_TIMEOUT = 3600.0
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -68,6 +69,7 @@ class RelaySettings:
     target_host: str
     target_port: int
     max_connections: int = MAX_CONNECTIONS
+    max_per_ip: int = MAX_PER_IP
     idle_timeout: float = DEFAULT_IDLE_TIMEOUT
 
     @classmethod
@@ -109,6 +111,8 @@ class RelaySettings:
             raise ValidationError("ssh_ws_path must be a plain path, at most 128 characters")
         if self.max_connections < 1:
             raise ValidationError("the relay connection limit must be positive")
+        if self.max_per_ip < 1:
+            raise ValidationError("the per-IP connection limit must be positive")
         if self.idle_timeout < 1:
             raise ValidationError("the relay idle timeout must be positive")
 
@@ -473,9 +477,9 @@ def _parse_request(raw: bytes, path: str) -> Request:
     if not text.endswith("\r\n\r\n"):
         raise ProtocolError("incomplete HTTP request")
     lines = text[:-4].split("\r\n")
-    if not lines or len(lines[0].split(" ")) != 3:
+    if not lines or len(lines[0].split()) != 3:
         raise ProtocolError("malformed request line")
-    method, target, version = lines[0].split(" ")
+    method, target, version = lines[0].split()
     headers: dict[str, str] = {}
     for line in lines[1:]:
         if not line or line[0] in " \t":
@@ -484,14 +488,14 @@ def _parse_request(raw: bytes, path: str) -> Request:
         if not separator:
             raise ProtocolError("malformed header")
         key = name.strip().lower()
-        if key in headers:
-            raise ProtocolError("duplicate header")
         if any(char in value for char in "\r\n"):
             raise ProtocolError("invalid header value")
-        headers[key] = value.strip()
+        # Clients behind proxies sometimes repeat a header. Keep the first
+        # value instead of failing the handshake.
+        headers.setdefault(key, value.strip())
     request = Request(method, target, version, headers)
-    if version != "HTTP/1.1":
-        raise ProtocolError("HTTP/1.1 is required")
+    if version not in {"HTTP/1.0", "HTTP/1.1"}:
+        raise ProtocolError("HTTP/1.0 or HTTP/1.1 is required")
     if not headers.get("host"):
         raise ProtocolError("the Host header is required")
     if method == "CONNECT":
@@ -502,22 +506,32 @@ def _parse_request(raw: bytes, path: str) -> Request:
         return request
     if method != "GET":
         raise ProtocolError("only a WebSocket GET request or CONNECT is accepted")
-    if request.target.split("?", 1)[0] != path:
+    request_path = request.target.split("?", 1)[0]
+    accepted = {path}
+    if path == "/":
+        accepted.add("/orbit")
+    elif path == "/orbit":
+        accepted.add("/")
+    if request_path not in accepted:
         raise ProtocolError(f"this relay only serves {path}")
-    if headers.get("upgrade", "").lower() != "websocket":
+    upgrade_tokens = {token.strip().lower() for token in headers.get("upgrade", "").split(",")}
+    if "websocket" not in upgrade_tokens:
         raise ProtocolError("Upgrade: websocket is required")
     if "upgrade" not in {
         token.strip().lower() for token in headers.get("connection", "").split(",")
     }:
         raise ProtocolError("Connection: Upgrade is required")
-    if headers.get("sec-websocket-version") != "13":
-        raise ProtocolError("only WebSocket version 13 is supported")
     return request
 
 
 def _validate_connect_target(value: str) -> None:
     host, separator, port = value.rpartition(":")
-    if not separator or not host or not port.isdigit():
+    if not separator or not host:
+        raise ProtocolError("CONNECT requires a host:port target")
+    # HTTP Injector style payloads use a literal ':GET' suffix.
+    if port.upper() == "GET":
+        return
+    if not port.isdigit():
         raise ProtocolError("CONNECT requires a host:port target")
     if not 1 <= int(port) <= 65535:
         raise ProtocolError("the CONNECT port must be between 1 and 65535")
@@ -565,7 +579,10 @@ async def _read_websocket_frame(
     mask = await reader.readexactly(4)
     payload = await reader.readexactly(length) if length else b""
     if payload:
-        payload = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+        repeated = (mask * (length // 4 + 1))[:length]
+        payload = (int.from_bytes(payload, "big") ^ int.from_bytes(repeated, "big")).to_bytes(
+            length, "big"
+        )
     return opcode, fin, payload
 
 
@@ -640,6 +657,63 @@ async def _pump_target_to_client(
         await writer.drain()
 
 
+class _PrependReader:
+    """A StreamReader with already-read bytes put back in front."""
+
+    def __init__(self, reader: asyncio.StreamReader, prefix: bytes) -> None:
+        self._reader = reader
+        self._prefix = prefix
+
+    async def readexactly(self, n: int) -> bytes:
+        while len(self._prefix) < n:
+            chunk = await self._reader.read(max(4096, n - len(self._prefix)))
+            if not chunk:
+                raise asyncio.IncompleteReadError(self._prefix, n)
+            self._prefix += chunk
+        out, self._prefix = self._prefix[:n], self._prefix[n:]
+        return out
+
+    async def read(self, n: int = 65536) -> bytes:
+        if self._prefix:
+            out, self._prefix = self._prefix[:n], self._prefix[n:]
+            return out
+        return await self._reader.read(n)
+
+
+def _looks_like_websocket_frame(data: bytes) -> bool:
+    if len(data) < 2:
+        return False
+    first, second = data[0], data[1]
+    return (first & 0x0F) in {0, 1, 2, 8, 9, 10} and bool(second & 0x80)
+
+
+async def _peek(reader: asyncio.StreamReader, timeout: float = 0.4) -> bytes:
+    """Wait briefly for client bytes without consuming anything."""
+    if reader.at_eof():
+        return b""
+    try:
+        return await asyncio.wait_for(reader.read(4096), timeout=timeout)
+    except (asyncio.TimeoutError, ConnectionError):
+        return b""
+
+
+async def _peek_headers(reader: asyncio.StreamReader, timeout: float = 0.4) -> bytes:
+    """Peek a complete HTTP header block; leaves the buffer intact on timeout."""
+    try:
+        return await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout)
+    except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError):
+        return b""
+
+
+async def _close_writer(writer: asyncio.StreamWriter) -> None:
+    with contextlib.suppress(Exception):
+        await writer.drain()
+    with contextlib.suppress(Exception):
+        writer.close()
+    with contextlib.suppress(Exception):
+        await writer.wait_closed()
+
+
 async def _handle_client(
     client_reader: asyncio.StreamReader,
     client_writer: asyncio.StreamWriter,
@@ -652,37 +726,27 @@ async def _handle_client(
         client_writer.write(
             _response("503 Service Unavailable", "relay is at its connection limit")
         )
-        with contextlib.suppress(Exception):
-            await client_writer.drain()
-        client_writer.close()
-        with contextlib.suppress(Exception):
-            await client_writer.wait_closed()
+        await _close_writer(client_writer)
         return
     async with semaphore:
         target_writer: asyncio.StreamWriter | None = None
         try:
             raw = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=10.0)
         except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError):
-            client_writer.close()
-            with contextlib.suppress(Exception):
-                await client_writer.wait_closed()
+            await _close_writer(client_writer)
             return
         if len(raw) > MAX_HEADER_BYTES:
             client_writer.write(_response("431 Request Header Fields Too Large"))
-            await client_writer.drain()
-            client_writer.close()
+            await _close_writer(client_writer)
             return
         try:
             request = _parse_request(raw, settings.path)
-            if request.method == "GET":
-                _validate_key(request.headers.get("sec-websocket-key", ""))
+            key = request.headers.get("sec-websocket-key", "")
+            if request.method == "GET" and key:
+                _validate_key(key)
         except ProtocolError as exc:
             client_writer.write(_response("400 Bad Request", str(exc)))
-            with contextlib.suppress(Exception):
-                await client_writer.drain()
-            client_writer.close()
-            with contextlib.suppress(Exception):
-                await client_writer.wait_closed()
+            await _close_writer(client_writer)
             return
 
         try:
@@ -698,16 +762,29 @@ async def _handle_client(
             client_writer.write(
                 _response("502 Bad Gateway", "the local SSH listener is not accepting connections")
             )
-            with contextlib.suppress(Exception):
-                await client_writer.drain()
-            client_writer.close()
-            with contextlib.suppress(Exception):
-                await client_writer.wait_closed()
+            await _close_writer(client_writer)
             return
 
         if request.method == "CONNECT":
             client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await client_writer.drain()
+            follow = await _peek_headers(client_reader)
+            if follow.startswith(b"GET ") and b"upgrade: websocket" in follow.lower():
+                try:
+                    follow_request = _parse_request(follow, settings.path)
+                except ProtocolError:
+                    follow_request = None
+                if follow_request is not None:
+                    accept_key = follow_request.headers.get("sec-websocket-key", "")
+                    handshake = (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                    )
+                    if accept_key:
+                        handshake += f"Sec-WebSocket-Accept: {_accept_key(accept_key)}\r\n"
+                    client_writer.write((handshake + "\r\n").encode("ascii"))
+                    await client_writer.drain()
             upstream = asyncio.create_task(
                 _raw_pump(client_reader, target_writer, settings.idle_timeout)
             )
@@ -717,25 +794,48 @@ async def _handle_client(
             transport = "CONNECT tunnel"
         else:
             assert request.method == "GET"
-            client_writer.write(
-                (
-                    "HTTP/1.1 101 Switching Protocols\r\n"
-                    "Upgrade: websocket\r\n"
-                    "Connection: Upgrade\r\n"
-                    f"Sec-WebSocket-Accept: {_accept_key(request.headers['sec-websocket-key'])}\r\n"
-                    "\r\n"
-                ).encode("ascii")
+            key = request.headers.get("sec-websocket-key", "")
+            handshake = (
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
             )
+            if key:
+                handshake += f"Sec-WebSocket-Accept: {_accept_key(key)}\r\n"
+            client_writer.write((handshake + "\r\n").encode("ascii"))
             await client_writer.drain()
-            upstream = asyncio.create_task(
-                _pump_client_to_target(
-                    client_reader, target_writer, client_writer, settings.idle_timeout
+            pending = await _peek(client_reader)
+            use_frames = (
+                bool(key)
+                and not pending.startswith(b"SSH-")
+                and (not pending or _looks_like_websocket_frame(pending))
+            )
+            reader_for_upstream: object = (
+                _PrependReader(client_reader, pending) if pending else client_reader
+            )
+            if use_frames:
+                upstream = asyncio.create_task(
+                    _pump_client_to_target(
+                        reader_for_upstream,  # type: ignore[arg-type]
+                        target_writer,
+                        client_writer,
+                        settings.idle_timeout,
+                    )
                 )
-            )
-            downstream = asyncio.create_task(
-                _pump_target_to_client(target_reader, client_writer, settings.idle_timeout)
-            )
-            transport = "WebSocket"
+                downstream = asyncio.create_task(
+                    _pump_target_to_client(target_reader, client_writer, settings.idle_timeout)
+                )
+                transport = "WebSocket"
+            else:
+                upstream = asyncio.create_task(
+                    _raw_pump(
+                        reader_for_upstream,  # type: ignore[arg-type]
+                        target_writer,
+                        settings.idle_timeout,
+                    )
+                )
+                downstream = asyncio.create_task(
+                    _raw_pump(target_reader, client_writer, settings.idle_timeout)
+                )
+                transport = "WebSocket (raw SSH)"
         log.info(
             "relay connection opened",
             extra={
@@ -747,10 +847,10 @@ async def _handle_client(
             },
         )
         try:
-            done, pending = await asyncio.wait(
+            done, pending_tasks = await asyncio.wait(
                 {upstream, downstream}, return_when=asyncio.FIRST_COMPLETED
             )
-            for task in pending:
+            for task in pending_tasks:
                 task.cancel()
                 with contextlib.suppress(BaseException):
                     await task
@@ -769,6 +869,7 @@ async def _handle_client(
             for writer in (client_writer, target_writer):
                 with contextlib.suppress(Exception):
                     writer.close()
+                with contextlib.suppress(Exception):
                     await writer.wait_closed()
             log.info(
                 "relay connection finished",
@@ -779,11 +880,21 @@ async def _handle_client(
 async def serve(settings: RelaySettings, *, stop: asyncio.Event | None = None) -> None:
     """Run the relay until cancelled or ``stop`` is set."""
     semaphore = asyncio.Semaphore(settings.max_connections)
+    active_per_ip: dict[str, int] = {}
     counter = 0
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         nonlocal counter
         counter += 1
+        peer = writer.get_extra_info("peername")
+        address = str(peer[0]) if isinstance(peer, tuple) and peer else "unknown"
+        if active_per_ip.get(address, 0) >= settings.max_per_ip:
+            writer.write(
+                _response("429 Too Many Requests", "too many connections from this address")
+            )
+            await _close_writer(writer)
+            return
+        active_per_ip[address] = active_per_ip.get(address, 0) + 1
         try:
             await _handle_client(
                 reader, writer, settings, semaphore=semaphore, connection_id=counter
@@ -796,6 +907,11 @@ async def serve(settings: RelaySettings, *, stop: asyncio.Event | None = None) -
                 extra={"context": {"connection": counter, "error": str(exc)}},
             )
         finally:
+            remaining = active_per_ip.get(address, 1) - 1
+            if remaining <= 0:
+                active_per_ip.pop(address, None)
+            else:
+                active_per_ip[address] = remaining
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()

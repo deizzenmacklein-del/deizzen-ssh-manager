@@ -17,7 +17,7 @@ SOURCE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 PYTHON="${PYTHON:-python3}"
 LAUNCHER="/usr/local/bin/deizzen"
 DOMAIN=""
-TIMEZONE="UTC"
+TIMEZONE=""
 UPGRADE=0
 DRY_RUN=0
 INSTALL_PACKAGES=1
@@ -29,6 +29,7 @@ WITH_XRAY=""
 WITH_RELAY=""
 WITH_SCHEDULE=""
 SSH_WS_PORT=""
+SSH_WS_RELAY_PORT=""
 SSH_WS_LISTENER_PORT=""
 TROJAN_PORT=""
 VLESS_PORT=""
@@ -60,7 +61,8 @@ TLS:
   --acme-webroot PATH     served webroot for the HTTP-01 challenge
 
 Ports (defaults are checked against real listeners; a busy default is replaced):
-  --ssh-ws-port N          public SSH-WebSocket port (default 80, or 8080 for ACME)
+  --ssh-ws-port N          public Nginx TLS port (default 443)
+  --ssh-ws-relay-port N    loopback relay port behind Nginx (default 10080)
   --ssh-ws-listener-port N loopback sshd listener (default 10022)
   --trojan-port N          default 8443
   --vless-port N           default 8444
@@ -103,6 +105,7 @@ while [[ $# -gt 0 ]]; do
         --with-all) WITH_XRAY=1; WITH_RELAY=1; WITH_SCHEDULE=1; COMPONENTS_SET=1; shift ;;
         --no-components) WITH_XRAY=0; WITH_RELAY=0; WITH_SCHEDULE=0; COMPONENTS_SET=1; shift ;;
         --ssh-ws-port) SSH_WS_PORT="${2:-}"; shift 2 ;;
+        --ssh-ws-relay-port) SSH_WS_RELAY_PORT="${2:-}"; shift 2 ;;
         --ssh-ws-listener-port) SSH_WS_LISTENER_PORT="${2:-}"; shift 2 ;;
         --trojan-port) TROJAN_PORT="${2:-}"; shift 2 ;;
         --vless-port) VLESS_PORT="${2:-}"; shift 2 ;;
@@ -143,52 +146,21 @@ if [[ -z "${DOMAIN}" ]] && [[ "${DRY_RUN}" -eq 0 ]] && [[ "${ASSUME_YES}" -eq 0 
     read -r -p "Enter your server domain (blank to set it later): " DOMAIN
 fi
 
-if [[ "${COMPONENTS_SET}" -eq 0 ]]; then
-    if [[ "${ASSUME_YES}" -eq 0 ]] && [[ -t 0 ]]; then
-        echo
-        echo "Optional runtime components (all are safe to re-run):"
-        read -r -p "  Install the managed Xray engine for Trojan/VLESS/VMess? [Y/n] " answer
-        case "${answer,,}" in n|no) WITH_XRAY=0 ;; *) WITH_XRAY=1 ;; esac
-        read -r -p "  Install the SSH-WebSocket relay and its sshd listener? [Y/n] " answer
-        case "${answer,,}" in n|no) WITH_RELAY=0 ;; *) WITH_RELAY=1 ;; esac
-        read -r -p "  Install automatic sampling, expiry and health timers? [Y/n] " answer
-        case "${answer,,}" in n|no) WITH_SCHEDULE=0 ;; *) WITH_SCHEDULE=1 ;; esac
-    else
-        # The default one-command install is the complete, working console.
-        WITH_XRAY=1
-        WITH_RELAY=1
-        WITH_SCHEDULE=1
-    fi
-fi
-WITH_XRAY="${WITH_XRAY:-0}"
-WITH_RELAY="${WITH_RELAY:-0}"
-WITH_SCHEDULE="${WITH_SCHEDULE:-0}"
+# Always install every component in one unattended pass unless the operator
+# explicitly opted out on the command line.
+WITH_XRAY="${WITH_XRAY:-1}"
+WITH_RELAY="${WITH_RELAY:-1}"
+WITH_SCHEDULE="${WITH_SCHEDULE:-1}"
 
-if [[ -z "${TLS_CERT}" && -z "${ACME_EMAIL}" ]] && [[ "${ASSUME_YES}" -eq 0 ]] && [[ -t 0 ]] && [[ "${DRY_RUN}" -eq 0 ]]; then
-    echo
-    read -r -p "Do you have an existing certificate fullchain path (blank to skip)? " TLS_CERT
-    if [[ -n "${TLS_CERT}" ]]; then
-        read -r -p "Private key path: " TLS_KEY
-        if [[ -z "${TLS_KEY}" ]]; then
-            echo "error: a private key path is required with a certificate" >&2
-            exit 2
-        fi
-    else
-        read -r -p "Issue a certificate with certbot using this email (blank to skip): " ACME_EMAIL
-        if [[ -n "${ACME_EMAIL}" ]]; then
-            read -r -p "  Let certbot bind port 80 itself (standalone)? [Y/n] " answer
-            case "${answer,,}" in
-                n|no)
-                    read -r -p "  Served webroot for the HTTP-01 challenge: " ACME_WEBROOT
-                    if [[ -z "${ACME_WEBROOT}" ]]; then
-                        echo "error: a webroot is required when not using --acme-standalone" >&2
-                        exit 2
-                    fi
-                    ;;
-                *) ACME_STANDALONE=1 ;;
-            esac
-        fi
+if [[ -z "${TIMEZONE}" ]]; then
+    TIMEZONE="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
+    if [[ -z "${TIMEZONE}" && -r /etc/timezone ]]; then
+        TIMEZONE="$(tr -d '[:space:]' < /etc/timezone)"
     fi
+    if [[ -z "${TIMEZONE}" ]]; then
+        TIMEZONE="$(readlink -f /etc/localtime 2>/dev/null | sed -n 's#.*/zoneinfo/##p')"
+    fi
+    TIMEZONE="${TIMEZONE:-UTC}"
 fi
 
 if [[ -n "${ACME_EMAIL}" && -z "${ACME_WEBROOT}" ]]; then
@@ -197,10 +169,7 @@ fi
 
 export PYTHONPATH="${SOURCE_DIR}/src"
 
-PACKAGES=(python3-venv python3-pip sqlite3 iproute2 passwd openssh-server ca-certificates tzdata)
-if [[ -n "${ACME_EMAIL}" ]]; then
-    PACKAGES+=(certbot)
-fi
+PACKAGES=(python3-venv python3-pip sqlite3 iproute2 passwd openssh-server ca-certificates tzdata nginx fail2ban certbot build-essential cmake)
 
 preflight() {
     "${PYTHON}" -m deizzen.installer preflight --source "${SOURCE_DIR}"
@@ -251,6 +220,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     [[ "${UPGRADE}" -eq 1 ]] && args+=(--upgrade)
     [[ "${FORCE_CONFIG}" -eq 1 ]] && args+=(--force-config)
     [[ -n "${SSH_WS_PORT}" ]] && args+=(--ssh-ws-port "${SSH_WS_PORT}")
+    [[ -n "${SSH_WS_RELAY_PORT}" ]] && args+=(--ssh-ws-relay-port "${SSH_WS_RELAY_PORT}")
     [[ -n "${SSH_WS_LISTENER_PORT}" ]] && args+=(--ssh-ws-listener-port "${SSH_WS_LISTENER_PORT}")
     [[ -n "${TROJAN_PORT}" ]] && args+=(--trojan-port "${TROJAN_PORT}")
     [[ -n "${VLESS_PORT}" ]] && args+=(--vless-port "${VLESS_PORT}")
@@ -260,18 +230,8 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
 fi
 
 if [[ "${UPGRADE}" -eq 0 ]] && [[ -f /etc/deizzen/deizzen.yaml ]]; then
-    if [[ "${ASSUME_YES}" -eq 1 ]]; then
-        UPGRADE=1
-    else
-        echo
-        echo "An existing DEIZZEN configuration was found at /etc/deizzen/deizzen.yaml."
-        read -r -p "Upgrade the existing installation and keep its data? [y/N] " answer
-        if [[ "${answer,,}" != "y" && "${answer,,}" != "yes" ]]; then
-            echo "cancelled"
-            exit 1
-        fi
-        UPGRADE=1
-    fi
+    # Unattended: an existing install is upgraded and its data is kept.
+    UPGRADE=1
 fi
 
 args=(apply --source "${SOURCE_DIR}" --timezone "${TIMEZONE}")
@@ -279,6 +239,7 @@ args=(apply --source "${SOURCE_DIR}" --timezone "${TIMEZONE}")
 [[ "${UPGRADE}" -eq 1 ]] && args+=(--upgrade)
 [[ "${FORCE_CONFIG}" -eq 1 ]] && args+=(--force-config)
 [[ -n "${SSH_WS_PORT}" ]] && args+=(--ssh-ws-port "${SSH_WS_PORT}")
+[[ -n "${SSH_WS_RELAY_PORT}" ]] && args+=(--ssh-ws-relay-port "${SSH_WS_RELAY_PORT}")
 [[ -n "${SSH_WS_LISTENER_PORT}" ]] && args+=(--ssh-ws-listener-port "${SSH_WS_LISTENER_PORT}")
 [[ -n "${TROJAN_PORT}" ]] && args+=(--trojan-port "${TROJAN_PORT}")
 [[ -n "${VLESS_PORT}" ]] && args+=(--vless-port "${VLESS_PORT}")
@@ -290,6 +251,22 @@ args=(apply --source "${SOURCE_DIR}" --timezone "${TIMEZONE}")
 echo
 echo "Verifying the installed tree..."
 "${PYTHON}" -m deizzen.installer verify
+
+XRAY_STATUS=0
+if [[ "${WITH_XRAY}" -eq 1 ]]; then
+    echo
+    echo "Installing the pinned Xray engine..."
+    if ! "${LAUNCHER}" provision xray --download; then
+        XRAY_STATUS=1
+    fi
+fi
+
+UDPGW_STATUS=0
+echo
+echo "Installing the pinned badvpn UDP gateway on 127.0.0.1:7300..."
+if ! "${LAUNCHER}" provision udpgw; then
+    UDPGW_STATUS=1
+fi
 
 SETUP_ARGS=()
 [[ "${WITH_XRAY}" -eq 1 ]] && SETUP_ARGS+=(--xray)
@@ -319,7 +296,7 @@ if [[ "${LAUNCH}" -eq 1 ]] && [[ -t 1 ]]; then
     echo "The console is ready. Run 'deizzen' to open the interactive menu."
 fi
 
-if [[ "${SETUP_STATUS}" -ne 0 ]]; then
+if [[ "${SETUP_STATUS}" -ne 0 || "${XRAY_STATUS}" -ne 0 || "${UDPGW_STATUS}" -ne 0 ]]; then
     echo
     echo "Installation finished with component failures. See the FAIL rows above." >&2
     exit 1

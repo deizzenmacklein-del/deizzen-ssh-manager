@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from . import theme
+
 BACK_KEY = "B"
 
 
@@ -33,6 +35,15 @@ class MenuOption:
         if self.numbered:
             return f"[{int(self.key):02d}] {self.label}"
         return f"[{self.key}] {self.label}"
+
+    def labelled(self) -> str:
+        """The line an operator sees: the key, the emoji label and the name."""
+        icon = theme.icon_for(self.action)
+        base = self.render()
+        if not icon:
+            return base
+        prefix, _, rest = base.partition(" ")
+        return f"{prefix} {icon} {rest}"
 
 
 BACK = MenuOption(BACK_KEY, "BACK TO MAIN MENU", "back")
@@ -270,4 +281,5 @@ def find(options: tuple[MenuOption, ...], choice: str) -> MenuOption | None:
 
 
 def labels(options: tuple[MenuOption, ...]) -> tuple[str, ...]:
-    return tuple(option.render() for option in options)
+    """One line per option, with the Cyber-Blue emoji label."""
+    return tuple(option.labelled() for option in options)

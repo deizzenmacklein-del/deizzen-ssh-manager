@@ -12,6 +12,7 @@ from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+from deizzen import theme as palette
 from deizzen.config import Config
 from deizzen.console import PLAIN, Theme, strip_ansi, usage_bar, visible_len
 from deizzen.dashboard import (
@@ -144,10 +145,11 @@ def test_usage_bar_is_bounded_at_zero_mid_and_full() -> None:
 
 def test_dashboard_matches_the_reference_shell_and_never_overflows(config: Config) -> None:
     text = rendered(config)
-    assert "◷" in text
+    assert "🕒" in text
     assert "Total Accounts" in text
-    assert "Powered by DEIZZEN" in text
-    assert "Prepared by DEIZZEN" in text
+    assert "👑 Powered by DEIZZEN" in text
+    assert "DB: ok" in text
+    assert "TZ:" in text
     for width in (40, 54, 78, 100):
         page = render_dashboard(make_data(), config, PLAIN, width)
         for line in page.splitlines():
@@ -232,7 +234,9 @@ def test_protocol_table_marks_inactive_and_unknown_honestly(config: Config) -> N
     assert "ACTIVE" in text
     assert "INACTIVE" in text
     assert "UNKNOWN" in text
-    assert "SSH-WS shares the SSH account list" in text
+    assert "SSH-WS" in text
+    # The explanatory paragraph under the table is gone from the dashboard.
+    assert "shares the SSH account list" not in text
 
 
 def test_dashboard_marks_missing_readings_as_unavailable(config: Config) -> None:
@@ -266,7 +270,7 @@ def test_dashboard_reports_missing_domain(config: Config) -> None:
 def test_colour_does_not_change_the_layout(config: Config) -> None:
     plain = rendered(config)
     coloured = rendered(config, Theme(enabled=True))
-    assert "\x1b[36m" in coloured
+    assert f"\x1b[{palette.BORDER}m" in coloured
     assert strip_ansi(coloured) == plain
 
 
@@ -277,13 +281,13 @@ def test_dashboard_fits_an_eighty_column_terminal(config: Config) -> None:
 
 
 def test_dashboard_wraps_long_values_instead_of_cutting_them(config: Config) -> None:
-    model = "q" * 120
+    model = "z" * 120
     snapshot = make_snapshot(host=replace(make_snapshot().host, cpu_model=model))
     text = render_dashboard(make_data(snapshot=snapshot), config, PLAIN, 60)
     for line in text.splitlines():
         assert len(line) <= 60
-    # The value is wrapped, never cut: 120 consecutive q's survive in groups of 3.
-    assert text.count("qqq") == 40
+    # The value is wrapped, never cut: all 120 z's survive.
+    assert text.count("z") == 120
 
 
 def test_database_info_label() -> None:
@@ -347,13 +351,13 @@ def test_receipt_contains_the_configured_connection_details(config: Config) -> N
     assert "SSH-WS port: 80 (relay service running)" in receipt
     assert "QUICK CONNECTION FORMAT (HTTP CUSTOM)" in receipt
     assert "panel.example.com:80@alice:correct-horse-battery" in receipt
-    assert "NGINX PAYLOAD" in receipt
-    assert "CONNECT panel.example.com:80 HTTP/1.1[crlf]" in receipt
-    assert "Host: panel.example.com:80[crlf]" in receipt
-    assert "HTTP CUSTOM PAYLOAD" in receipt
+    assert "PAYLOAD 2 (CONNECT)" in receipt
+    assert "CONNECT panel.example.com:GET HTTP/1.1[crlf]" in receipt
+    assert "Host:panel.example.com:80[crlf]" in receipt
+    assert "PAYLOAD 1 (GET WS)" in receipt
     assert "GET / HTTP/1.1[crlf]" in receipt
     assert "Host: panel.example.com[crlf]" in receipt
-    assert "Store the password securely" in receipt
+    assert "PASSWORD WARNING" not in receipt
 
 
 def test_receipt_marks_payloads_reference_only_when_the_relay_is_inactive(
@@ -369,9 +373,8 @@ def test_receipt_marks_payloads_reference_only_when_the_relay_is_inactive(
     )
     receipt = build_ssh_receipt(make_account(), "correct-horse-battery", context, config.tz, NOW)
     assert "relay service is NOT running" in receipt
-    assert "will not connect yet" in receipt
-    assert "REFERENCE ONLY" in receipt
-    assert "NGINX PAYLOAD" in receipt
+    assert "Relay service: NOT RUNNING" in receipt
+    assert "PAYLOAD 2 (CONNECT)" in receipt
 
 
 def test_receipt_omits_the_password_when_it_is_not_known(config: Config) -> None:
@@ -396,9 +399,8 @@ def test_receipt_says_what_is_missing_instead_of_inventing_values(config: Config
 def test_receipt_omits_the_payload_when_the_relay_is_not_configured(config: Config) -> None:
     context = ReceiptContext(host="panel.example.com", ip_address="203.0.113.10", ssh_port=22)
     receipt = build_ssh_receipt(make_account(), "correct-horse-battery", context, config.tz, NOW)
-    assert "NGINX PAYLOAD" not in receipt
-    assert "HTTP CUSTOM PAYLOAD" not in receipt
-    assert "No Nginx or HTTP Custom payload is offered" in receipt
+    assert "PAYLOAD 2 (CONNECT)" not in receipt
+    assert "PAYLOAD 1 (GET WS)" not in receipt
     assert "not configured (no relay port is set" in receipt
 
 
@@ -411,15 +413,15 @@ def test_quick_connection_brackets_ipv6_and_joins_details() -> None:
 
 def test_nginx_payload_uses_the_configured_host_and_port() -> None:
     payload = build_nginx_payload("panel.example.com", 80)
-    assert payload.startswith("CONNECT panel.example.com:80 HTTP/1.1[crlf]")
-    assert "Host: panel.example.com:80[crlf]" in payload
+    assert payload.startswith("CONNECT panel.example.com:GET HTTP/1.1[crlf]")
+    assert "Host:panel.example.com:80[crlf]" in payload
 
 
-def test_receipt_warns_about_a_weak_accepted_password(config: Config) -> None:
+def test_receipt_prints_no_password_warning(config: Config) -> None:
     context = ReceiptContext(host="panel.example.com", ip_address="203.0.113.10", ssh_port=22)
     receipt = build_ssh_receipt(make_account(), "short", context, config.tz, NOW)
-    assert "PASSWORD WARNING" in receipt
-    assert "shorter than 8 characters" in receipt
+    assert "PASSWORD WARNING" not in receipt
+    assert "shorter than 8 characters" not in receipt
 
 
 def test_dry_run_receipt_is_labelled(config: Config) -> None:
@@ -510,10 +512,12 @@ def test_dashboard_says_account_usage_is_not_measured_yet(config: Config) -> Non
 
 
 def test_dashboard_keeps_server_and_account_traffic_apart(config: Config) -> None:
-    text = rendered(config, usage=make_usage())
-    footer = flat(text)
-    assert "measured from interface counters" in footer
-    assert "never derived from the server total" in footer
+    text = flat(rendered(config, usage=make_usage()))
+    assert "NETWORK PERFORMANCE" in text
+    assert "Accounts Measured" in text
+    assert "Daily Total" in text
+    # Server traffic and per-account figures stay in different panels.
+    assert text.index("Daily Total") < text.index("Accounts Measured")
 
 
 def test_dashboard_reports_disabled_quota_enforcement_honestly(config: Config) -> None:

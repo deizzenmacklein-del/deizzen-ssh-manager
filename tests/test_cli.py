@@ -131,8 +131,8 @@ def test_dry_run_create_prints_a_receipt(
     assert "SSH port: 22" in out
     assert "QUICK CONNECTION FORMAT (HTTP CUSTOM)" in out
     assert "panel.example.com:80@alice:correct-horse-battery" in out
-    assert "NGINX PAYLOAD" in out
-    assert "HTTP CUSTOM PAYLOAD" in out
+    assert "PAYLOAD 2 (CONNECT)" in out
+    assert "PAYLOAD 1 (GET WS)" in out
 
 
 def test_dry_run_creates_no_account_record(
@@ -202,7 +202,7 @@ def test_full_lifecycle_through_the_cli(
 
     code, out, _ = run(capsys, "show", "alice")
     assert code == 0
-    assert "/bin/bash" in out
+    assert "/usr/sbin/nologin" in out
 
     code, out, _ = run(capsys, "suspend", "alice")
     assert code == 0
@@ -210,7 +210,7 @@ def test_full_lifecycle_through_the_cli(
 
     code, out, _ = run(capsys, "activate", "alice")
     assert code == 0
-    assert host.users["alice"].shell == "/bin/bash"
+    assert host.users["alice"].shell == "/usr/sbin/nologin"
 
     code, out, _ = run(capsys, "renew", "alice", "-e", "90d")
     assert code == 0
@@ -312,14 +312,14 @@ def test_invalid_username_is_reported(
     assert "username" in err
 
 
-def test_short_password_is_accepted_with_a_warning(
+def test_short_password_is_accepted_without_a_warning(
     installation: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("sys.stdin", io.StringIO("short\n"))
     code, out, _ = create_account(capsys, "alice")
     assert code == 0
-    assert "PASSWORD WARNING" in out
-    assert "shorter than 8 characters" in out
+    assert "PASSWORD WARNING" not in out
+    assert "shorter than 8 characters" not in out
 
 
 def test_mutations_need_root_unless_dry_run(

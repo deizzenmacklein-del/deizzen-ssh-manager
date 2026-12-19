@@ -301,7 +301,7 @@ def account_list_page(
                 online,
             ]
         )
-    label = "ACCOUNT LIST" if protocol is Protocol.SSH else f"{protocol.label} ACCOUNT LIST"
+    label = "📋 ACCOUNT LIST" if protocol is Protocol.SSH else f"📋 {protocol.label} ACCOUNT LIST"
     title = label if pages == 1 else f"{label} (PAGE {current} OF {pages})"
     if protocol is Protocol.SSH:
         notes = [
@@ -404,7 +404,7 @@ def limits_screen(context: AppContext, theme: Theme | None = None, width: int | 
     blocks = [
         "\n".join(
             console.panel(
-                "CONNECTION LIMITS (PAM maxlogins)",
+                "📱 CONNECTION LIMITS (PAM maxlogins)",
                 [
                     (
                         "PAM enforcement",
@@ -439,7 +439,7 @@ def limits_screen(context: AppContext, theme: Theme | None = None, width: int | 
                     rows,
                     stream,
                     _width(width),
-                    title="PER-ACCOUNT LIMITS",
+                    title="📱 PER-ACCOUNT LIMITS",
                     notes=[
                         stream.dim(
                             "A limit is enforced when a login session starts. Lowering a "
@@ -516,7 +516,7 @@ def server_screen(context: AppContext, theme: Theme | None = None, width: int | 
     blocks.append(
         "\n".join(
             console.panel(
-                "APPLICATION STATE",
+                "⚙ APPLICATION STATE",
                 [
                     ("SSH port", f"{port}" if port else "unknown"),
                     ("Port source", source or "not detected"),
@@ -546,7 +546,7 @@ def settings_screen(
     blocks = [
         "\n".join(
             console.panel(
-                "SETTINGS",
+                "🔒 SETTINGS",
                 [(key, stream.value(value)) for key, value in rows],
                 stream,
                 _width(width),
@@ -554,7 +554,7 @@ def settings_screen(
         ),
         "\n".join(
             console.boxed(
-                "HOW TO CHANGE A SETTING",
+                "🛠 HOW TO CHANGE A SETTING",
                 [
                     "Primary domain : use [01] CHANGE SERVER DOMAIN in More Actions, or",
                     "                 'deizzen domain set <domain>'.",
@@ -601,7 +601,7 @@ def protocol_config_screen(
                 rows,
                 stream,
                 _width(width),
-                title="PROTOCOL & PORT CONFIGURATION",
+                title="🧩 PROTOCOL & PORT CONFIGURATION",
                 notes=[
                     stream.dim(
                         "Ports come from sshd_config for SSH and from deizzen.yaml for "
@@ -638,7 +638,7 @@ def relay_screen(context: AppContext, theme: Theme | None = None, width: int | N
     lines = relay_status_text(context).splitlines()
     return "\n".join(
         console.boxed(
-            "SSH-WEBSOCKET RELAY",
+            "🔌 SSH-WEBSOCKET RELAY",
             lines,
             _theme(theme),
             _width(width),
@@ -659,7 +659,7 @@ def welcome_screen(
     stream = _theme(theme)
     return "\n".join(
         console.boxed(
-            "WELCOME MESSAGE MANAGEMENT",
+            "💬 WELCOME MESSAGE MANAGEMENT",
             [
                 *welcome_status_text(context).splitlines(),
                 f"Other files: {_files_present(MOTD_FILES)}",
@@ -771,15 +771,15 @@ def automation_screen(
         ("Last failed health", _moment(report.last_health_failure, context)),
     ]
     blocks = [
-        "\n".join(console.panel("AUTOMATIC SAMPLING", sampling_rows, stream, _width(width))),
-        "\n".join(console.panel("SCHEDULED EXPIRY", expiry_rows, stream, _width(width))),
-        "\n".join(console.panel("SCHEDULED HEALTH", health_rows, stream, _width(width))),
+        "\n".join(console.panel("📈 AUTOMATIC SAMPLING", sampling_rows, stream, _width(width))),
+        "\n".join(console.panel("⌛ SCHEDULED EXPIRY", expiry_rows, stream, _width(width))),
+        "\n".join(console.panel("🩺 SCHEDULED HEALTH", health_rows, stream, _width(width))),
     ]
     if timezone_check.status is CheckStatus.WARN:
         blocks.append(
             "\n".join(
                 console.boxed(
-                    "TIMEZONE MISMATCH",
+                    "⏰ TIMEZONE MISMATCH",
                     [
                         stream.yellow(timezone_check.detail),
                         "",
@@ -830,7 +830,7 @@ def automation_screen(
         blocks.append(
             "\n".join(
                 console.boxed(
-                    "DUE FOR REVOCATION NOW",
+                    "⌛ DUE FOR REVOCATION NOW",
                     [stream.green("Nothing is due; every expired account is already revoked.")],
                     stream,
                     _width(width),
@@ -848,7 +848,7 @@ def automation_screen(
                     ],
                     stream,
                     _width(width),
-                    title="NEXT EXPIRIES",
+                    title="📅 NEXT EXPIRIES",
                 )
             )
         )

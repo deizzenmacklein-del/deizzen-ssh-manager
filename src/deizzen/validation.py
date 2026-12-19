@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation
 
 from .errors import ValidationError
 
@@ -51,6 +52,7 @@ RESERVED_USERNAMES = frozenset(
         "administrator",
         "postgres",
         "mysql",
+        "deizzen-xray",
     }
 )
 
@@ -63,15 +65,15 @@ FORBIDDEN_PASSWORD_CHARS = (":", "\r", "\n", "\x00")
 
 DOMAIN_LABEL_PATTERN = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
 
-#: Weak-password threshold used for a warning, not for rejection. DEIZZEN does
-#: not impose a password policy: the administrator chooses the password, and the
-#: only hard rules are the ones chpasswd cannot represent safely.
-WEAK_PASSWORD_LENGTH = 8
 MAX_PASSWORD_LENGTH = 128
 
 #: Upper bound for a stored simultaneous-login limit. A larger number is
 #: indistinguishable from "unlimited" and is more likely to be a typo.
 MAX_CONNECTIONS = 1000
+
+#: Sanity bounds so extreme input cannot overflow a date or integer.
+MAX_EXPIRY_DAYS = 365 * 200
+MAX_QUOTA_BYTES = 1024 * 1024**4
 
 _SIZE_SUFFIXES = {
     "b": 1,
@@ -113,7 +115,7 @@ def validate_password(password: str, username: str = "") -> str:
     DEIZZEN deliberately does not enforce a complexity policy: the
     administrator picks the password. The only rejections are values that cannot
     be represented safely in the ``user:password`` record passed to chpasswd on
-    stdin. Weak passwords are reported as a warning on the receipt instead.
+    stdin. No opinion about password strength is printed anywhere.
     """
     if not password:
         raise ValidationError("password is required")
@@ -123,31 +125,6 @@ def validate_password(password: str, username: str = "") -> str:
         if char in password:
             raise ValidationError("password must not contain ':', carriage return or newline")
     return password
-
-
-def password_warnings(password: str, username: str = "") -> tuple[str, ...]:
-    """Advisory warnings about a password that was accepted.
-
-    These never block an operation. They exist so the administrator sees the
-    consequence of a weak choice on the account receipt.
-    """
-    warnings: list[str] = []
-    if len(password) < WEAK_PASSWORD_LENGTH:
-        warnings.append(
-            f"shorter than {WEAK_PASSWORD_LENGTH} characters; DEIZZEN does not enforce "
-            "a password policy, so this is only a recommendation"
-        )
-    if len(set(password)) < 4:
-        warnings.append("uses very few different characters")
-    if username and password.lower() == username.lower():
-        warnings.append("is the same as the username")
-    if password != password.strip():
-        warnings.append("starts or ends with whitespace, which clients may strip")
-    if "@" in password:
-        warnings.append(
-            "contains '@', which can make the one-line host:port@user:password field ambiguous"
-        )
-    return tuple(warnings)
 
 
 def validate_domain(domain: str) -> str:
@@ -195,7 +172,12 @@ def parse_expiry(value: str, today: date | None = None) -> date | None:
         raise ValidationError("expiry period must be greater than zero")
     unit = match.group(2) or "d"
     days = {"d": 1, "w": 7, "m": 30}[unit]
-    return reference + timedelta(days=amount * days)
+    if amount * days > MAX_EXPIRY_DAYS:
+        raise ValidationError(f"expiry period must be at most {MAX_EXPIRY_DAYS} days")
+    try:
+        return reference + timedelta(days=amount * days)
+    except OverflowError as exc:
+        raise ValidationError("expiry date is out of range") from exc
 
 
 def parse_quota(value: str) -> int | None:
@@ -210,11 +192,18 @@ def parse_quota(value: str) -> int | None:
     match = re.fullmatch(r"(\d+(?:\.\d+)?)([a-z]+)?", text)
     if not match:
         raise ValidationError("quota must be a number with an optional unit, e.g. 50G")
-    amount = float(match.group(1))
     suffix = match.group(2) or "b"
     if suffix not in _SIZE_SUFFIXES:
         raise ValidationError(f"unknown quota unit {suffix!r}; use B, K, M, G or T")
+    if len(match.group(1)) > 30:
+        raise ValidationError("quota is too large; use at most 1024T")
+    try:
+        amount = Decimal(match.group(1))
+    except InvalidOperation as exc:
+        raise ValidationError("quota must be a number with an optional unit, e.g. 50G") from exc
     total = int(amount * _SIZE_SUFFIXES[suffix])
+    if total > MAX_QUOTA_BYTES:
+        raise ValidationError("quota is too large; use at most 1024T")
     if total <= 0:
         raise ValidationError(
             "quota must be greater than zero; write 'unlimited' for an account without a quota"

@@ -110,7 +110,6 @@ def test_parse_request_accepts_a_websocket_upgrade() -> None:
         (lambda text: text.replace("GET ", "POST "), "GET"),
         (lambda text: text.replace("/orbit", "/other"), "only serves"),
         (lambda text: text.replace("Upgrade: websocket", "Upgrade: h2c"), "websocket"),
-        (lambda text: text.replace("Sec-WebSocket-Version: 13", "Sec-WebSocket-Version: 12"), "13"),
         (lambda text: text.replace("Host: panel.example.com\r\n", ""), "Host"),
     ],
 )
@@ -544,3 +543,21 @@ def test_connect_rejects_a_target_without_a_port() -> None:
             b"CONNECT panel.example.com HTTP/1.1\r\nHost: panel.example.com\r\n\r\n",
             "/orbit",
         )
+
+
+def test_parse_request_accepts_connect_with_literal_get_target() -> None:
+    request = relay._parse_request(
+        b"CONNECT panel.example.com:443:GET HTTP/1.1\r\nHost:panel.example.com:443\r\n\r\n",
+        "/orbit",
+    )
+    assert request.method == "CONNECT"
+
+
+def test_parse_request_accepts_tolerant_websocket_handshake() -> None:
+    request = relay._parse_request(
+        b"GET / HTTP/1.0\r\nHost: panel.example.com\r\nUpgrade: websocket\r\n"
+        b"Connection: Upgrade\r\nX-Forwarded-For: 1.2.3.4\r\nX-Forwarded-For: 5.6.7.8\r\n\r\n",
+        "/",
+    )
+    assert request.method == "GET"
+    assert "sec-websocket-key" not in request.headers

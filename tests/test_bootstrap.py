@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from deizzen import bootstrap, commands
+from deizzen import bootstrap, commands, tunnelcheck
 from deizzen.config import Config
 from deizzen.config_writer import write_settings
 from deizzen.database import Database
@@ -128,6 +128,13 @@ def fake_commands(monkeypatch: pytest.MonkeyPatch, calls: list[str]) -> None:
     monkeypatch.setattr(commands, "ssh_ws_listener_add", add_listener)
     monkeypatch.setattr(commands, "relay_install", install_relay)
     monkeypatch.setattr(commands, "schedule_install", record("schedule.install"))
+    monkeypatch.setattr(
+        commands,
+        "tunnel_verification",
+        lambda context: tunnelcheck.TunnelReport(
+            (tunnelcheck.TunnelCheck("Nginx TLS front end", "OK", "test"),)
+        ),
+    )
 
 
 def test_components_are_configured_in_dependency_order(
@@ -170,9 +177,16 @@ def test_trojan_is_skipped_when_no_certificate_exists(
     context = make_context(tmp_path, monkeypatch)
     calls: list[str] = []
     fake_commands(monkeypatch, calls)
+    cert = tmp_path / "self.crt"
+    key = tmp_path / "self.key"
+    cert.write_text("certificate", encoding="utf-8")
+    key.write_text("key", encoding="utf-8")
+    monkeypatch.setattr(bootstrap, "_self_signed_pair", lambda context: (cert, key))
     report = bootstrap.run_setup(context, bootstrap.SetupOptions(xray=True))
-    assert calls == ["xray.install", "xray.setup.vless", "xray.setup.vmess"]
-    assert any("Trojan needs TLS" in step.detail for step in report.steps if step.state == "SKIP")
+    assert "xray.install" in calls
+    for protocol in ("vless", "vmess", "trojan"):
+        assert f"xray.setup.{protocol}" in calls
+    assert any("self-signed" in step.detail for step in report.steps)
 
 
 def test_a_failed_listener_does_not_start_the_relay(
@@ -225,6 +239,37 @@ def test_dry_run_does_not_publish_a_certificate(
     assert calls == ["tls.issue"]
     assert not (context.config.paths.config_file.parent / "tls").exists()
     assert not report.failed
+
+
+def test_the_firewall_keeps_udpgw_on_loopback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = make_context(tmp_path, monkeypatch)
+
+    class UfwRunner(NoopRunner):
+        def run(self, command: Command) -> CommandResult:
+            self.commands.append(command)
+            if command.argv[:2] == ("ufw", "status"):
+                return CommandResult(command=command, returncode=0, stdout="Status: active\n")
+            return CommandResult(command=command, returncode=0, stdout="")
+
+    runner = UfwRunner()
+    context.runner = runner
+    collector = bootstrap._Collector()
+    bootstrap._open_firewall(context, collector)
+    public_7300 = [
+        command.argv
+        for command in runner.commands
+        if command.argv[:2] == ("ufw", "allow") and "7300/tcp" in command.argv
+    ]
+    assert public_7300 == []
+    loopback = [
+        command.argv
+        for command in runner.commands
+        if "7300" in command.argv and "lo" in command.argv
+    ]
+    assert len(loopback) == 1
+    assert any("7300 (loopback only)" in step.detail for step in collector.steps)
 
 
 def test_a_half_supplied_certificate_pair_is_refused() -> None:

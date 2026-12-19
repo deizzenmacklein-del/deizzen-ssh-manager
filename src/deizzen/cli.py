@@ -57,6 +57,7 @@ from .commands import (
     nginx_status_text,
     port_report,
     prompt_password,
+    provision_udpgw,
     provision_xray_download,
     provision_xray_engine,
     read_password_from_stdin,
@@ -92,6 +93,7 @@ from .commands import (
     tls_issue,
     tls_renew,
     tls_status_text,
+    tunnel_verification_text,
     verify_backup,
     welcome_clear,
     welcome_disable,
@@ -351,6 +353,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     nginx_subparsers.add_parser("remove", help="remove the managed site and reload Nginx")
 
+    verify = subparsers.add_parser(
+        "verify", help="check that Nginx and Xray answer the tunnel handshake"
+    )
+    verify_subparsers = verify.add_subparsers(dest="action", required=True)
+    verify_subparsers.add_parser(
+        "tunnels", help="upgrade every managed WebSocket path through the public port"
+    )
+
     tls = subparsers.add_parser("tls", help="inspect, issue or renew a TLS certificate")
     tls_subparsers = tls.add_subparsers(dest="action", required=True)
     tls_subparsers.add_parser("status", help="show dates, key match and chain state")
@@ -487,6 +497,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     provision_xray_parser.add_argument(
         "--force", action="store_true", help="replace an existing binary with a different digest"
+    )
+    provision_udpgw_parser = provision_subparsers.add_parser(
+        "udpgw", help="build and install the managed badvpn UDP gateway"
+    )
+    provision_udpgw_parser.add_argument(
+        "--force", action="store_true", help="rebuild and replace the existing binary"
     )
     provision_tls_parser = provision_subparsers.add_parser(
         "tls", help="find or apply an existing certificate pair"
@@ -1007,6 +1023,11 @@ def _dispatch(
     if args.command == "nginx":
         return _dispatch_nginx(args, context)
 
+    if args.command == "verify":
+        report = tunnel_verification_text(context)
+        print(report)
+        return EXIT_ERROR if "  FAIL  " in report else EXIT_OK
+
     if args.command == "tls":
         if args.action == "status":
             print(tls_status_text(context))
@@ -1276,6 +1297,9 @@ def _dispatch(
                     force=args.force,
                 )
             )
+            return EXIT_OK
+        if args.action == "udpgw":
+            print(provision_udpgw(context, force=args.force))
             return EXIT_OK
         if args.action == "tls":
             if (args.cert is None) != (args.key is None):

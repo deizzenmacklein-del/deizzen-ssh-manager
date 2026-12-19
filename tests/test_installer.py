@@ -208,11 +208,28 @@ def test_existing_config_is_preserved_on_upgrade(tmp_path: Path) -> None:
         runner=runner,
         report=good_preflight(),
     )
-    assert paths.config_file.read_text(encoding="utf-8") == before
-    assert paths.config_file in report.preserved
-    assert report.domain == "old.example.com"
-    assert "domain  : old.example.com" in report.render()
+    after = paths.config_file.read_text(encoding="utf-8")
+    assert after != before
+    assert 'primary_domain: "new.example.com"' in after
+    assert "ssh_ws_port:" in after and "nginx_enabled:" in after
+    assert report.domain == "new.example.com"
+    assert "domain  : new.example.com" in report.render()
     assert report.safety_copy is not None and report.safety_copy.is_file()
+
+
+def test_upgrade_merge_enables_nginx_tls_and_a_loopback_relay() -> None:
+    merged = installer._merge_config_text(
+        "primary_domain: old.example.com\nssh_ws_port: 80\n"
+        "ssh_ws_listener_port: 10022\nnginx_enabled: false\n",
+        None,
+        installer.InstallPorts(),
+    )
+    assert "ssh_ws_port: 443" in merged
+    assert "ssh_ws_relay_port: 10080" in merged
+    assert "ssh_ws_bind: 127.0.0.1" in merged
+    assert "nginx_enabled: true" in merged
+    assert "nginx_tls_cert: /etc/deizzen/tls/orbit.crt" in merged
+    assert "nginx_tls_key: /etc/deizzen/tls/orbit.key" in merged
 
 
 def test_dry_run_reports_the_domain_it_would_preserve(tmp_path: Path) -> None:
@@ -385,7 +402,7 @@ def test_preflight_imports_without_pyyaml(tmp_path: Path) -> None:
 
 def test_default_ports_are_kept_when_they_are_free() -> None:
     ports = installer.select_installation_ports({22: "sshd"})
-    assert (ports.ssh_ws, ports.ssh_ws_listener) == (80, 10022)
+    assert (ports.ssh_ws, ports.ssh_ws_relay, ports.ssh_ws_listener) == (443, 10080, 10022)
     assert (ports.xray_trojan, ports.xray_vless, ports.xray_vmess) == (8443, 8444, 8445)
     assert ports.xray_api == 10085
     assert not ports.warnings
@@ -393,27 +410,40 @@ def test_default_ports_are_kept_when_they_are_free() -> None:
 
 def test_busy_defaults_are_replaced_and_explained() -> None:
     ports = installer.select_installation_ports(
-        {80: "nginx", 10022: "other", 8443: "xray", 10085: "old"}
+        {443: "nginx", 10080: "old-relay", 10022: "other", 8443: "xray", 10085: "old"}
     )
-    assert ports.ssh_ws == 8080
+    assert ports.ssh_ws == 2083
+    assert ports.ssh_ws_relay == 10081
     assert ports.ssh_ws_listener == 10023
     assert ports.xray_trojan == 8446
     assert ports.xray_api == 10086
-    assert any("80" in warning and "nginx" in warning for warning in ports.warnings)
+    assert any("443" in warning and "nginx" in warning for warning in ports.warnings)
 
 
 def test_an_explicit_busy_port_is_refused() -> None:
     with pytest.raises(installer.InstallError, match="already in use by nginx"):
-        installer.select_installation_ports({80: "nginx"}, installer.RequestedPorts(ssh_ws=80))
+        installer.select_installation_ports({443: "nginx"}, installer.RequestedPorts(ssh_ws=443))
 
 
-def test_http01_reserves_port_80_and_chooses_8080() -> None:
+def test_http01_reserves_port_80_and_keeps_tls_on_443() -> None:
     ports = installer.select_installation_ports({}, http_challenge=True)
-    assert ports.ssh_ws == 8080
+    assert ports.ssh_ws == 443
     with pytest.raises(installer.InstallError, match="port 80 must stay free"):
         installer.select_installation_ports(
             {}, installer.RequestedPorts(ssh_ws=80), http_challenge=True
         )
+
+
+def test_rendered_config_enables_nginx_tls_with_loopback_relay() -> None:
+    import yaml
+
+    parsed = yaml.safe_load(installer.render_config("panel.example.com", "UTC"))
+    assert parsed["nginx_enabled"] is True
+    assert parsed["ssh_ws_port"] == 443
+    assert parsed["ssh_ws_relay_port"] == 10080
+    assert parsed["ssh_ws_bind"] == "127.0.0.1"
+    assert parsed["nginx_tls_cert"] == "/etc/deizzen/tls/orbit.crt"
+    assert parsed["nginx_tls_key"] == "/etc/deizzen/tls/orbit.key"
 
 
 def test_install_writes_selected_ports_and_reports_dns(tmp_path: Path) -> None:
@@ -423,18 +453,21 @@ def test_install_writes_selected_ports_and_reports_dns(tmp_path: Path) -> None:
         installer.InstallOptions(source=REPO, paths=paths, domain="panel.example.com"),
         runner=runner,
         report=good_preflight(),
-        listeners={80: "nginx", 8443: "old-xray"},
+        listeners={443: "nginx", 10080: "old-relay", 8443: "old-xray"},
         host_addresses=("203.0.113.10",),
         dns_lookup=lambda host: ["203.0.113.10"],
     )
     text = paths.config_file.read_text(encoding="utf-8")
-    assert "ssh_ws_port: 8080" in text
+    assert "ssh_ws_port: 2083" in text
+    assert "ssh_ws_relay_port: 10081" in text
+    assert "ssh_ws_bind: 127.0.0.1" in text
     assert "ssh_ws_listener_port: 10022" in text
+    assert "nginx_enabled: true" in text
     assert "xray_trojan_port: 8446" in text
     assert "xray_vless_port: 8444" in text
     assert report.dns is not None and report.dns.ok
     assert "203.0.113.10" in report.render()
-    assert "8080" in report.render()
+    assert "2083" in report.render()
 
 
 def test_a_dns_mismatch_is_a_warning_not_an_install_failure(tmp_path: Path) -> None:
@@ -471,3 +504,6 @@ def test_shell_installer_parses_and_documents_the_component_flags() -> None:
     assert help_text.returncode == 0
     for flag in ("--with-xray", "--with-relay", "--with-schedule", "--acme-email", "--ssh-ws-port"):
         assert flag in help_text.stdout
+    script = (REPO / "scripts" / "install.sh").read_text(encoding="utf-8")
+    assert "provision udpgw" in script
+    assert "build-essential" in script and "cmake" in script

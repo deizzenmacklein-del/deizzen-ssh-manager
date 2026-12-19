@@ -11,7 +11,6 @@ import pytest
 from deizzen.errors import BackendError, VerificationError
 from deizzen.run import Command, DryRunRunner
 from deizzen.ssh_manager import (
-    LOGIN_SHELL,
     NON_LOGIN_SHELL,
     LinuxAccountBackend,
     parse_chage_expiry,
@@ -165,7 +164,7 @@ class TestLinuxAccountBackend:
         backend.suspend("alice")
         backend.activate("alice", expires_on=date(2027, 1, 1))
         assert fake_host.users["alice"].locked is False
-        assert fake_host.users["alice"].shell == LOGIN_SHELL
+        assert fake_host.users["alice"].shell == NON_LOGIN_SHELL
         assert fake_host.users["alice"].expires_on == "2027-01-01"
 
     def test_set_expiry_uses_minus_one_for_never(self, fake_host: FakeHost) -> None:

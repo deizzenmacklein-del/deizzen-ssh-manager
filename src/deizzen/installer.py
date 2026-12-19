@@ -19,6 +19,7 @@ virtual environment (and PyYAML) exists.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -70,7 +71,8 @@ INSTALL_COMMAND_TIMEOUT = 900.0
 #: the preferred port; the rest are tried in order when it is already occupied.
 #: 80 is skipped when an HTTP-01 certificate is planned, because the challenge
 #: (or the web server that serves it) needs port 80 and later renewals repeat it.
-SSH_WS_CANDIDATES = (80, 8080, 2082, 8880, 8081)
+SSH_WS_CANDIDATES = (443, 8443, 2083, 2087, 2096, 8080)
+SSH_WS_RELAY_CANDIDATES = (10080, 10081, 10082, 10083, 10084)
 SSH_WS_LISTENER_CANDIDATES = (10022, 10023, 10024, 10025)
 XRAY_CANDIDATES = {
     "trojan": (8443, 8446, 8447, 8448, 8843, 9443),
@@ -158,6 +160,7 @@ class RequestedPorts:
     """Ports the administrator asked for; ``None`` means choose a free default."""
 
     ssh_ws: int | None = None
+    ssh_ws_relay: int | None = None
     ssh_ws_listener: int | None = None
     trojan: int | None = None
     vless: int | None = None
@@ -169,7 +172,8 @@ class RequestedPorts:
 class InstallPorts:
     """The listeners the installer writes into ``deizzen.yaml``."""
 
-    ssh_ws: int = 80
+    ssh_ws: int = 443
+    ssh_ws_relay: int = 10080
     ssh_ws_listener: int = 10022
     xray_trojan: int = 8443
     xray_vless: int = 8444
@@ -179,7 +183,8 @@ class InstallPorts:
 
     def rows(self) -> tuple[tuple[str, str], ...]:
         return (
-            ("SSH-WS public", str(self.ssh_ws)),
+            ("SSH-WS public", f"{self.ssh_ws} (Nginx TLS)"),
+            ("SSH-WS relay", f"127.0.0.1:{self.ssh_ws_relay}"),
             ("SSH-WS sshd", f"127.0.0.1:{self.ssh_ws_listener}"),
             ("Trojan", str(self.xray_trojan)),
             ("VLESS", str(self.xray_vless)),
@@ -390,6 +395,16 @@ def select_installation_ports(
         warnings.append(warning)
     if http_challenge and ssh_ws == 80:  # pragma: no cover - guarded above
         raise InstallError("SSH-WS: port 80 is reserved for the HTTP-01 certificate")
+    relay, warning = _pick_port(
+        "SSH-WS relay",
+        SSH_WS_RELAY_CANDIDATES,
+        occupied,
+        chosen,
+        wanted.ssh_ws_relay,
+    )
+    chosen.add(relay)
+    if warning:
+        warnings.append(warning)
     listener, warning = _pick_port(
         "SSH-WS sshd listener",
         SSH_WS_LISTENER_CANDIDATES,
@@ -429,6 +444,7 @@ def select_installation_ports(
         warnings.append(warning)
     return InstallPorts(
         ssh_ws=ssh_ws,
+        ssh_ws_relay=relay,
         ssh_ws_listener=listener,
         xray_trojan=proxies["trojan"],
         xray_vless=proxies["vless"],
@@ -509,6 +525,7 @@ def _ports_from_config(path: Path) -> InstallPorts:
 
     return InstallPorts(
         ssh_ws=number("ssh_ws_port", defaults.ssh_ws),
+        ssh_ws_relay=number("ssh_ws_relay_port", defaults.ssh_ws_relay),
         ssh_ws_listener=number("ssh_ws_listener_port", defaults.ssh_ws_listener),
         xray_trojan=number("xray_trojan_port", defaults.xray_trojan),
         xray_vless=number("xray_vless_port", defaults.xray_vless),
@@ -756,7 +773,12 @@ maintenance_time: "00:15"
 # ssh_port: 22
 # payload_host: panel.example.com
 ssh_ws_port: {ssh_ws_port}
+ssh_ws_relay_port: {ssh_ws_relay_port}
+ssh_ws_bind: 127.0.0.1
 ssh_ws_listener_port: {ssh_ws_listener_port}
+nginx_enabled: true
+nginx_tls_cert: /etc/deizzen/tls/orbit.crt
+nginx_tls_key: /etc/deizzen/tls/orbit.key
 
 # Xray is configured by 'deizzen setup --xray'. Each protocol has its own
 # listener; the API stays on loopback.
@@ -782,6 +804,7 @@ def render_config(
         timezone=json.dumps(timezone),
         environment=json.dumps(environment),
         ssh_ws_port=selected.ssh_ws,
+        ssh_ws_relay_port=selected.ssh_ws_relay,
         ssh_ws_listener_port=selected.ssh_ws_listener,
         xray_api=selected.xray_api,
         xray_trojan_port=selected.xray_trojan,
@@ -808,6 +831,85 @@ export DEIZZEN_SECRETS_DIR={_shell_quote(paths.secrets_dir)}
 export DEIZZEN_SYSTEMD_DIR={_shell_quote(paths.systemd_dir)}
 exec {_shell_quote(paths.app_dir / "venv" / "bin" / "python")} -m deizzen "$@"
 """
+
+
+def host_timezone() -> str:
+    """Read the VPS local timezone; fall back to UTC when it is unavailable."""
+    for candidate in (Path("/etc/timezone"), Path("/var/lib/dbus/machine-id")):
+        if candidate.name != "timezone":
+            continue
+        try:
+            value = candidate.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if value:
+            try:
+                from zoneinfo import ZoneInfo
+
+                ZoneInfo(value)
+            except (KeyError, ValueError):
+                continue
+            return value
+    target = Path("/etc/localtime")
+    with contextlib.suppress(OSError):
+        resolved = str(target.resolve())
+        marker = "/zoneinfo/"
+        if marker in resolved:
+            value = resolved.split(marker, 1)[1]
+            try:
+                from zoneinfo import ZoneInfo
+
+                ZoneInfo(value)
+                return value
+            except (KeyError, ValueError):
+                pass
+    return "UTC"
+
+
+def _merge_config_text(text: str, domain: str | None, ports: InstallPorts) -> str:
+    """Merge missing installer keys into an existing deizzen.yaml."""
+    lines = text.splitlines()
+    present: set[str] = set()
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        key = stripped.partition(":")[0].strip()
+        present.add(key)
+        if key == "primary_domain" and domain:
+            lines[index] = f"primary_domain: {json.dumps(domain)}"
+    defaults: tuple[tuple[str, object], ...] = (
+        ("ssh_ws_port", ports.ssh_ws),
+        ("ssh_ws_relay_port", ports.ssh_ws_relay),
+        ("ssh_ws_bind", "127.0.0.1"),
+        ("ssh_ws_listener_port", ports.ssh_ws_listener),
+        ("xray_api", f"127.0.0.1:{ports.xray_api}"),
+        ("xray_trojan_port", ports.xray_trojan),
+        ("xray_vless_port", ports.xray_vless),
+        ("xray_vmess_port", ports.xray_vmess),
+        ("nginx_enabled", "true"),
+        ("nginx_tls_cert", "/etc/deizzen/tls/orbit.crt"),
+        ("nginx_tls_key", "/etc/deizzen/tls/orbit.key"),
+    )
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        key, _, raw_value = stripped.partition(":")
+        key = key.strip()
+        value = raw_value.strip().strip('"').strip("'")
+        if key in {"nginx_enabled", "ssh_ws_bind"}:
+            lines[index] = f"{key}: {'true' if key == 'nginx_enabled' else '127.0.0.1'}"
+        elif key == "ssh_ws_port" and value == "80":
+            lines[index] = f"ssh_ws_port: {ports.ssh_ws}"
+        elif key == "ssh_ws_relay_port" and value in {"", "null", "~", "80"}:
+            lines[index] = f"ssh_ws_relay_port: {ports.ssh_ws_relay}"
+    for default_key, default_value in defaults:
+        if default_key not in present:
+            lines.append(f"{default_key}: {default_value}")
+    if domain and "primary_domain" not in present:
+        lines.insert(0, f"primary_domain: {json.dumps(domain)}")
+    return "\n".join(lines).rstrip("\n") + "\n"
 
 
 def _config_domain(path: Path) -> str | None:
@@ -903,7 +1005,7 @@ def install(
                 http_challenge=options.http_challenge,
             )
         if existing_config and not options.force_config:
-            report_domain = _config_domain(paths.config_file) or domain
+            report_domain = domain or _config_domain(paths.config_file)
         dns = _dns_reading(
             report_domain,
             effective_runner,
@@ -956,15 +1058,21 @@ def install(
     warnings.extend(ports.warnings)
     effective_domain = domain
     if existing_config and not options.force_config:
-        preserved.append(paths.config_file)
-        effective_domain = _config_domain(paths.config_file) or domain
-        warnings.append("existing configuration was preserved")
-        if domain:
-            warnings.append(
-                "the supplied domain was not written to the existing configuration; "
-                "use 'deizzen domain set <name>' to change it deliberately"
-            )
-        elif not _config_has_domain(paths.config_file):
+        previous_domain = _config_domain(paths.config_file)
+        effective_domain = domain or previous_domain
+        try:
+            previous_text = paths.config_file.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise InstallError(f"cannot read {paths.config_file}: {exc}") from exc
+        merged_text = _merge_config_text(previous_text, domain, ports)
+        if merged_text != previous_text:
+            _write_file(paths.config_file, merged_text, 0o600)
+            created.append(paths.config_file)
+            warnings.append("existing configuration was upgraded with missing keys")
+        else:
+            preserved.append(paths.config_file)
+            warnings.append("existing configuration was preserved")
+        if not effective_domain:
             warnings.append(
                 "the existing configuration has no primary domain; set it with "
                 "'deizzen domain set <name>'"
@@ -1154,12 +1262,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("action", choices=["preflight", "apply", "verify", "paths"])
     parser.add_argument("--source", type=Path, default=Path.cwd())
     parser.add_argument("--domain")
-    parser.add_argument("--timezone", default="UTC")
+    parser.add_argument("--timezone", default=None)
     parser.add_argument("--upgrade", action="store_true")
     parser.add_argument("--force-config", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--ssh-ws-port", type=int)
+    parser.add_argument("--ssh-ws-relay-port", type=int)
     parser.add_argument("--ssh-ws-listener-port", type=int)
     parser.add_argument("--trojan-port", type=int)
     parser.add_argument("--vless-port", type=int)
@@ -1192,12 +1301,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 source=args.source,
                 paths=paths,
                 domain=args.domain,
-                timezone=args.timezone,
+                timezone=args.timezone or host_timezone(),
                 upgrade=args.upgrade,
                 dry_run=args.dry_run,
                 force_config=args.force_config,
                 requested_ports=RequestedPorts(
                     ssh_ws=args.ssh_ws_port,
+                    ssh_ws_relay=args.ssh_ws_relay_port,
                     ssh_ws_listener=args.ssh_ws_listener_port,
                     trojan=args.trojan_port,
                     vless=args.vless_port,

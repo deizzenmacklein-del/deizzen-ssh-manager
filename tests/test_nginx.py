@@ -93,9 +93,13 @@ def test_render_exposes_one_path_and_404s_everything_else(config: Config, tmp_pa
     assert "location = /orbit {" in text
     assert "proxy_pass http://127.0.0.1:10080;" in text
     assert "proxy_set_header Upgrade $http_upgrade;" in text
+    assert "location = /vless {" in text and "proxy_pass http://127.0.0.1:8444;" in text
+    assert "location = /vmess {" in text and "proxy_pass http://127.0.0.1:8445;" in text
+    assert "location = /trojan {" in text and "proxy_pass http://127.0.0.1:8443;" in text
     assert "location / {" in text and "return 404;" in text
 
 
+@pytest.mark.skipif(not Path("/usr/sbin/nginx").is_file(), reason="nginx binary is not installed")
 def test_apply_writes_a_site_that_nginx_accepts_and_includes(
     config: Config, tmp_path: Path
 ) -> None:
@@ -130,6 +134,7 @@ def test_status_reports_a_missing_nginx_binary_as_unavailable(
     assert status.state_label != "ACTIVE"
 
 
+@pytest.mark.skipif(not Path("/usr/sbin/nginx").is_file(), reason="nginx binary is not installed")
 def test_apply_rolls_back_when_the_site_is_not_included(config: Config, tmp_path: Path) -> None:
     configured = make_config(config, tmp_path)
     # Replace the include with a different directory, so nginx accepts its own
@@ -143,10 +148,10 @@ def test_apply_rolls_back_when_the_site_is_not_included(config: Config, tmp_path
     assert not manager.settings().site.exists()
 
 
+@pytest.mark.skipif(not Path("/usr/sbin/nginx").is_file(), reason="nginx binary is not installed")
 def test_a_failed_reload_restores_the_previous_site(config: Config, tmp_path: Path) -> None:
     configured = make_config(config, tmp_path)
-    manager = nginx.NginxManager(configured, HybridRunner())
-    settings = manager.settings()
+    settings = nginx.NginxSettings.from_config(configured)
     settings.site.parent.mkdir(parents=True, exist_ok=True)
     settings.site.write_text("# previous managed site\n", encoding="utf-8")
     settings.enabled.parent.mkdir(parents=True, exist_ok=True)
@@ -214,3 +219,26 @@ def make_cert(directory: Path, name: str) -> tuple[Path, Path]:
         text=True,
     )
     return cert, key
+
+
+def test_inspect_requires_a_real_configuration_file_header(config: Config, tmp_path: Path) -> None:
+    configured = make_config(config, tmp_path)
+    settings = nginx.NginxSettings.from_config(configured)
+
+    class FakeRunner:
+        def __init__(self, dump: str) -> None:
+            self.dump = dump
+
+        def run(self, command: Command) -> CommandResult:
+            if "-T" in command.argv:
+                return CommandResult(command=command, returncode=0, stdout=self.dump)
+            return CommandResult(command=command, returncode=0)
+
+    comment_only = f"# a comment mentions {settings.site}\n"
+    fake = object.__new__(nginx.NginxManager)
+    fake.config = configured
+    fake.runner = FakeRunner(comment_only)
+    assert fake._inspect(settings) == (True, False, "the managed site is not included")
+    header = f"# configuration file {settings.enabled}:\nserver {{}}\n"
+    fake.runner = FakeRunner(header)
+    assert fake._inspect(settings) == (True, True, "")

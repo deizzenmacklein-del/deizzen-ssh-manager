@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 from .clientconfig import render_client_config
 from .models import Account, Protocol
 from .timeutil import format_local, human_duration
-from .validation import format_bytes, password_warnings
+from .validation import format_bytes
 from .xray import Inbound, XrayCredential
 
 NOT_CONFIGURED = "not configured"
@@ -94,13 +94,17 @@ def build_http_custom_payload(host: str, path: str = "/") -> str:
 
 
 def build_nginx_payload(host: str, port: int) -> str:
-    """CONNECT payload from the project specification.
+    """Payload 2: HTTP Injector/Custom CONNECT with a literal ':GET' target.
 
-    The relay that accepts this request is a later phase. Keeping the generator
-    here means the receipt never prints a hand-typed, drifting example.
+    There is deliberately no space after ``Host:``; several Android clients
+    parse the line only in that exact form.
     """
     host_port = format_host_port(host, port)
-    return f"CONNECT {host_port} HTTP/1.1[crlf]Host: {host_port}[crlf][crlf]"
+    return f"CONNECT {host}:GET HTTP/1.1[crlf]Host:{host_port}[crlf][crlf]"
+
+
+def _rule() -> str:
+    return "\u2500" * 30
 
 
 def expiry_days(account: Account, tz: ZoneInfo) -> int | None:
@@ -144,92 +148,51 @@ def build_ssh_receipt(
 ) -> str:
     """Render the full confirmation shown after creating an account."""
     title = (
-        "SSH ACCOUNT DRY RUN - NOTHING WAS CREATED"
+        "🎉 SSH ACCOUNT DRY RUN - NOTHING WAS CREATED"
         if dry_run
-        else "SSH ACCOUNT CREATED SUCCESSFULLY"
+        else "🎉 SSH ACCOUNT CREATED SUCCESSFULLY"
     )
-    lines = [title, "", "ACCOUNT INFORMATION"]
-    lines.append(f"Username: {account.username}")
+    lines = [title, "", "📋 ACCOUNT INFORMATION"]
+    lines.append(f"👤 Username: {account.username}")
     if password is not None:
-        lines.append(f"Password: {password}")
+        lines.append(f"🔑 Password: {password}")
     else:
-        lines.append("Password: (set previously, not stored by DEIZZEN)")
+        lines.append("🔑 Password: (set previously, not stored by DEIZZEN)")
 
     days = expiry_days(account, tz)
     if account.expires_on is None:
-        lines.append("Expiry: no expiry")
-        lines.append("Expires on: never")
+        lines.append("📅 Expiry: no expiry")
+        lines.append("📅 Expires on: never")
     else:
-        lines.append(f"Expiry: {days} day(s)")
-        lines.append(f"Expires on: {account.expires_on.isoformat()}")
+        lines.append(f"📅 Expiry: {days} day(s)")
+        lines.append(f"📅 Expires on: {account.expires_on.isoformat()}")
         remaining = account.remaining(now, tz)
         if remaining is not None and remaining.total_seconds() > 0:
-            lines.append(f"Time remaining: {human_duration(remaining)}")
-    lines.append(f"Bandwidth quota: {format_bytes(account.quota_bytes)}")
-    lines.append(f"Maximum connections: {_connections_text(account, dry_run)}")
-    lines.append(f"Status: {account.status.value}")
+            lines.append(f"⏳ Time remaining: {human_duration(remaining)}")
+    lines.append(f"📦 Bandwidth quota: {format_bytes(account.quota_bytes)}")
+    lines.append(f"📱 Maximum connections: {_connections_text(account, dry_run)}")
+    lines.append(f"🟢 Status: {account.status.value}")
 
-    lines.extend(["", "CONNECTION INFORMATION"])
-    lines.append(f"IP address: {context.ip_address or NOT_CONFIGURED}")
-    lines.append(f"Host: {context.host or NOT_CONFIGURED}")
+    lines.extend(["", "🔗 CONNECTION INFORMATION"])
+    lines.append(f"📍 IP address: {context.ip_address or NOT_CONFIGURED}")
+    lines.append(f"🌍 Host: {context.host or NOT_CONFIGURED}")
     if context.ssh_port is not None:
         source = f" (detected from {context.ssh_port_source})" if context.ssh_port_source else ""
-        lines.append(f"SSH port: {context.ssh_port}{source}")
+        lines.append(f"🔐 SSH port: {context.ssh_port}{source}")
     else:
-        lines.append(f"SSH port: {NOT_CONFIGURED}")
+        lines.append(f"🔐 SSH port: {NOT_CONFIGURED}")
 
     ws_port = context.ssh_ws_port
     if ws_port is not None:
-        lines.append(f"SSH-WS port: {ws_port} ({_relay_state(context)})")
+        lines.append(f"🌐 SSH-WS port: {ws_port} ({_relay_state(context)})")
     else:
-        lines.append("SSH-WS port: not configured (no relay port is set in deizzen.yaml)")
-    relay_configured = ws_port is not None and bool(context.payload_host)
+        lines.append("🌐 SSH-WS port: not configured (no relay port is set in deizzen.yaml)")
+    payload_host = context.payload_host or context.quick_host
+    relay_configured = ws_port is not None and bool(payload_host)
 
     _append_quick_connection(lines, account, password, context)
     _append_payloads(lines, context, relay_configured)
 
-    lines.extend(["", "COMPATIBILITY"])
-    _append_wrapped(
-        lines,
-        "The quick connection field uses the host:port@username:password form that "
-        "HTTP Custom documents for its SSH screen. Published setup guides confirm the "
-        "form; DEIZZEN has not tested the string with the Android app itself.",
-        "  ",
-    )
-    if relay_configured:
-        _append_wrapped(
-            lines,
-            "The payloads only work through the SSH-WebSocket relay. Treat them as "
-            "reference text until the dashboard shows SSH-WS as ACTIVE.",
-            "  ",
-        )
-    else:
-        _append_wrapped(
-            lines,
-            "No Nginx or HTTP Custom payload is offered because no SSH-WebSocket relay "
-            "port or payload host is configured; a payload without both cannot connect.",
-            "  ",
-        )
-    _append_wrapped(
-        lines,
-        "No importable profile (.hc or similar) is generated: no client import format "
-        "has been verified by DEIZZEN.",
-        "  ",
-    )
-    _append_wrapped(
-        lines,
-        "This receipt is for an SSH account only. No Trojan, VLESS or VMess account was created.",
-        "  ",
-    )
-
-    if password is not None:
-        warnings = password_warnings(password, account.username)
-        if warnings:
-            lines.append("")
-            lines.append("PASSWORD WARNING")
-            for warning in warnings:
-                _append_wrapped(lines, f"Password {warning}.", "  ")
-        lines.extend(["", "Store the password securely; DEIZZEN cannot show it again."])
     for problem in _connection_warnings(context):
         lines.append(problem)
     lines.extend(["", f"Generated {format_local(now, tz)}"])
@@ -258,7 +221,7 @@ def _append_quick_connection(
     password: str | None,
     context: ReceiptContext,
 ) -> None:
-    lines.extend(["", "QUICK CONNECTION FORMAT (HTTP CUSTOM)"])
+    lines.extend(["", _rule(), "🔗 QUICK CONNECTION FORMAT (HTTP CUSTOM)", _rule()])
     if password is None:
         lines.append(
             "Not shown: DEIZZEN does not know the password, and a connection field "
@@ -286,20 +249,16 @@ def _append_payloads(
     context: ReceiptContext,
     relay_configured: bool,
 ) -> None:
-    if not relay_configured or context.payload_host is None or context.ssh_ws_port is None:
+    payload_host = context.payload_host if context.payload_host else context.quick_host
+    if not relay_configured or payload_host is None or context.ssh_ws_port is None:
         return
-    lines.extend(["", "NGINX PAYLOAD"])
-    lines.append(build_nginx_payload(context.payload_host, context.ssh_ws_port))
-    lines.extend(["", "HTTP CUSTOM PAYLOAD"])
-    lines.append(build_http_custom_payload(context.payload_host, context.ssh_ws_path))
+    lines.extend(["", _rule(), "🔗 PAYLOAD 1 (GET WS)", _rule()])
+    lines.append(build_http_custom_payload(payload_host, context.ssh_ws_path))
+    lines.extend(["", _rule(), "🔗 PAYLOAD 2 (CONNECT)", _rule()])
+    lines.append(build_nginx_payload(payload_host, context.ssh_ws_port))
     if context.ssh_ws_active is not True:
-        lines.append("")
-        _append_wrapped(
-            lines,
-            "REFERENCE ONLY: the relay service is not running, so this payload will not "
-            "connect until the SSH-WebSocket relay is installed and started.",
-            "  ",
-        )
+        lines.extend(["", "Relay service: NOT RUNNING"])
+    lines.append(_rule())
 
 
 def account_lines(account: Account, tz: ZoneInfo, now: datetime) -> list[tuple[str, str]]:
@@ -338,44 +297,44 @@ def build_proxy_receipt(
     """Render the confirmation for one Trojan, VLESS or VMess account."""
     protocol = account.protocol
     title = heading or (
-        f"{protocol.label} ACCOUNT DRY RUN - NOTHING WAS CREATED"
+        f"🎉 {protocol.label} ACCOUNT DRY RUN - NOTHING WAS CREATED"
         if dry_run
-        else f"{protocol.label} ACCOUNT CREATED SUCCESSFULLY"
+        else f"🎉 {protocol.label} ACCOUNT CREATED SUCCESSFULLY"
     )
-    lines = [title, "", "ACCOUNT INFORMATION"]
-    lines.append(f"Username: {account.username}")
-    lines.append(f"Protocol: {protocol.label}")
+    lines = [title, "", "📋 ACCOUNT INFORMATION"]
+    lines.append(f"👤 Username: {account.username}")
+    lines.append(f"🔷 Protocol: {protocol.label}")
     if credential.uuid:
-        lines.append(f"UUID: {credential.uuid}")
+        lines.append(f"🔑 UUID: {credential.uuid}")
     if credential.password:
-        lines.append(f"Password: {credential.password}")
+        lines.append(f"🔑 Password: {credential.password}")
     days = expiry_days(account, tz)
     if account.expires_on is None:
-        lines.append("Expiry: no expiry")
-        lines.append("Expires on: never")
+        lines.append("📅 Expiry: no expiry")
+        lines.append("📅 Expires on: never")
     else:
-        lines.append(f"Expiry: {days} day(s)")
-        lines.append(f"Expires on: {account.expires_on.isoformat()}")
+        lines.append(f"📅 Expiry: {days} day(s)")
+        lines.append(f"📅 Expires on: {account.expires_on.isoformat()}")
         remaining = account.remaining(now, tz)
         if remaining is not None and remaining.total_seconds() > 0:
-            lines.append(f"Time remaining: {human_duration(remaining)}")
-    lines.append(f"Bandwidth quota: {format_bytes(account.quota_bytes)}")
-    lines.append("Maximum connections: not supported by Xray (no limit is stored)")
-    lines.append(f"Status: {account.status.value}")
-    lines.append(f"Engine identity: {credential.email}")
-    lines.append(f"Inbound: {inbound.tag} (port {inbound.port}, {inbound.network})")
+            lines.append(f"⏳ Time remaining: {human_duration(remaining)}")
+    lines.append(f"📦 Bandwidth quota: {format_bytes(account.quota_bytes)}")
+    lines.append("📱 Maximum connections: not supported by Xray (no limit is stored)")
+    lines.append(f"🟢 Status: {account.status.value}")
+    lines.append(f"🧩 Engine identity: {credential.email}")
+    lines.append(f"🔌 Inbound: {inbound.tag} (port {inbound.port}, {inbound.network})")
 
     host = context.host or context.ip_address
-    lines.extend(["", "CONNECTION INFORMATION"])
-    lines.append(f"IP address: {context.ip_address or NOT_CONFIGURED}")
-    lines.append(f"Host: {context.host or NOT_CONFIGURED}")
-    lines.append(f"Port: {inbound.port}")
-    lines.append(f"Transport: {inbound.network}")
-    lines.append(f"Security: {inbound.security}")
+    lines.extend(["", "🔗 CONNECTION INFORMATION"])
+    lines.append(f"📍 IP address: {context.ip_address or NOT_CONFIGURED}")
+    lines.append(f"🌍 Host: {context.host or NOT_CONFIGURED}")
+    lines.append(f"🔢 Port: {inbound.port}")
+    lines.append(f"🔀 Transport: {inbound.network}")
+    lines.append(f"🔒 Security: {inbound.security}")
     if inbound.path:
-        lines.append(f"Path: {inbound.path}")
+        lines.append(f"🛤 Path: {inbound.path}")
     if inbound.security == "tls":
-        lines.append(f"SNI: {host or NOT_CONFIGURED}")
+        lines.append(f"🔐 SNI: {host or NOT_CONFIGURED}")
     if host is None:
         lines.extend(
             [
@@ -386,13 +345,14 @@ def build_proxy_receipt(
         )
         return "\n".join(lines)
 
-    lines.extend(["", "SHARE LINK"])
+    lines.extend(["", _rule(), "🔗 SHARE LINK", _rule()])
     lines.append(_share_link(protocol, credential, inbound, host, account.username))
-    lines.extend(["", "CLIENT FIELDS"])
+    lines.append(_rule())
+    lines.extend(["", "🧩 CLIENT FIELDS"])
     for label, value in _client_fields(protocol, credential, inbound, host).items():
         lines.append(f"{label}: {value}")
 
-    lines.extend(["", "CLIENT CONFIGURATION (JSON)"])
+    lines.extend(["", "🗂 CLIENT CONFIGURATION (JSON)"])
     _append_wrapped(
         lines,
         "A complete Xray/v2ray client file with a local SOCKS inbound on 127.0.0.1:10808. "
@@ -402,45 +362,6 @@ def build_proxy_receipt(
     config = render_client_config(protocol, credential, inbound, host, account.username)
     lines.extend(config.splitlines())
 
-    lines.extend(["", "COMPATIBILITY"])
-    _append_wrapped(
-        lines,
-        "The link and fields are generated from the inbound that Xray is actually "
-        "configured with. The server and credential were exercised with an Xray client; "
-        "no third-party phone application was driven, so test your intended client "
-        "before handing this account to a customer.",
-        "  ",
-    )
-    if inbound.security == "none" and protocol is Protocol.TROJAN:
-        _append_wrapped(
-            lines,
-            "This Trojan inbound has no TLS. Standard Trojan clients expect TLS, so this "
-            "account is not usable by them until the inbound has a certificate.",
-            "  ",
-        )
-    if inbound.security not in {"none", "tls"}:
-        _append_wrapped(
-            lines,
-            f"The inbound uses {inbound.security!r} security. The share link carries the "
-            "common fields only; complete the protocol-specific client values from the "
-            "engine configuration before use.",
-            "  ",
-        )
-    if inbound.network not in {"tcp", "ws"}:
-        _append_wrapped(
-            lines,
-            f"The inbound uses the {inbound.network!r} transport. The share link names the "
-            "transport but not every transport-specific field; check the client fields.",
-            "  ",
-        )
-    if credential.uuid or credential.password:
-        lines.extend(
-            [
-                "",
-                "Store this credential securely. DEIZZEN keeps it in a root-only file; "
-                "this console shows it only to an administrator.",
-            ]
-        )
     lines.extend(["", f"Generated {format_local(now, tz)}"])
     return "\n".join(lines)
 

@@ -53,6 +53,42 @@ log = get_logger("xray")
 
 PROXY_PROTOCOLS: tuple[Protocol, ...] = (Protocol.TROJAN, Protocol.VLESS, Protocol.VMESS)
 
+#: Public WebSocket paths that Nginx forwards to each managed inbound.
+WS_PATHS: dict[Protocol, str] = {
+    Protocol.VLESS: "/vless",
+    Protocol.VMESS: "/vmess",
+    Protocol.TROJAN: "/trojan",
+}
+
+
+def ws_path_for(protocol: Protocol) -> str:
+    """Return the Nginx-matched WebSocket path for one managed protocol."""
+    try:
+        return WS_PATHS[protocol]
+    except KeyError as exc:
+        raise ValidationError(f"{protocol.value} is not managed by Xray") from exc
+
+
+def client_inbound(inbound: Inbound, config: Config) -> Inbound:
+    """Return the public connection endpoint a client must use.
+
+    With Nginx in front, Xray listens on a loopback WebSocket port without TLS.
+    Clients connect to the public Nginx port with TLS and the same path.
+    """
+    if not config.nginx_enabled or inbound.network != "ws":
+        return inbound
+    return Inbound(
+        tag=inbound.tag,
+        protocol=inbound.protocol,
+        listen=inbound.listen,
+        port=config.ssh_ws_port or inbound.port,
+        security="tls",
+        network=inbound.network,
+        path=inbound.path or ws_path_for(inbound.protocol),
+        clients=inbound.clients,
+    )
+
+
 _EMAIL_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,96}$")
 _SECRET_FILE_SUFFIX = ".json"
 
@@ -560,6 +596,7 @@ class XrayEngine:
             if port is not None and raw.get("port") != port:
                 self._check_port_available(document, port, self.tag_for(protocol))
                 raw["port"] = port
+            self._apply_managed_transport(raw, protocol)
         return self._stage(document)
 
     def stage_api(self) -> ConfigTransaction:
@@ -912,8 +949,10 @@ class XrayEngine:
     ) -> dict[str, Any]:
         port = self.port_for(protocol) if port is None else port
         self._check_port_available(document, port, self.tag_for(protocol))
-        if protocol is Protocol.TROJAN and not (
-            self._config.xray_tls_cert and self._config.xray_tls_key
+        if (
+            protocol is Protocol.TROJAN
+            and not self._config.nginx_enabled
+            and not (self._config.xray_tls_cert and self._config.xray_tls_key)
         ):
             raise ValidationError(
                 "a Trojan inbound needs TLS: set xray_tls_cert and xray_tls_key, or "
@@ -921,12 +960,30 @@ class XrayEngine:
             )
         return {
             "tag": self.tag_for(protocol),
-            "listen": "0.0.0.0",
+            "listen": "127.0.0.1" if self._config.nginx_enabled else "0.0.0.0",
             "port": port,
             "protocol": protocol.value,
             "settings": _settings_for(protocol, []),
             "streamSettings": _stream_settings_for(protocol, self._config),
         }
+
+    def _apply_managed_transport(self, raw: dict[str, Any], protocol: Protocol) -> None:
+        """Repair a managed inbound so Nginx reaches it over loopback WebSocket."""
+        if not self._config.nginx_enabled:
+            return
+        stream = raw.get("streamSettings")
+        if not isinstance(stream, dict):
+            stream = {}
+        stream["network"] = "ws"
+        stream["security"] = "none"
+        stream.pop("tlsSettings", None)
+        ws = stream.get("wsSettings")
+        if not isinstance(ws, dict):
+            ws = {}
+        ws["path"] = ws_path_for(protocol)
+        stream["wsSettings"] = ws
+        raw["streamSettings"] = stream
+        raw["listen"] = "127.0.0.1"
 
     def _ensure_api(self, document: dict[str, Any]) -> None:
         """Add the loopback API and stats plumbing when it is absent.
@@ -993,11 +1050,32 @@ class XrayEngine:
         outbounds = document.setdefault("outbounds", [])
         if not isinstance(outbounds, list):
             raise BackendError("the Xray 'outbounds' setting must be a list")
+        freedom = next(
+            isinstance(item, dict) and item.get("protocol") == "freedom" for item in outbounds
+        )
+        if not freedom:
+            outbounds.insert(
+                0,
+                {
+                    "protocol": "freedom",
+                    "tag": "direct",
+                    "settings": {"domainStrategy": "UseIPv4"},
+                },
+            )
+        else:
+            for item in outbounds:
+                if isinstance(item, dict) and item.get("protocol") == "freedom":
+                    settings = item.setdefault("settings", {})
+                    if isinstance(settings, dict):
+                        settings.setdefault("domainStrategy", "UseIPv4")
+        if not any(isinstance(item, dict) and item.get("tag") == "blocked" for item in outbounds):
+            outbounds.append({"protocol": "blackhole", "tag": "blocked"})
         if not any(isinstance(item, dict) and item.get("tag") == "api" for item in outbounds):
             outbounds.append({"protocol": "blackhole", "tag": "api"})
         routing = document.setdefault("routing", {})
         if not isinstance(routing, dict):
             raise BackendError("the Xray 'routing' setting must be an object")
+        routing.setdefault("domainStrategy", "AsIs")
         rules = routing.setdefault("rules", [])
         if not isinstance(rules, list):
             raise BackendError("the Xray routing 'rules' setting must be a list")
@@ -1008,6 +1086,29 @@ class XrayEngine:
             for rule in rules
         ):
             rules.append({"type": "field", "inboundTag": [tag], "outboundTag": "api"})
+        # SSRF protection: clients may never reach loopback, link-local or
+        # private networks through the engine (API, databases, metadata).
+        private_ranges = [
+            "geoip:private",
+            "127.0.0.0/8",
+            "::1/128",
+            "169.254.0.0/16",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "fc00::/7",
+            "fe80::/10",
+        ]
+        if not any(
+            isinstance(rule, dict) and rule.get("outboundTag") == "blocked" for rule in rules
+        ):
+            rules.append(
+                {
+                    "type": "field",
+                    "ip": private_ranges,
+                    "outboundTag": "blocked",
+                }
+            )
 
     def _ensure_policy(self, document: dict[str, Any]) -> None:
         policy = document.setdefault("policy", {})
@@ -1156,6 +1257,14 @@ def _settings_for(protocol: Protocol, clients: list[dict[str, Any]]) -> dict[str
 
 
 def _stream_settings_for(protocol: Protocol, config: Config) -> dict[str, Any]:
+    if config.nginx_enabled:
+        # Loopback WebSocket inbound. Nginx terminates TLS on the public port
+        # and forwards the matching path, so Xray itself needs no certificate.
+        return {
+            "network": "ws",
+            "security": "none",
+            "wsSettings": {"path": ws_path_for(protocol)},
+        }
     stream: dict[str, Any] = {"network": "tcp", "security": "none"}
     if config.xray_tls_cert and config.xray_tls_key:
         stream = {
@@ -1326,5 +1435,8 @@ __all__ = [
     "XrayOnlineUsers",
     "XrayStats",
     "XrayStatus",
+    "WS_PATHS",
+    "client_inbound",
     "new_credential",
+    "ws_path_for",
 ]

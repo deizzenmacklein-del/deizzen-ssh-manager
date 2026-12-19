@@ -38,6 +38,129 @@ from .validation import validate_password, validate_username
 
 LOGIN_SHELL = "/bin/bash"
 NON_LOGIN_SHELL = "/usr/sbin/nologin"
+TUNNEL_GROUP = "deizzen-tunnel"
+TUNNEL_DROPIN_NAME = "zz-deizzen-tunnel.conf"
+TUNNEL_DROPIN_TEXT = """# Managed by DEIZZEN ORBIT. Tunnel-only customer accounts.
+AllowTcpForwarding yes
+DisableForwarding no
+GatewayPorts no
+Match Group deizzen-tunnel
+    AllowTcpForwarding yes
+    PermitTTY no
+    X11Forwarding no
+    AllowAgentForwarding no
+    AllowStreamLocalForwarding no
+    ForceCommand /usr/sbin/nologin
+"""
+
+
+def tunnel_dropin_path(config_path: Path) -> Path:
+    return config_path.parent / "sshd_config.d" / TUNNEL_DROPIN_NAME
+
+
+def ensure_tunnel_policy(
+    runner: CommandRunner,
+    sshd_binary: Path,
+    sshd_config: Path,
+    *,
+    dry_run: bool = False,
+) -> tuple[Path, ...]:
+    """Create the tunnel group, drop-in and firewall exceptions.
+
+    Every customer SSH account can forward TCP for tunnelling but has no shell.
+    The drop-in is sorted after the welcome banner drop-in so Banner stays
+    visible. Local private networks are refused with an owner match; the UDPGW
+    endpoint 127.0.0.1:7300 remains reachable.
+    """
+    paths: list[Path] = []
+    dropin = tunnel_dropin_path(sshd_config)
+    if dry_run:
+        return (dropin,)
+    runner.run(Command.of("groupadd", "--force", TUNNEL_GROUP, description="ensure tunnel group"))
+    shells = Path("/etc/shells")
+    try:
+        current = shells.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        current = []
+    if NON_LOGIN_SHELL not in current:
+        with contextlib.suppress(OSError):
+            shells.write_text(
+                "\n".join([*current, NON_LOGIN_SHELL]).strip("\n") + "\n", encoding="utf-8"
+            )
+    dropin.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(dropin, TUNNEL_DROPIN_TEXT, mode=0o644)
+    paths.append(dropin)
+    test = runner.run(
+        Command.of(
+            str(sshd_binary),
+            "-t",
+            "-f",
+            str(sshd_config),
+            description="validate tunnel sshd drop-in",
+            env={"LC_ALL": "C"},
+        )
+    )
+    if not test.ok:
+        raise BackendError(f"sshd rejected the tunnel drop-in: {test.output() or 'no output'}")
+    for unit in ("ssh", "sshd"):
+        result = runner.run(
+            Command.of(
+                "systemctl",
+                "reload",
+                unit,
+                description="reload sshd for tunnel policy",
+                env={"LC_ALL": "C"},
+            )
+        )
+        if result.ok:
+            break
+    # Best-effort firewall rule: block tunnel users from private targets,
+    # except the local UDPGW endpoint.
+    owner = ("-m", "owner", "--gid-owner", TUNNEL_GROUP)
+    with contextlib.suppress(BackendError):
+        runner.run(
+            Command.of(
+                "iptables",
+                "-I",
+                "OUTPUT",
+                "1",
+                *owner,
+                "-d",
+                "127.0.0.1",
+                "-p",
+                "tcp",
+                "--dport",
+                "7300",
+                "-j",
+                "ACCEPT",
+                description="allow tunnel UDPGW endpoint",
+            )
+        )
+        for network in (
+            "127.0.0.0/8",
+            "::1/128",
+            "169.254.0.0/16",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+        ):
+            family = "ip6tables" if ":" in network else "iptables"
+            runner.run(
+                Command.of(
+                    family,
+                    "-A",
+                    "OUTPUT",
+                    *owner,
+                    "-d",
+                    network,
+                    "-j",
+                    "REJECT",
+                    description="block tunnel private network",
+                )
+            )
+    return tuple(paths)
+
+
 MAX_INCLUDE_DEPTH = 5
 PROC_ROOT = Path("/proc")
 
@@ -1597,7 +1720,8 @@ class LinuxAccountBackend:
         if self.get(name) is not None:
             raise BackendError(f"Linux user {name!r} already exists on this host")
 
-        argv = ["useradd", "--create-home", "--shell", self._login_shell]
+        argv = ["useradd", "--create-home", "--shell", self._non_login_shell]
+        argv += ["--groups", TUNNEL_GROUP]
         if expires_on is not None:
             argv += ["--expiredate", expires_on.isoformat()]
         argv += ["--comment", "DEIZZEN managed account", name]
@@ -1641,9 +1765,19 @@ class LinuxAccountBackend:
             Command.of(
                 "usermod",
                 "--shell",
-                self._login_shell,
+                self._non_login_shell,
                 name,
                 description="restore login shell",
+            )
+        )
+        self._run(
+            Command.of(
+                "usermod",
+                "--append",
+                "--groups",
+                TUNNEL_GROUP,
+                name,
+                description="ensure tunnel group membership",
             )
         )
         self._run(Command.of("usermod", "--unlock", name, description="unlock password"))

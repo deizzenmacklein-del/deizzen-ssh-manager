@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 
 from deizzen import console
+from deizzen import theme as palette
 from deizzen.console import PLAIN, Theme, strip_ansi
 
 
@@ -62,16 +63,16 @@ def test_usage_bar_and_its_colours() -> None:
     assert console.usage_bar(0.0, 4) == "░░░░"
     assert console.usage_bar(1.0, 4) == "████"
     assert console.usage_bar(None, 4) == "░░░░"
-    assert console.bar_colour(PLAIN, None) == "dim"
-    assert console.bar_colour(PLAIN, 0.10) == "green"
-    assert console.bar_colour(PLAIN, 0.80) == "yellow"
-    assert console.bar_colour(PLAIN, 0.95) == "red"
+    assert console.bar_colour(PLAIN, None) == palette.DIM
+    assert console.bar_colour(PLAIN, 0.10) == palette.ACTIVE
+    assert console.bar_colour(PLAIN, 0.80) == palette.WARN
+    assert console.bar_colour(PLAIN, 0.95) == palette.ERROR
     assert strip_ansi(console.coloured_bar(Theme(enabled=True), 0.5, 4)) == "██░░"
 
 
 def test_panel_draws_a_frame_and_aligns_the_labels() -> None:
     lines = console.panel("SYSTEM", [("OS", "Ubuntu 24.04"), ("Kernel", "6.8.0")], PLAIN, 40)
-    assert lines[0] == "┌" + "─" * 38 + "┐"
+    assert lines[0] == "╭" + "─" * 38 + "╮"
     assert all(len(line) == 40 for line in lines)
     assert lines[1].startswith("│ SYSTEM")
     assert lines[3].startswith("│ OS     : Ubuntu 24.04")
@@ -88,18 +89,18 @@ def test_panel_wraps_a_long_value_instead_of_cutting_it() -> None:
 
 def test_panel_keeps_colour_only_where_the_line_fits() -> None:
     short = console.panel("T", [("K", Theme(enabled=True).green("ok"))], Theme(enabled=True), 40)
-    assert "\x1b[32m" in short[3]
+    assert f"\x1b[{palette.ACTIVE}m" in short[3]
     long = console.panel("T", [("K", Theme(enabled=True).green("x" * 80))], Theme(enabled=True), 40)
     # A split colour span would leave escape codes behind, so the wrapped value
     # is printed plain.
-    assert "\x1b[32m" not in "\n".join(long[3:])
+    assert f"\x1b[{palette.ACTIVE}m" not in "\n".join(long[3:])
 
 
 def test_table_fits_the_width_and_colours_headers() -> None:
     rows = [["SSH", "ACTIVE"], ["SSH-WS", "INACTIVE"]]
     lines = console.table(["Protocol", "Status"], rows, Theme(enabled=True), 40)
     assert all(console.visible_len(line) == 40 for line in lines)
-    assert "\x1b[36m" in lines[1]
+    assert f"\x1b[{palette.BORDER}m" in lines[1]
     assert "INACTIVE" in strip_ansi("\n".join(lines))
 
 
@@ -153,7 +154,7 @@ def test_columns_fall_back_to_one_column_when_an_entry_would_be_cut() -> None:
 
 def test_banner_keeps_the_state_indicator() -> None:
     lines = console.banner("DEIZZEN ORBIT", "VPS MANAGEMENT CONSOLE", "Online", PLAIN, 78)
-    assert lines[0].startswith("┌") and lines[-1].startswith("└")
+    assert lines[0].startswith("╭") and lines[-1].startswith("╰")
     assert "DEIZZEN ORBIT" in lines[1]
     assert "Online" in lines[1]
     narrow = console.banner("DEIZZEN ORBIT", "VPS MANAGEMENT CONSOLE", "Online", PLAIN, 40)

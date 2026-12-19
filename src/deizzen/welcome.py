@@ -35,7 +35,9 @@ from .run import Command, CommandRunner
 
 log = get_logger("welcome")
 
-DROP_IN_NAME = "deizzen-welcome.conf"
+#: Named so it sorts before zz-deizzen-tunnel.conf; the tunnel Match block must
+#: not hide the global Banner from HTTP Custom/HTTP Injector clients.
+DROP_IN_NAME = "10-deizzen-welcome.conf"
 BANNER_NAME = "welcome.txt"
 DEFAULT_SSHD_BINARY = Path("/usr/sbin/sshd")
 

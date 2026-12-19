@@ -1,8 +1,8 @@
 """Terminal rendering primitives.
 
-Everything the dashboard and the menu print is built here, so the colour
-scheme, the panel frames and the width handling are defined in exactly one
-place. The DEIZZEN ORBIT look is deep navy, cyan frames, green live values.
+Everything the dashboard and the menu print is built here, so the panel frames
+and the width handling are defined in exactly one place. The Cyber-Blue palette
+and the emoji labels live in :mod:`deizzen.theme`; this module applies them.
 
 Colour is optional and off by default outside a real terminal: piping the
 dashboard into a file, a log or a test must produce plain text. The frame
@@ -21,17 +21,9 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TextIO
 
-RESET = "\x1b[0m"
+from . import theme as palette
 
-_CODES = {
-    "bold": "1",
-    "dim": "2",
-    "cyan": "36",
-    "green": "32",
-    "yellow": "33",
-    "red": "31",
-    "white": "37",
-}
+RESET = palette.RESET
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -43,53 +35,76 @@ BAR_WIDTH = 18
 BAR_FILLED = "█"
 BAR_EMPTY = "░"
 
-#: Box drawing characters for the ORBIT panels. They are single width on the
-#: terminals DEIZZEN supports; the ASCII frame is deliberately not used because
-#: the console is a product surface, not a log dump.
-FRAME_TOP_LEFT = "┌"
-FRAME_TOP_RIGHT = "┐"
-FRAME_BOTTOM_LEFT = "└"
-FRAME_BOTTOM_RIGHT = "┘"
-FRAME_HORIZONTAL = "─"
-FRAME_VERTICAL = "│"
-FRAME_LEFT_TEE = "├"
-FRAME_RIGHT_TEE = "┤"
+#: Rounded single-width frame glyphs. The ASCII ``+---+`` box is not used: the
+#: console is a product surface, not a log dump.
+FRAME_TOP_LEFT = palette.TOP_LEFT
+FRAME_TOP_RIGHT = palette.TOP_RIGHT
+FRAME_BOTTOM_LEFT = palette.BOTTOM_LEFT
+FRAME_BOTTOM_RIGHT = palette.BOTTOM_RIGHT
+FRAME_HORIZONTAL = palette.HORIZONTAL
+FRAME_VERTICAL = palette.VERTICAL
+FRAME_LEFT_TEE = palette.LEFT_TEE
+FRAME_RIGHT_TEE = palette.RIGHT_TEE
 
 
 @dataclass(frozen=True)
 class Theme:
-    """A colour scheme that can be switched off without touching callers."""
+    """The Cyber-Blue scheme, switchable off without touching callers."""
 
     enabled: bool = False
+    #: True color needs a terminal that supports it; the 256-color fallback
+    #: keeps the same meaning on an older terminal.
+    truecolor: bool = True
 
     def paint(self, text: str, style: str) -> str:
         if not self.enabled or not text:
             return text
-        return f"\x1b[{_CODES[style]}m{text}{RESET}"
+        return f"\x1b[{palette.code(style, self.truecolor)}m{text}{RESET}"
 
+    #: Vivid electric blue border.
     def cyan(self, text: str) -> str:
-        return self.paint(text, "cyan")
+        return self.paint(text, palette.BORDER)
 
+    #: Mint cyan: a live, healthy value.
     def green(self, text: str) -> str:
-        return self.paint(text, "green")
+        return self.paint(text, palette.ACTIVE)
 
+    #: Amber: a warning that is not an error.
     def yellow(self, text: str) -> str:
-        return self.paint(text, "yellow")
+        return self.paint(text, palette.WARN)
 
+    #: Coral red: an error or an inactive service.
     def red(self, text: str) -> str:
-        return self.paint(text, "red")
+        return self.paint(text, palette.ERROR)
 
     def dim(self, text: str) -> str:
-        return self.paint(text, "dim")
+        return self.paint(text, palette.DIM)
 
     def bold(self, text: str) -> str:
-        return self.paint(text, "bold")
+        return self.paint(text, palette.BOLD)
 
+    #: Sky cyan section header.
     def heading(self, text: str) -> str:
-        return self.paint(text, "cyan")
+        return self.paint(text, palette.HEADING)
 
+    #: Ice blue-white value.
     def value(self, text: str) -> str:
-        return self.paint(text, "green")
+        return self.paint(text, palette.VALUE)
+
+    #: Soft sky blue label.
+    def label(self, text: str) -> str:
+        return self.paint(text, palette.LABEL)
+
+    #: Cobalt blue menu key.
+    def key(self, text: str) -> str:
+        return self.paint(text, palette.KEY)
+
+    def border(self, text: str) -> str:
+        return self.paint(text, palette.BORDER)
+
+    #: Aqua cyan highlight.
+    def accent(self, text: str) -> str:
+        return self.paint(text, palette.ACCENT)
 
 
 #: Theme used for logs, files and tests.
@@ -117,8 +132,16 @@ def colour_enabled(
     return env.get("TERM", "") not in {"", "dumb"}
 
 
+def content_width(stream: TextIO | None = None) -> int:
+    """Content frame width for the current terminal, phone-first."""
+    return palette.content_width(stream)
+
+
 def stream_theme(stream: TextIO | None = None) -> Theme:
-    return Theme(enabled=colour_enabled(stream))
+    return Theme(
+        enabled=colour_enabled(stream),
+        truecolor=palette.truecolor_supported(dict(os.environ)),
+    )
 
 
 def _character_width(character: str) -> int:
@@ -131,12 +154,7 @@ def _character_width(character: str) -> int:
         return 0
     if unicodedata.combining(character):
         return 0
-    code = ord(character)
-    if unicodedata.east_asian_width(character) in {"W", "F"}:
-        return 2
-    if 0x1F000 <= code <= 0x1FAFF:
-        return 2
-    return 1
+    return palette.display_width(character)
 
 
 def display_width(text: str) -> int:
@@ -214,39 +232,43 @@ def usage_bar(ratio: float | None, width: int = BAR_WIDTH) -> str:
 
 
 def bar_colour(theme: Theme, ratio: float | None) -> str:
-    """Green while a resource is comfortable, yellow from 75%, red from 90%."""
+    """Mint while a resource is comfortable, amber from 75%, coral from 90%."""
     if ratio is None:
-        return "dim"
+        return palette.DIM
     if ratio >= 0.90:
-        return "red"
+        return palette.ERROR
     if ratio >= 0.75:
-        return "yellow"
-    return "green"
+        return palette.WARN
+    return palette.ACTIVE
 
 
 def coloured_bar(theme: Theme, ratio: float | None, width: int = BAR_WIDTH) -> str:
     return theme.paint(usage_bar(ratio, width), bar_colour(theme, ratio))
 
 
-def _rule(width: int, left: str, right: str) -> str:
-    return left + FRAME_HORIZONTAL * max(width - 2, 0) + right
+def _rule(width: int, left: str, right: str, theme: Theme = PLAIN) -> str:
+    return theme.border(left + FRAME_HORIZONTAL * max(width - 2, 0) + right)
 
 
-def _top(width: int) -> str:
-    return _rule(width, FRAME_TOP_LEFT, FRAME_TOP_RIGHT)
+def _top(width: int, theme: Theme = PLAIN) -> str:
+    return _rule(width, FRAME_TOP_LEFT, FRAME_TOP_RIGHT, theme)
 
 
-def _middle(width: int) -> str:
-    return _rule(width, FRAME_LEFT_TEE, FRAME_RIGHT_TEE)
+def _middle(width: int, theme: Theme = PLAIN) -> str:
+    return _rule(width, FRAME_LEFT_TEE, FRAME_RIGHT_TEE, theme)
 
 
-def _bottom(width: int) -> str:
-    return _rule(width, FRAME_BOTTOM_LEFT, FRAME_BOTTOM_RIGHT)
+def _bottom(width: int, theme: Theme = PLAIN) -> str:
+    return _rule(width, FRAME_BOTTOM_LEFT, FRAME_BOTTOM_RIGHT, theme)
 
 
 def _frame(content: str, width: int, theme: Theme) -> str:
     return (
-        theme.dim(FRAME_VERTICAL) + " " + fit(content, width - 4) + " " + theme.dim(FRAME_VERTICAL)
+        theme.border(FRAME_VERTICAL)
+        + " "
+        + fit(content, width - 4)
+        + " "
+        + theme.border(FRAME_VERTICAL)
     )
 
 
@@ -282,18 +304,18 @@ def boxed(
     Long lines wrap instead of being cut, so a narrow terminal never hides part
     of a message.
     """
-    lines = [_top(width)]
+    lines = [_top(width, theme)]
     if title:
-        lines.extend([_frame(theme.heading(title), width, theme), _middle(width)])
+        lines.extend([_frame(theme.heading(title), width, theme), _middle(width, theme)])
     if not content:
         lines.append(_frame(theme.dim("no data"), width, theme))
     for line in content:
         lines.extend(_frame(piece, width, theme) for piece in _wrap_value(line, width - 4))
     if notes:
-        lines.append(_middle(width))
+        lines.append(_middle(width, theme))
         for note in notes:
             lines.extend(_frame(piece, width, theme) for piece in _wrap_value(note, width - 4))
-    lines.append(_bottom(width))
+    lines.append(_bottom(width, theme))
     return lines
 
 
@@ -308,12 +330,12 @@ def panel(
     Long values wrap onto continuation lines, so a narrow terminal (a phone
     session, for instance) still shows the whole value instead of cutting it.
     """
-    label_width = max((len(label) for label, _ in rows), default=0)
+    label_width = max((visible_len(label) for label, _ in rows), default=0)
     value_width = max(8, width - 4 - label_width - 3)
     content: list[str] = []
     for label, value in rows:
         wrapped = _wrap_value(value, value_width)
-        content.append(f"{label:<{label_width}} : {wrapped[0]}")
+        content.append(f"{pad(label, label_width)} : {wrapped[0]}")
         for extra in wrapped[1:]:
             content.append(" " * label_width + "   " + extra)
     return boxed(title, content, theme, width)
@@ -348,19 +370,19 @@ def table(
         for index, cell in enumerate(cells):
             piece = fit(cell, widths[index])
             parts.append(theme.heading(piece) if header else piece)
-        separator = " " + theme.dim(FRAME_VERTICAL) + " "
+        separator = " " + theme.border(FRAME_VERTICAL) + " "
         return _frame(separator.join(parts), width, theme)
 
-    lines = [_top(width)]
+    lines = [_top(width, theme)]
     if title:
-        lines.extend([_frame(theme.heading(title), width, theme), _middle(width)])
-    lines.extend([render(list(headers), header=True), _middle(width)])
+        lines.extend([_frame(theme.heading(title), width, theme), _middle(width, theme)])
+    lines.extend([render(list(headers), header=True), _middle(width, theme)])
     lines.extend(render(row) for row in body)
     if notes:
-        lines.append(_middle(width))
+        lines.append(_middle(width, theme))
         for note in notes:
             lines.extend(_frame(piece, width, theme) for piece in _wrap_value(note, width - 4))
-    lines.append(_bottom(width))
+    lines.append(_bottom(width, theme))
     return lines
 
 
@@ -375,7 +397,7 @@ def _vertical_table(
     """One framed block per row, so nothing is truncated and nothing is lost."""
     label_width = max((visible_len(header) for header in headers), default=0)
     content: list[str] = []
-    rule = theme.dim(FRAME_HORIZONTAL * 20)
+    rule = theme.border(FRAME_HORIZONTAL * 20)
     for position, row in enumerate(body):
         if position:
             content.extend(["", rule, ""])
@@ -435,10 +457,10 @@ def banner(
     if left_text:
         left = f"{left_text}  {left}"
     centre = theme.green(subtitle)
-    right_text = theme.green(f"● {right}") if right else ""
+    right_text = theme.green(right) if right else ""
     budget = width - 4
     gap = budget - visible_len(left) - visible_len(centre) - visible_len(right_text)
-    lines = [_top(width)]
+    lines = [_top(width, theme)]
     if gap < 2:
         if visible_len(left) + 2 + visible_len(centre) <= budget:
             lines.append(_frame(f"{left}  {centre}", width, theme))
@@ -458,5 +480,5 @@ def banner(
         spacer_left = " " * (gap // 2)
         spacer_right = " " * (gap - gap // 2)
         lines.append(_frame(f"{left}{spacer_left}{centre}{spacer_right}{right_text}", width, theme))
-    lines.append(_bottom(width))
+    lines.append(_bottom(width, theme))
     return lines

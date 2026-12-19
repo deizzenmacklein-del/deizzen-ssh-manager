@@ -23,8 +23,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from . import migrations, scheduler
 from .config import Config
 from .database import Database
-from .errors import LimitError
+from .errors import BackendError, LimitError
 from .login_limits import LoginLimitStore
+from .run import Command, SubprocessRunner
 from .services import ServiceProbe, ServiceSpec, ServiceState
 from .ssh_manager import resolve_ssh_port
 from .system_monitor import SystemSnapshot
@@ -360,6 +361,42 @@ def check_ssh_configuration(config: Config) -> list[Check]:
     ]
 
 
+def check_ssh_forwarding(runner: SubprocessRunner | None = None) -> Check:
+    """Confirm the effective sshd configuration allows port forwarding.
+
+    An account that a client cannot tunnel through is useless, so the daemon is
+    asked for its effective values instead of trusting a drop-in file.
+    """
+    try:
+        result = (runner or SubprocessRunner()).run(Command.of("sshd", "-T"))
+    except (BackendError, OSError) as exc:
+        return Check("SSH forwarding", CheckStatus.UNKNOWN, f"sshd -T failed ({exc})")
+    if not result.ok:
+        return Check(
+            "SSH forwarding",
+            CheckStatus.WARN,
+            f"sshd -T reported {result.output() or 'an error'}; forwarding not verified",
+        )
+    values: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        values[key.strip().lower()] = value.strip().lower()
+    forwarding = values.get("allowtcpforwarding", "")
+    disabled = values.get("disableforwarding", "")
+    if forwarding in {"yes", "all", "local", "remote"} and disabled != "yes":
+        return Check(
+            "SSH forwarding",
+            CheckStatus.OK,
+            f"AllowTcpForwarding {forwarding}, DisableForwarding {disabled or 'no'}",
+        )
+    return Check(
+        "SSH forwarding",
+        CheckStatus.WARN,
+        f"AllowTcpForwarding {forwarding or 'unknown'}, "
+        f"DisableForwarding {disabled or 'unknown'}; tunnel accounts need forwarding",
+    )
+
+
 def check_ssh_service(probe: ServiceProbe) -> Check:
     status = probe.status(ServiceSpec("ssh", "SSH server"))
     mapping = {
@@ -585,6 +622,7 @@ def run_diagnostics(
     checks.extend(check_database(database))
     checks.append(check_state_directory(config))
     checks.extend(check_ssh_configuration(config))
+    checks.append(check_ssh_forwarding())
     checks.append(check_ssh_service(probe))
     checks.extend(check_login_limits(config))
     checks.append(check_required_commands())

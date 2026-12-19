@@ -16,6 +16,7 @@ from __future__ import annotations
 import getpass
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 from typing import TextIO
 
@@ -93,6 +94,7 @@ from .commands import (
     xray_uninstall,
     xray_verify,
 )
+from .config import Config
 from .errors import DeizzenError, ValidationError
 from .models import Account, AccountStatus, Protocol
 from .protocols import ProtocolKey
@@ -137,12 +139,7 @@ class InteractiveMenu:
     def show_menu(
         self, title: str, options: tuple[navigation.MenuOption, ...], count: int = 1
     ) -> None:
-        labels = []
-        for option in options:
-            label = option.render()
-            if option.action == "back":
-                label = label.replace("[B]", "[B] ←", 1)
-            labels.append(label)
+        labels = [option.labelled() for option in options]
         content = console.columns(
             tuple(labels), theme=self.theme, width=self.width - 4, count=count
         )
@@ -154,9 +151,9 @@ class InteractiveMenu:
         self.say(
             "\n".join(
                 console.banner(
-                    "DEIZZEN ORBIT",
+                    "🚀 DEIZZEN ORBIT │ VPS CONSOLE",
                     "MORE ACTIONS",
-                    "Online",
+                    "🟢 ONLINE",
                     self.theme,
                     self.width,
                     left=f"◷ {clock}",
@@ -164,29 +161,8 @@ class InteractiveMenu:
             )
         )
         lines: list[str] = []
-        icons = {
-            "more.domain": "🌐",
-            "more.welcome": "💬",
-            "more.server": "⚙",
-            "more.protocols": "🧩",
-            "more.maintenance": "📅",
-            "more.logs": "📜",
-            "more.database": "🗄",
-            "backup": "💾",
-            "diagnostics": "🩺",
-            "version": "ℹ",
-            "more.admin": "👤",
-            "more.relay": "🔌",
-            "more.nginx": "🛡",
-            "more.sshport": "🔑",
-            "more.integration": "🚀",
-            "back": "←",
-        }
         for option in navigation.MORE_ACTIONS_MENU:
-            icon = icons.get(option.action, "•")
-            prefix = f"[{int(option.key):02d}]" if option.numbered else f"[{option.key}]"
-            label = option.render().replace(prefix, f"{prefix} {icon}", 1)
-            lines.append(self.theme.cyan(label))
+            lines.append(self.theme.cyan(option.labelled()))
             if option.hint:
                 for piece in console.wrap(option.hint, max(16, self.width - 12)):
                     lines.append("      " + self.theme.dim(piece))
@@ -546,7 +522,18 @@ class InteractiveMenu:
         except DeizzenError as exc:
             self.error(exc)
             return True
+        self._reload_config()
         return result is not False
+
+    def _reload_config(self) -> None:
+        """Pick up settings a command just wrote, so the next screen shows them."""
+        if not self.context.config.paths.config_file.is_file():
+            return
+        try:
+            loaded = Config.load(self.context.config.paths.config_file)
+            self.context.config = replace(loaded, paths=self.context.config.paths)
+        except (DeizzenError, OSError, ValidationError):
+            return
 
     def _submenu(
         self,
@@ -975,9 +962,8 @@ class InteractiveMenu:
         # only ask for the same secret again.
         password = prompt_password(username, confirm=False, visible=True)
         expiry = _ask("Expiry (days, e.g. 30, or YYYY-MM-DD): ")
+        connections = _ask("Maximum connections (blank or 0 for unlimited): ")
         quota = _ask("Bandwidth quota (GB, or 0 for unlimited): ") or "unlimited"
-        connections = _ask("Maximum simultaneous connections (blank or 0 for unlimited): ")
-        notes = _ask("Note (optional): ")
         self.context.refresh_time()
         self.say(
             create_ssh_account(
@@ -986,7 +972,6 @@ class InteractiveMenu:
                 password,
                 _expiry_input(expiry),
                 _quota_input(quota),
-                notes=notes,
                 max_connections=_connection_input(connections),
             )
         )
@@ -994,22 +979,15 @@ class InteractiveMenu:
     def create_proxy(self, protocol: Protocol) -> None:
         username = _ask("Username (account label): ")
         validate_username(username)
-        password = None
-        if protocol is Protocol.TROJAN:
-            password = prompt_password(username, confirm=False, visible=True)
         expiry = _ask("Expiry (days, e.g. 30, or YYYY-MM-DD): ")
-        quota = _ask("Bandwidth quota (GB, or 0 for unlimited): ") or "unlimited"
-        notes = _ask("Note (optional): ")
         self.context.refresh_time()
         self.say(
             create_proxy_account(
                 self.context,
                 protocol,
                 username=username,
-                password=password,
+                password=None,
                 expiry=_expiry_input(expiry),
-                quota=_quota_input(quota),
-                notes=notes,
             )
         )
 
