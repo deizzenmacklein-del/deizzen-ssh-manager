@@ -95,6 +95,10 @@ class Theme:
     def label(self, text: str) -> str:
         return self.paint(text, palette.LABEL)
 
+    #: Royal blue divider between two cells.
+    def divider(self, text: str) -> str:
+        return self.paint(text, palette.DIVIDER)
+
     #: Cobalt blue menu key.
     def key(self, text: str) -> str:
         return self.paint(text, palette.KEY)
@@ -250,8 +254,20 @@ def _rule(width: int, left: str, right: str, theme: Theme = PLAIN) -> str:
     return theme.border(left + FRAME_HORIZONTAL * max(width - 2, 0) + right)
 
 
-def _top(width: int, theme: Theme = PLAIN) -> str:
-    return _rule(width, FRAME_TOP_LEFT, FRAME_TOP_RIGHT, theme)
+def _top(width: int, theme: Theme = PLAIN, title: str = "") -> str:
+    """The top border, with the bold section title set inside it."""
+    if not title:
+        return _rule(width, FRAME_TOP_LEFT, FRAME_TOP_RIGHT, theme)
+    available = max(0, width - 3)
+    label = f" {title} "
+    if display_width(label) > available:
+        label = fit(label, available)
+    fill = max(0, available - display_width(label))
+    return (
+        theme.border(FRAME_TOP_LEFT + FRAME_HORIZONTAL)
+        + theme.heading(label)
+        + theme.border(FRAME_HORIZONTAL * fill + FRAME_TOP_RIGHT)
+    )
 
 
 def _middle(width: int, theme: Theme = PLAIN) -> str:
@@ -304,9 +320,7 @@ def boxed(
     Long lines wrap instead of being cut, so a narrow terminal never hides part
     of a message.
     """
-    lines = [_top(width, theme)]
-    if title:
-        lines.extend([_frame(theme.heading(title), width, theme), _middle(width, theme)])
+    lines = [_top(width, theme, title)]
     if not content:
         lines.append(_frame(theme.dim("no data"), width, theme))
     for line in content:
@@ -333,11 +347,13 @@ def panel(
     label_width = max((visible_len(label) for label, _ in rows), default=0)
     value_width = max(8, width - 4 - label_width - 3)
     content: list[str] = []
+    indent = " " * label_width + "   "
     for label, value in rows:
         wrapped = _wrap_value(value, value_width)
-        content.append(f"{pad(label, label_width)} : {wrapped[0]}")
-        for extra in wrapped[1:]:
-            content.append(" " * label_width + "   " + extra)
+        head = wrapped[0]
+        styled = head if _ANSI_RE.search(head) else theme.value(head)
+        content.append(f"{theme.label(pad(label, label_width))} : {styled}")
+        content.extend(indent + extra for extra in wrapped[1:])
     return boxed(title, content, theme, width)
 
 
@@ -373,9 +389,7 @@ def table(
         separator = " " + theme.border(FRAME_VERTICAL) + " "
         return _frame(separator.join(parts), width, theme)
 
-    lines = [_top(width, theme)]
-    if title:
-        lines.extend([_frame(theme.heading(title), width, theme), _middle(width, theme)])
+    lines = [_top(width, theme, title)]
     lines.extend([render(list(headers), header=True), _middle(width, theme)])
     lines.extend(render(row) for row in body)
     if notes:
@@ -409,37 +423,51 @@ def _vertical_table(
     return boxed(title, content, theme, width, notes=notes)
 
 
+def menu_entry(entry: str, theme: Theme = PLAIN) -> str:
+    """Paint one menu line: a bold cobalt key, then an ice-blue label."""
+    prefix, separator, rest = entry.partition(" ")
+    if not separator:
+        return theme.value(entry)
+    return f"{theme.key(prefix)} {theme.value(rest)}"
+
+
 def columns(
     entries: Sequence[str],
     theme: Theme = PLAIN,
     width: int = DEFAULT_WIDTH,
     count: int = 2,
 ) -> list[str]:
-    """Lay short entries out in evenly sized columns.
+    """Lay short menu entries out in evenly sized columns.
 
     Entries that would be cut by the column width force a single column layout,
-    so an option label is never truncated.
+    so an option label is never truncated. With two columns a royal-blue rule
+    separates them, exactly as the design reference shows.
     """
     if not entries:
         return []
+    painted = [menu_entry(entry, theme) for entry in entries]
     if count == 1:
         # One column is the readable fallback: no padding, no truncation, the
         # frame wraps anything that is still too long.
-        return [theme.cyan(entry) for entry in entries]
+        return painted
+    separator = " " + theme.divider(FRAME_VERTICAL) + " "
     budget = width - 4
     column_width = budget // count
-    if max(visible_len(entry) for entry in entries) > column_width:
+    if max(visible_len(entry) for entry in painted) > column_width - 3:
         return columns(entries, theme, width, count=1)
-    per_column = -(-len(entries) // count)
+    per_column = -(-len(painted) // count)
     lines: list[str] = []
     for index in range(per_column):
         cells = [
-            theme.cyan(entries[index + offset * per_column])
-            if index + offset * per_column < len(entries)
+            painted[index + offset * per_column]
+            if index + offset * per_column < len(painted)
             else ""
             for offset in range(count)
         ]
-        lines.append("".join(fit(cell, column_width) for cell in cells))
+        cells[0] = fit(cells[0], column_width)
+        for offset in range(1, count):
+            cells[offset] = fit(cells[offset], column_width - 3)
+        lines.append(separator.join(cells))
     return lines
 
 
@@ -453,7 +481,17 @@ def banner(
 ) -> list[str]:
     """The DEIZZEN ORBIT title bar: clock, name, subtitle and live state."""
     left_text = theme.dim(left) if left else ""
-    left = theme.bold(theme.cyan(title))
+    if FRAME_VERTICAL in title:
+        name, _, suffix = title.partition(FRAME_VERTICAL)
+        left = (
+            theme.heading(name.rstrip())
+            + " "
+            + theme.divider(FRAME_VERTICAL)
+            + " "
+            + theme.value(suffix.strip())
+        )
+    else:
+        left = theme.heading(title)
     if left_text:
         left = f"{left_text}  {left}"
     centre = theme.green(subtitle)

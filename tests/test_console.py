@@ -72,10 +72,9 @@ def test_usage_bar_and_its_colours() -> None:
 
 def test_panel_draws_a_frame_and_aligns_the_labels() -> None:
     lines = console.panel("SYSTEM", [("OS", "Ubuntu 24.04"), ("Kernel", "6.8.0")], PLAIN, 40)
-    assert lines[0] == "╭" + "─" * 38 + "╮"
+    assert lines[0].startswith("╭─ SYSTEM ─") and lines[0].endswith("╮")
     assert all(len(line) == 40 for line in lines)
-    assert lines[1].startswith("│ SYSTEM")
-    assert lines[3].startswith("│ OS     : Ubuntu 24.04")
+    assert lines[1].startswith("│ OS     : Ubuntu 24.04")
 
 
 def test_panel_wraps_a_long_value_instead_of_cutting_it() -> None:
@@ -83,17 +82,17 @@ def test_panel_wraps_a_long_value_instead_of_cutting_it() -> None:
     lines = console.panel("LONG", [("Value", value)], PLAIN, 40)
     for line in lines:
         assert len(line) == 40
-    joined = " ".join(strip_ansi(line) for line in lines[3:-1])
+    joined = " ".join(strip_ansi(line) for line in lines[1:-1])
     assert joined.count("word") == 20
 
 
 def test_panel_keeps_colour_only_where_the_line_fits() -> None:
     short = console.panel("T", [("K", Theme(enabled=True).green("ok"))], Theme(enabled=True), 40)
-    assert f"\x1b[{palette.ACTIVE}m" in short[3]
+    assert f"\x1b[{palette.ACTIVE}m" in short[1]
     long = console.panel("T", [("K", Theme(enabled=True).green("x" * 80))], Theme(enabled=True), 40)
     # A split colour span would leave escape codes behind, so the wrapped value
     # is printed plain.
-    assert f"\x1b[{palette.ACTIVE}m" not in "\n".join(long[3:])
+    assert f"\x1b[{palette.ACTIVE}m" not in "\n".join(long[1:])
 
 
 def test_table_fits_the_width_and_colours_headers() -> None:

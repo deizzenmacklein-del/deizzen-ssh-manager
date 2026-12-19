@@ -139,7 +139,7 @@ class InteractiveMenu:
     def show_menu(
         self, title: str, options: tuple[navigation.MenuOption, ...], count: int = 1
     ) -> None:
-        labels = [option.labelled() for option in options]
+        labels = tuple(option.labelled() for option in options)
         content = console.columns(
             tuple(labels), theme=self.theme, width=self.width - 4, count=count
         )
@@ -162,7 +162,7 @@ class InteractiveMenu:
         )
         lines: list[str] = []
         for option in navigation.MORE_ACTIONS_MENU:
-            lines.append(self.theme.cyan(option.labelled()))
+            lines.append(console.menu_entry(option.labelled(), self.theme))
             if option.hint:
                 for piece in console.wrap(option.hint, max(16, self.width - 12)):
                     lines.append("      " + self.theme.dim(piece))

@@ -315,9 +315,10 @@ def payload_card(
 
 
 def menu_panel(theme: Theme = PLAIN, width: int = console.DEFAULT_WIDTH) -> list[str]:
-    labels = navigation.labels(navigation.MAIN_WITH_MORE)
+    labels = navigation.labels(navigation.MAIN_MENU)
     count = 2 if width >= palette.WIDE_COLUMNS or width >= 78 else 1
     lines = console.columns(labels, theme=theme, width=width - 4, count=count)
+    lines.append(console.menu_entry(navigation.MORE_ACTIONS.labelled(), theme))
     return console.boxed("🧭 MAIN MENU", lines, theme, width)
 
 
@@ -346,15 +347,22 @@ def _problems(data: DashboardData, config: Config) -> list[str]:
 def footer_panel(
     data: DashboardData, config: Config, theme: Theme = PLAIN, width: int = console.DEFAULT_WIDTH
 ) -> list[str]:
-    line = "  │  ".join(
-        [
-            f"DB: {data.database.label()}",
-            f"TZ: {config.timezone}",
-            config.environment,
-        ]
+    parts = [
+        f"DB: {data.database.label()}",
+        f"TZ: {config.timezone}",
+        config.environment,
+    ]
+    rule = " " + theme.divider("│") + " "
+    line = (
+        theme.cyan("👑 Powered by DEIZZEN") + rule + rule.join(theme.value(part) for part in parts)
     )
-    rows = [theme.cyan("👑 Powered by DEIZZEN")]
-    rows.extend(theme.dim(piece) for piece in console.wrap(line, width))
+    visible = console.strip_ansi(line)
+    # The crown emoji is two columns wide, so wrap one cell early.
+    rows = (
+        [line]
+        if console.visible_len(line) <= width
+        else [theme.dim(piece) for piece in console.wrap(visible, max(8, width - 2))]
+    )
     if config.dry_run:
         rows.extend(
             theme.yellow(piece)
