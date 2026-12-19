@@ -545,6 +545,15 @@ def test_connect_rejects_a_target_without_a_port() -> None:
         )
 
 
+def test_parse_request_accepts_connect_with_an_empty_host_and_get_target() -> None:
+    request = relay._parse_request(
+        b"CONNECT :GET HTTP/1.1\r\nHost:panel.example.com:443\r\n\r\n",
+        "/orbit",
+    )
+    assert request.method == "CONNECT"
+    assert request.target == ":GET"
+
+
 def test_parse_request_accepts_connect_with_literal_get_target() -> None:
     request = relay._parse_request(
         b"CONNECT panel.example.com:443:GET HTTP/1.1\r\nHost:panel.example.com:443\r\n\r\n",

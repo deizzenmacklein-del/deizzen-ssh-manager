@@ -96,13 +96,13 @@ def build_http_custom_payload(path: str = "/") -> str:
 
 
 def build_nginx_payload() -> str:
-    """Payload 2: HTTP Injector/Custom CONNECT with a literal ':GET' target.
+    """Payload 2: the CONNECT payload, printed exactly as the operator requires.
 
-    ``[host]`` and ``[host_port]`` are the client's tokens, so the domain is not
-    inserted. There is deliberately no space after ``Host:``; several Android
-    clients parse the line only in that exact form.
+    ``[Host]`` and ``[host_port]`` are the client's own tokens, so no domain is
+    inserted. The target is the literal ``:GET`` form, which the relay accepts.
+    Do not change this text.
     """
-    return "CONNECT [host]:GET HTTP/1.1[crlf]Host:[host_port][crlf][crlf]"
+    return "CONNECT :GET HTTP/1.1[crlf][Host]: [host_port][crlf][crlf]"
 
 
 def _rule() -> str:

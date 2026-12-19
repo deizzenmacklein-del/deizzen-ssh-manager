@@ -357,8 +357,7 @@ def test_receipt_contains_the_configured_connection_details(config: Config) -> N
     assert "QUICK CONNECTION FORMAT (HTTP CUSTOM)" in receipt
     assert "panel.example.com:80@alice:correct-horse-battery" in receipt
     assert "PAYLOAD 2 (CONNECT)" in receipt
-    assert "CONNECT [host]:GET HTTP/1.1[crlf]" in receipt
-    assert "Host:[host_port][crlf]" in receipt
+    assert "CONNECT :GET HTTP/1.1[crlf][Host]: [host_port][crlf][crlf]" in receipt
     assert "PAYLOAD 1 (GET WS)" in receipt
     assert "GET / HTTP/1.1[crlf]" in receipt
     assert "Host: [host][crlf]" in receipt
@@ -416,10 +415,8 @@ def test_quick_connection_brackets_ipv6_and_joins_details() -> None:
     )
 
 
-def test_nginx_payload_uses_client_tokens_not_a_domain() -> None:
-    payload = build_nginx_payload()
-    assert payload.startswith("CONNECT [host]:GET HTTP/1.1[crlf]")
-    assert "Host:[host_port][crlf][crlf]" in payload
+def test_nginx_payload_is_the_exact_operator_text() -> None:
+    assert build_nginx_payload() == "CONNECT :GET HTTP/1.1[crlf][Host]: [host_port][crlf][crlf]"
 
 
 def test_receipt_prints_no_password_warning(config: Config) -> None:

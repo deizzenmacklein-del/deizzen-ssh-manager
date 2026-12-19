@@ -526,11 +526,15 @@ def _parse_request(raw: bytes, path: str) -> Request:
 
 def _validate_connect_target(value: str) -> None:
     host, separator, port = value.rpartition(":")
-    if not separator or not host:
+    if not separator:
         raise ProtocolError("CONNECT requires a host:port target")
-    # HTTP Injector style payloads use a literal ':GET' suffix.
+    # HTTP Injector style payloads use a literal ':GET' suffix, and some print
+    # the target as ':GET' with no host. The target is never dialled, so an
+    # empty host is harmless once the suffix proves the payload shape.
     if port.upper() == "GET":
         return
+    if not host:
+        raise ProtocolError("CONNECT requires a host:port target")
     if not port.isdigit():
         raise ProtocolError("CONNECT requires a host:port target")
     if not 1 <= int(port) <= 65535:
