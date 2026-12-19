@@ -26,16 +26,35 @@ pytestmark = pytest.mark.skipif(
 
 @dataclass
 class HybridRunner:
-    """Run nginx/openssl for real, answer systemd with a successful stub."""
+    """Run nginx/openssl for real, answer systemd with a stateful stub."""
 
     commands: list[Command] = field(default_factory=list)
     fail_reload: bool = False
+    service_active: bool = True
 
     def run(self, command: Command) -> CommandResult:
         self.commands.append(command)
         if command.argv[0] == "systemctl":
-            if self.fail_reload and command.argv[1] == "reload":
-                return CommandResult(command=command, returncode=1, stderr="reload failed")
+            action = command.argv[1]
+            if action == "list-unit-files":
+                return CommandResult(
+                    command=command, returncode=0, stdout="nginx.service enabled\n"
+                )
+            if action == "is-active":
+                return CommandResult(
+                    command=command,
+                    returncode=0 if self.service_active else 3,
+                    stdout="active\n" if self.service_active else "inactive\n",
+                )
+            if action == "is-failed":
+                return CommandResult(command=command, returncode=1, stdout="inactive\n")
+            if action == "reload":
+                if self.fail_reload or not self.service_active:
+                    return CommandResult(command=command, returncode=1, stderr="reload failed")
+                return CommandResult(command=command, returncode=0)
+            if action == "start":
+                self.service_active = True
+                return CommandResult(command=command, returncode=0)
             return CommandResult(command=command, returncode=0)
         return SubprocessRunner().run(command)
 
@@ -220,3 +239,20 @@ def make_cert(directory: Path, name: str) -> tuple[Path, Path]:
         text=True,
     )
     return cert, key
+
+
+def test_apply_starts_a_stopped_nginx_before_reloading(config: Config, tmp_path: Path) -> None:
+    """A fresh install validates the site before the package service is started.
+
+    ``systemctl reload`` on an inactive unit fails; apply must start it so the
+    managed site is actually served instead of reporting a reload failure.
+    """
+    configured = make_config(config, tmp_path)
+    runner = HybridRunner(service_active=False)
+    manager = nginx.NginxManager(configured, runner)
+    manager.apply()
+    actions = [command.argv[1] for command in runner.commands if command.argv[0] == "systemctl"]
+    assert "reload" in actions
+    assert "start" in actions
+    assert actions.index("reload") < actions.index("start")
+    assert runner.service_active is True

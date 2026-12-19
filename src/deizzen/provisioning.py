@@ -45,7 +45,6 @@ from .models import (
 )
 from .run import CommandRunner, DryRunRunner, RecordingRunner
 from .ssh_manager import (
-    NON_LOGIN_SHELL,
     PROC_ROOT,
     LinuxAccountBackend,
     LinuxUser,
@@ -566,8 +565,14 @@ class SshAccountService:
         return bool(self._config.tunnel_only_accounts and self._config.tunnel_group)
 
     def _managed_shell(self) -> str | None:
-        """Tunnel-only accounts get nologin; ForceCommand remains a second guard."""
-        return NON_LOGIN_SHELL if self._tunnel_only() else None
+        """Tunnel-only accounts get the managed no-input shell.
+
+        The shell keeps an OpenSSH session channel alive while ForceCommand
+        prevents interactive use. A plain ``nologin`` shell is intentionally
+        not used: sshd invokes ForceCommand through the login shell, so nologin
+        would exit and tear down clients that open a session channel.
+        """
+        return tunnel.TUNNEL_SHELL if self._tunnel_only() else None
 
     def _verify_shell(self, username: str, expect_login: bool) -> None:
         if self._dry_run:

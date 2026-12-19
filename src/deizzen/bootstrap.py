@@ -35,6 +35,7 @@ from .errors import DeizzenError, ValidationError
 from .integration import discover_certificates
 from .models import Protocol
 from .run import Command
+from .services import ServiceSpec, ServiceState
 from .system_monitor import primary_ip, primary_ipv6
 from .xray_install import unit_path
 
@@ -421,19 +422,49 @@ def _configure_tls(
         return False
 
 
+def _xray_engine_ready(context: commands.AppContext) -> bool:
+    """Whether the existing binary, config and unit are actually usable.
+
+    File existence is not readiness: an interrupted install can leave a config
+    the current engine rejects (or a stopped unit) behind. Validation and the
+    unit state are therefore checked before setup skips the engine step.
+    """
+    config = context.config
+    if not (config.xray_binary.is_file() and config.xray_config.is_file()):
+        return False
+    if not unit_path(config).is_file():
+        return False
+    try:
+        text = config.xray_config.read_text(encoding="utf-8")
+        context.engine().validate_text(text)
+    except (OSError, DeizzenError):
+        return False
+    status = context.probe().status(ServiceSpec(config.xray_unit, "Xray engine", required=False))
+    return status.state is ServiceState.RUNNING
+
+
 def _install_xray_engine(
     context: commands.AppContext, options: SetupOptions, collector: _Collector
 ) -> bool:
     if not options.xray:
         collector.add("Xray engine", "SKIP", "not requested")
         return False
-    if (
+    if _xray_engine_ready(context):
+        collector.add("Xray engine", "OK", "already installed, valid and running")
+        return True
+    installed = (
         context.config.xray_binary.is_file()
         and context.config.xray_config.is_file()
         and unit_path(context.config).is_file()
-    ):
-        collector.add("Xray engine", "OK", "already installed; existing binary kept")
-        return True
+    )
+    if installed:
+        # The files exist but the engine is unhealthy. Repair the managed
+        # section and start the existing unit; do not download a replacement.
+        return collector.run(
+            "Xray engine",
+            lambda: commands.xray_repair(context),
+            "repair the existing configuration and start the managed unit",
+        )
     detail = (
         "repair the managed unit around the existing binary"
         if context.config.xray_binary.is_file()
@@ -533,6 +564,66 @@ def _install_dropbear(
     )
 
 
+_NGINX_FALLBACK_PORTS = (8446, 8447, 8448, 9443, 2083, 8082, 4430)
+
+
+def _ensure_nginx_port(context: commands.AppContext, collector: _Collector) -> Config:
+    """Move Nginx off a port another service already owns.
+
+    The installer picks a free port on a fresh host, but an upgrade preserves
+    the old ``deizzen.yaml``. If 443 has since been claimed by OpenLiteSpeed or
+    another server, ``nginx -t`` still passes and the reload fails at bind
+    time. Only a stopped/failed Nginx is moved; a working service is never
+    disturbed.
+    """
+    config = _reload_config(context)
+    occupied = netcheck.listening_ports()
+    if config.nginx_port not in occupied:
+        return config
+    try:
+        if commands.nginx_manager(context).status().active:
+            return config
+    except (DeizzenError, OSError):
+        pass
+    reserved = {
+        value
+        for value in (
+            config.ssh_port,
+            config.ssh_ws_port,
+            config.ssh_ws_listener_port,
+            config.ssh_ws_relay_port,
+            config.xray_trojan_port,
+            config.xray_vless_port,
+            config.xray_vmess_port,
+            config.dropbear_port,
+            config.udpgw_port,
+        )
+        if value is not None
+    }
+    for candidate in _NGINX_FALLBACK_PORTS:
+        if candidate in occupied or candidate in reserved:
+            continue
+        if context.dry_run:
+            collector.add(
+                "Nginx TLS front end",
+                "OK",
+                f"would move Nginx from occupied port {config.nginx_port} to {candidate}",
+            )
+            return replace(config, nginx_port=candidate)
+        write_setting(context.config, "nginx_port", candidate)
+        collector.warnings.append(
+            f"Nginx TLS port {config.nginx_port} is already in use; moved to {candidate}"
+        )
+        return _reload_config(context)
+    collector.add(
+        "Nginx TLS front end",
+        "FAIL",
+        f"port {config.nginx_port} is in use and none of "
+        f"{', '.join(str(port) for port in _NGINX_FALLBACK_PORTS)} is free",
+    )
+    return config
+
+
 def _install_nginx(
     context: commands.AppContext, options: SetupOptions, collector: _Collector
 ) -> None:
@@ -553,6 +644,7 @@ def _install_nginx(
             f"{config.nginx_binary} is missing; install the nginx package",
         )
         return
+    config = _ensure_nginx_port(context, collector)
     try:
         if not config.nginx_enabled:
             if context.dry_run:
@@ -564,11 +656,16 @@ def _install_nginx(
             collector.add("Nginx TLS front end", "OK", "would validate and reload Nginx")
             return
         commands.nginx_apply(context)
-        context.runner.run(
+        enabled = context.runner.run(
             Command.of(
                 "systemctl", "enable", "--now", "nginx", description="enable and start Nginx"
             )
         )
+        if not enabled.ok:
+            raise ValidationError(
+                "Nginx is serving the managed site but could not be enabled for reboot: "
+                f"{enabled.output() or 'systemctl enable --now failed'}"
+            )
         status = commands.nginx_manager(context).status()
         if not status.active:
             raise ValidationError(

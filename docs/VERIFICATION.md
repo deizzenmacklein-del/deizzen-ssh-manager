@@ -1643,3 +1643,64 @@ mypy
   `yourdomain.com`, which resolves elsewhere. The installer correctly reported
   the DNS mismatch. With this repair a mismatch produces the self-signed
   bootstrap pair; rerun with the real domain to obtain a matching certificate.
+
+## Post-install runtime repair (2026-12-19)
+
+The reported host still had failing component setup and a tunnel that carried
+no internet. Three separate causes were found and fixed; none is a documentation
+change.
+
+| Reported symptom | Root cause | Fix |
+| --- | --- | --- |
+| `Xray engine` failed with `geoip:private ... geoip.dat` and later setup reported the files as already installed | The repair existed, but setup skipped the engine step whenever the binary, config and unit files existed. An interrupted install left exactly that combination with an invalid config, so the broken engine was never repaired or started | `bootstrap._install_xray_engine()` now validates the existing config and checks the managed unit state. If either is unhealthy it calls the new `deizzen` command `commands.xray_repair()`, which rewrites the managed API/routing section through the validated transaction path and restarts the unit without downloading a replacement |
+| `Nginx TLS front end` never became active even though files and a certificate existed | `NginxManager.apply()` wrote the site and then ran `systemctl reload nginx`; reload on a freshly installed, never-started unit fails. The subsequent `enable --now` was never reached because `apply()` had already raised | `apply()` now reloads an active unit and starts an inactive one, but only after `systemctl is-active` confirms it is genuinely stopped. A real reload failure on a running unit is still raised and rolled back. Setup also moves a stopped Nginx off a public port now owned by another server (OpenLiteSpeed, for example) instead of failing at bind time |
+| SSH accounts connected but could not tunnel, and the `CONNECT` payload used a port that refused it | The tunnel drop-in relied on `AllowTcpForwarding yes` alone; a global `DisableForwarding yes` still won. The forced `nologin` also exits immediately when a client opens a session channel, which can tear down the forwarding connection. Receipts sent the `CONNECT` payload to the Nginx TLS port, but Nginx's standard HTTP module does not proxy `CONNECT` | The drop-in now sets `DisableForwarding no` and `AllowTcpForwarding yes`, and uses a managed no-input shell (`/usr/local/sbin/deizzen-tunnel-shell`) that sleeps instead of exiting. The shell is listed in `/etc/shells`, is treated as non-login when verifying accounts, and never exposes input. Receipts and the dashboard label the `CONNECT` payload with the relay's direct public port; only the WebSocket `GET` payload uses the TLS port |
+| `UDP gateway` installed but `127.0.0.1:7300/udp` was not listening | The unit restricted `RestrictAddressFamilies` to `AF_INET AF_INET6`; Python's asyncio selector loop creates an `AF_UNIX` self-pipe at startup and the process exited before binding | The unit allows `AF_INET AF_INET6 AF_UNIX`, matching the relay unit |
+| `Dropbear` and `fail2ban` were missing | `install.sh` installed distribution packages only when the base preflight failed, and neither is a base preflight check | `install.sh` now installs the selected packages on every non-dry run, then repeats the preflight only when it originally failed |
+
+### Regression coverage
+
+* `tests/test_bootstrap.py`: an installed-but-invalid Xray config is routed to
+  repair rather than reported OK; a valid running engine is kept; a stopped
+  Nginx moves off a port owned by another process.
+* `tests/test_tunnel.py`: both forwarding overrides, the managed shell and its
+  `/etc/shells` entry, validate-and-restore.
+* `tests/test_nginx.py`: apply starts a stopped unit after a reload failure, and
+  a reload failure on a running unit still raises and restores the previous site.
+* `tests/test_dashboard.py`: the quick field and `CONNECT` payload use the relay
+  port while the WebSocket label advertises the TLS port.
+* `tests/test_installer_shell.py`: only the untouched stock Nginx default site is
+  removed, and component packages are installed even when the base preflight
+  passes.
+
+### Commands
+
+```bash
+python3.10 -m pytest --ignore=tests/test_nginx.py
+# 1113 passed
+
+python3.12 -m pytest --ignore=tests/test_nginx.py
+# 1113 passed, 4 warnings (pre-existing tarfile extraction warnings)
+
+ruff check .
+ruff format --check .
+mypy
+# clean
+```
+
+`tests/test_nginx.py` needs the real `/usr/sbin/nginx`; this environment does
+not have it, so those tests were not run here. CI installs Nginx and runs them.
+
+### Still unverified
+
+* No live Ubuntu 22.04/24.04 host or production VPS was available for this
+  correction, so a real `systemctl start nginx`, a real `xray_repair` on the
+  reported host, and a real tunnel from a third-party client were not observed.
+  The first applied fix (`0.8.0` commit `d99dc58`) used files copied from the
+  host log; this correction is test-backed but not host-backed.
+* The managed tunnel shell and `ForceCommand` have not been exercised through a
+  real sshd login in this environment. A real `ssh -N` login against an OpenSSH
+  server with the drop-in is the required next verification.
+* Public ACME issuance, the Android HTTP Custom client, encrypted/off-host
+  backups and clean-host restore remain unverified as recorded in
+  [`OUTSTANDING_REQUIREMENTS.md`](OUTSTANDING_REQUIREMENTS.md).

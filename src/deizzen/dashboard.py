@@ -282,26 +282,36 @@ def ready_payloads_block(
     from .receipt import build_http_custom_payload, build_nginx_payload
 
     host = _payload_host(data, config)
-    port = (
-        config.nginx_port
-        if config.nginx_enabled
-        else (config.ssh_ws_port or config.nginx_port or 80)
-    )
+    relay_port = config.ssh_ws_port or config.nginx_port or 80
+    ws_port = config.nginx_port if config.nginx_enabled else relay_port
     rule = theme.dim("─" * max(20, width))
     lines = [theme.cyan("🔗 READY PAYLOADS")]
     if not host:
         lines.append(theme.yellow("unavailable: no primary domain or public address is configured"))
         return lines
     payloads = (
-        ("📥 Payload 1 — GET WebSocket", build_http_custom_payload(host, config.ssh_ws_path)),
-        ("🔁 Payload 2 — CONNECT :GET", build_nginx_payload(host, port)),
+        (
+            "📥 Payload 1 — GET WebSocket",
+            ws_port,
+            build_http_custom_payload(host, config.ssh_ws_path),
+        ),
+        (
+            "🔁 Payload 2 — CONNECT :GET",
+            relay_port,
+            # Nginx's standard HTTP module does not proxy CONNECT; this payload
+            # must target the relay listener itself.
+            build_nginx_payload(host, relay_port),
+        ),
     )
     clipped = False
-    for label, payload in payloads:
+    for label, port, payload in payloads:
         if console.visible_len(payload) > width:
             payload = payload[: max(0, width - 1)] + "…"
             clipped = True
-        lines.extend([rule, theme.label(label), payload])
+        lines.append(rule)
+        lines.extend(console.wrap(theme.label(label), width))
+        lines.append(theme.dim(f"port {port}"))
+        lines.append(payload)
     lines.append(rule)
     if clipped:
         note = "Compact view; the full copy-ready payload is printed on the account receipt."

@@ -32,22 +32,30 @@ def policy(tmp_path: Path) -> tunnel.TunnelPolicy:
     (tmp_path / "sshd_config").write_text(
         "Include /etc/ssh/sshd_config.d/*.conf\n", encoding="utf-8"
     )
+    shells = tmp_path / "shells"
+    shells.write_text("/bin/sh\n", encoding="utf-8")
     return tunnel.TunnelPolicy(
         group="deizzen-tunnel",
         drop_in=tmp_path / "sshd_config.d" / tunnel.DROP_IN_NAME,
         sshd_config=tmp_path / "sshd_config",
         sshd_binary=binary,
+        shell=tmp_path / "deizzen-tunnel-shell",
+        shells=shells,
     )
 
 
 def test_the_drop_in_allows_forwarding_but_not_a_shell() -> None:
     text = tunnel.drop_in_text("deizzen-tunnel")
     assert "Match Group deizzen-tunnel" in text
+    assert "DisableForwarding no" in text
     assert "AllowTcpForwarding yes" in text
     assert "PermitTTY no" in text
     assert "X11Forwarding no" in text
     assert "AllowAgentForwarding no" in text
-    assert "ForceCommand /usr/sbin/nologin" in text
+    # A sleeping forced command keeps a client's session channel open without
+    # granting a shell; nologin exits and can tear the tunnel down with it.
+    assert f"ForceCommand {tunnel.TUNNEL_SHELL}" in text
+    assert "ForceCommand /usr/sbin/nologin" not in text
 
 
 def test_apply_writes_validates_and_reloads_ssh(tmp_path: Path) -> None:
@@ -55,6 +63,9 @@ def test_apply_writes_validates_and_reloads_ssh(tmp_path: Path) -> None:
     target = policy(tmp_path)
     result = tunnel.apply(target, runner)
     assert target.drop_in.is_file()
+    assert target.shell.is_file()
+    assert target.shell.read_text(encoding="utf-8") == tunnel.SHELL_SCRIPT
+    assert str(target.shell) in target.shells.read_text(encoding="utf-8")
     assert "installed" in result
     assert any(argv[0].endswith("sshd") and "-t" in argv for argv in runner.commands)
     assert ["systemctl", "reload", "ssh"] in runner.commands

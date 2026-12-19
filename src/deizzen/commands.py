@@ -653,6 +653,15 @@ def receipt_context(context: AppContext) -> ReceiptContext:
     address = primary_ip(context.runner)
     relay = protocols.probe_service(protocols.SSH_WS, context.probe())
     domain_ok = _domain_matches_host(context, address.value)
+    # A configured Nginx port is not a working public entrance. Only advertise
+    # TLS when the managed site is actually validated, included and running;
+    # otherwise a receipt hands the customer a port that refuses every packet.
+    nginx_active = False
+    if context.config.nginx_enabled:
+        try:
+            nginx_active = nginx.NginxManager(context.config, context.runner).status().active
+        except (DeizzenError, OSError):
+            nginx_active = False
     payload_host: str | None
     if context.config.payload_host:
         payload_host = context.config.payload_host
@@ -670,7 +679,7 @@ def receipt_context(context: AppContext) -> ReceiptContext:
         ssh_ws_port=context.config.ssh_ws_port,
         payload_host=payload_host,
         host_usable=domain_ok,
-        tls_port=context.config.nginx_port if context.config.nginx_enabled else None,
+        tls_port=context.config.nginx_port if nginx_active else None,
         udpgw_port=context.config.udpgw_port,
         ssh_ws_path=context.config.ssh_ws_path,
         # Only sshd_config is a detection; a port set in deizzen.yaml needs no label.
@@ -1899,6 +1908,68 @@ def provision_xray_download(
                 when=context.now,
             )
     return result.render()
+
+
+def xray_repair(context: AppContext) -> str:
+    """Repair an installed engine's configuration and make sure it is running.
+
+    ``setup`` used to treat the presence of the binary, configuration and unit
+    as proof that the engine was ready. An interrupted install can leave all
+    three behind with a configuration the current Xray release rejects (the old
+    ``geoip:private`` rule is the common case), and the unit can be stopped.
+    This command rewrites the managed API/routing section through the validated
+    transaction path, starts the unit, and never downloads or replaces the
+    binary. A missing binary or unit is reported instead of guessed at.
+    """
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    engine = context.engine()
+    if not engine.binary.is_file():
+        raise ValidationError(
+            f"the Xray binary is not installed at {engine.binary}; run "
+            "'deizzen provision xray --download'"
+        )
+    if not engine.config_file.is_file():
+        raise ValidationError(
+            f"no Xray configuration at {engine.config_file}; run "
+            "'deizzen provision xray --download'"
+        )
+    if context.dry_run:
+        return (
+            f"DRY RUN: would validate and repair {engine.config_file}, then start "
+            f"{context.config.xray_unit}"
+        )
+    transaction = engine.stage_api()
+    engine.commit(transaction)
+    # ``enable --now`` is a no-op on an already-active unit, which would leave
+    # the running engine on the old configuration it accepted. Repair must
+    # restart so the validated file is the one actually being served.
+    for action in ("enable", "restart"):
+        result = context.runner.run(
+            Command.of(
+                "systemctl",
+                action,
+                context.config.xray_unit,
+                description=f"{action} the managed Xray unit",
+                env={"LC_ALL": "C"},
+            )
+        )
+        if not result.ok:
+            raise BackendError(
+                f"the Xray configuration was repaired but {context.config.xray_unit} could "
+                f"not {action}: {result.output() or f'systemctl {action} failed'}"
+            )
+    if not context.dry_run:
+        with context.database.session() as connection:
+            AuditLog(connection, context.config.environment).record(
+                actor=context.actor,
+                action="xray.repair",
+                target=str(engine.config_file),
+                outcome="success",
+                detail="configuration validated and managed unit restarted",
+                when=context.now,
+            )
+    return f"Xray configuration is valid and {context.config.xray_unit} is running"
 
 
 def xray_uninstall(context: AppContext) -> str:

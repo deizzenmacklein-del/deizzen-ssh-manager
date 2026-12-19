@@ -422,6 +422,12 @@ def test_nginx_payload_uses_the_configured_host_and_port() -> None:
     assert "Host:panel.example.com:80[crlf]" in payload
 
 
+def test_connect_payload_brackets_ipv6_and_uses_the_relay_port() -> None:
+    payload = build_nginx_payload("2001:db8::10", 8080)
+    assert payload.startswith("CONNECT [2001:db8::10]:GET HTTP/1.1[crlf]")
+    assert "Host:[2001:db8::10]:8080[crlf]" in payload
+
+
 def test_receipt_accepts_a_short_password_without_a_warning(config: Config) -> None:
     context = ReceiptContext(host="panel.example.com", ip_address="203.0.113.10", ssh_port=22)
     receipt = build_ssh_receipt(make_account(), "1234", context, config.tz, NOW)
@@ -616,6 +622,9 @@ def test_tls_front_end_is_the_public_port_on_a_receipt(config: Config) -> None:
         ssh_ws_active=True,
     )
     receipt = build_ssh_receipt(make_account(), "correct-horse-battery", context, config.tz, NOW)
-    assert "panel.example.com:443@alice:correct-horse-battery" in receipt
+    # The relay port is the universal entrance; Nginx's HTTP module cannot
+    # proxy CONNECT, so the TLS port is only advertised for the GET payload.
+    assert "panel.example.com:80@alice:correct-horse-battery" in receipt
+    assert "Payload 1 — GET WebSocket (port 443)" in receipt
     assert "CONNECT panel.example.com:GET HTTP/1.1[crlf]" in receipt
-    assert "Host:panel.example.com:443[crlf]" in receipt
+    assert "Host:panel.example.com:80[crlf]" in receipt

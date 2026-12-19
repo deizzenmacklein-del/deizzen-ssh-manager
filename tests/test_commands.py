@@ -19,6 +19,7 @@ from deizzen.config import Config
 from deizzen.models import AccountStatus
 from deizzen.paths import Paths
 from deizzen.protocols import ProtocolKey
+from deizzen.run import Command, CommandResult
 from deizzen.system_monitor import TextReading
 from tests.conftest import FakeHost
 
@@ -739,3 +740,46 @@ def test_relay_configure_persists_ports_bind_and_path(
     with context.database.session() as connection:
         actions = [row["action"] for row in connection.execute("SELECT action FROM audit_events")]
     assert "relay.configure" in actions
+
+
+def test_xray_repair_commits_a_validated_config_and_starts_the_unit(
+    context: commands.AppContext, tmp_path: Path
+) -> None:
+    """File presence alone must not skip the repair of an invalid engine."""
+    from pathlib import Path as PathType
+
+    binary = tmp_path / "xray"
+    config_file = tmp_path / "xray.json"
+    binary.write_text("{}", encoding="utf-8")
+    config_file.write_text("{}", encoding="utf-8")
+    calls: list[str] = []
+
+    class FakeEngine:
+        def __init__(self) -> None:
+            self.binary = PathType(binary)
+            self.config_file = PathType(config_file)
+
+        def stage_api(self) -> str:
+            calls.append("stage")
+            return "transaction"
+
+        def commit(self, transaction: str) -> None:
+            calls.append("commit")
+
+    class SystemctlRunner:
+        def __init__(self) -> None:
+            self.commands: list[Command] = []
+
+        def run(self, command: Command) -> CommandResult:
+            self.commands.append(command)
+            return CommandResult(command=command, returncode=0, stdout="")
+
+    runner = SystemctlRunner()
+    context.runner = runner
+    context._engine = FakeEngine()  # type: ignore[assignment]
+    context.config = replace(context.config, xray_unit="deizzen-xray")
+    result = commands.xray_repair(context)
+    assert calls == ["stage", "commit"]
+    assert "running" in result
+    actions = [command.argv[1] for command in runner.commands]
+    assert actions == ["enable", "restart"]

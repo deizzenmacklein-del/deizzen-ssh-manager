@@ -113,9 +113,12 @@ def build_nginx_payload(host: str, port: int) -> str:
 
     The literal ``:GET`` marker and the missing space after ``Host:`` are what
     those clients send; the relay accepts the target for compatibility but
-    always forwards to its configured loopback listener.
+    always forwards to its configured loopback listener. The port must be the
+    relay's direct public port: Nginx's standard HTTP module does not proxy the
+    CONNECT method, so this payload cannot use the TLS front end.
     """
-    return f"CONNECT {host}:GET HTTP/1.1[crlf]Host:{format_host_port(host, port)}[crlf][crlf]"
+    target = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return f"CONNECT {target}:GET HTTP/1.1[crlf]Host:{format_host_port(host, port)}[crlf][crlf]"
 
 
 def expiry_days(account: Account, tz: ZoneInfo) -> int | None:
@@ -275,13 +278,13 @@ def _append_quick_connection(
     if password is None:
         return
     host = context.quick_host
-    # The public entrance is the TLS front end when Nginx is configured; the
-    # relay itself may be bound to loopback behind it.
-    tls = context.tls_port is not None
-    port = context.tls_port or context.ssh_ws_port or context.ssh_port
+    # The relay's own port is the universal SSH-WS entrance: it works for both
+    # the WebSocket GET and the CONNECT payload. The TLS front end is shown as
+    # a separate field because a single quick string cannot encode both.
+    port = context.ssh_ws_port or context.ssh_port
     if host is None or port is None:
         return
-    transport = "SSH-WS TLS" if tls else ("SSH-WS" if context.ssh_ws_port is not None else "SSH")
+    transport = "SSH-WS" if context.ssh_ws_port is not None else "SSH"
     lines.extend(["", theme.heading(f"🚀 QUICK CONNECTION ({transport})"), _rule(theme)])
     lines.append(build_quick_connection(host, port, account.username, password))
     lines.append(_rule(theme))
@@ -295,13 +298,14 @@ def _append_payloads(
     host = context.payload_host or context.quick_host
     if host is None:
         return
-    port = context.tls_port or context.ssh_ws_port or 80
+    relay_port = context.ssh_ws_port or 80
+    ws_port = context.tls_port or relay_port
     lines.extend(["", theme.heading("🔗 READY PAYLOADS"), _rule(theme)])
-    lines.append(theme.label("📥 Payload 1 — GET WebSocket"))
+    lines.append(theme.label(f"📥 Payload 1 — GET WebSocket (port {ws_port})"))
     lines.append(build_http_custom_payload(host, context.ssh_ws_path))
     lines.append(_rule(theme))
-    lines.append(theme.label("🔁 Payload 2 — CONNECT :GET"))
-    lines.append(build_nginx_payload(host, port))
+    lines.append(theme.label(f"🔁 Payload 2 — CONNECT :GET (direct relay port {relay_port})"))
+    lines.append(build_nginx_payload(host, relay_port))
     lines.append(_rule(theme))
 
 

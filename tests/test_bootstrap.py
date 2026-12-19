@@ -489,3 +489,133 @@ def test_a_failed_xray_install_does_not_skip_tls_during_a_full_setup(
     monkeypatch.setattr(commands, "provision_xray_download", fail)
     bootstrap.run_setup(context, bootstrap.SetupOptions(xray=True, full=True))
     assert calls[:2] == ["xray.install", "tls.configure"]
+
+
+def test_an_installed_but_invalid_xray_is_repaired_instead_of_reported_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """File presence is not readiness.
+
+    An interrupted install leaves the binary, config and unit behind with a
+    configuration the current engine rejects. Setup must repair that config and
+    start the unit rather than print OK and move on.
+    """
+    context = make_context(tmp_path, monkeypatch)
+    binary = tmp_path / "xray"
+    config_file = tmp_path / "xray-config.json"
+    unit = tmp_path / "systemd" / "deizzen-xray.service"
+    for path in (binary, config_file):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}", encoding="utf-8")
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text("[Unit]\n", encoding="utf-8")
+    config_path = context.config.paths.config_file
+    with config_path.open("a", encoding="utf-8") as handle:
+        handle.write(
+            f"xray_binary: {binary}\nxray_config: {config_file}\nxray_unit: deizzen-xray\n"
+        )
+    context.config = Config.load(config_path)
+
+    class InvalidEngine:
+        def validate_text(self, text: str) -> None:
+            raise ValidationError("illegal ip rule: geoip:private")
+
+        def port_for(self, protocol: object) -> int:
+            return 8444
+
+    context._engine = InvalidEngine()  # type: ignore[assignment]
+    calls: list[str] = []
+    fake_commands(monkeypatch, calls)
+
+    def repair(ctx: object) -> str:
+        calls.append("xray.repair")
+        return "repaired"
+
+    monkeypatch.setattr(commands, "xray_repair", repair)
+
+    report = bootstrap.run_setup(context, bootstrap.SetupOptions(xray=True))
+    assert calls[0] == "xray.repair"
+    assert not report.failed, report.render()
+
+
+def test_a_valid_running_xray_is_kept_without_a_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deizzen.services import ServiceSpec, ServiceState, ServiceStatus
+
+    context = make_context(tmp_path, monkeypatch)
+    binary = tmp_path / "xray"
+    config_file = tmp_path / "xray-config.json"
+    unit = tmp_path / "systemd" / "deizzen-xray.service"
+    for path in (binary, config_file):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}", encoding="utf-8")
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text("[Unit]\n", encoding="utf-8")
+    config_path = context.config.paths.config_file
+    with config_path.open("a", encoding="utf-8") as handle:
+        handle.write(
+            f"xray_binary: {binary}\nxray_config: {config_file}\nxray_unit: deizzen-xray\n"
+        )
+    context.config = Config.load(config_path)
+
+    class ValidEngine:
+        def validate_text(self, text: str) -> None:
+            return None
+
+        def port_for(self, protocol: object) -> int:
+            return 8444
+
+    class RunningProbe:
+        def status(self, spec: ServiceSpec) -> ServiceStatus:
+            return ServiceStatus(spec.unit, spec.display_name, ServiceState.RUNNING)
+
+    context._engine = ValidEngine()  # type: ignore[assignment]
+    monkeypatch.setattr(context, "probe", lambda: RunningProbe())
+    calls: list[str] = []
+    fake_commands(monkeypatch, calls)
+
+    def repair(ctx: object) -> str:
+        calls.append("xray.repair")
+        return "repaired"
+
+    monkeypatch.setattr(commands, "xray_repair", repair)
+
+    report = bootstrap.run_setup(context, bootstrap.SetupOptions(xray=True))
+    assert "xray.repair" not in calls
+    assert not report.failed, report.render()
+
+
+def test_nginx_moves_off_a_port_owned_by_another_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A preserved 443 can be re-claimed by OpenLiteSpeed after an upgrade.
+
+    ``nginx -t`` does not bind sockets, so a stopped Nginx accepts the config
+    and only the reload fails. Setup must choose a free fallback instead of
+    leaving the TLS front end down.
+    """
+    context = make_context(tmp_path, monkeypatch)
+    cert = tmp_path / "tls" / "fullchain.pem"
+    key = tmp_path / "tls" / "privkey.pem"
+    cert.parent.mkdir(parents=True)
+    cert.write_text("certificate", encoding="utf-8")
+    key.write_text("key", encoding="utf-8")
+    config_path = context.config.paths.config_file
+    with config_path.open("a", encoding="utf-8") as handle:
+        handle.write(
+            f"nginx_tls_cert: {cert}\nnginx_tls_key: {key}\nnginx_enabled: true\nnginx_port: 443\n"
+        )
+    context.config = Config.load(config_path)
+
+    class StoppedNginx:
+        def status(self) -> object:
+            return type("Status", (), {"active": False})()
+
+    monkeypatch.setattr(commands, "nginx_manager", lambda ctx: StoppedNginx())
+    monkeypatch.setattr("deizzen.netcheck.listening_ports", lambda: {443: "openlitespeed"})
+    collector = bootstrap._Collector(dry_run=False)
+    updated = bootstrap._ensure_nginx_port(context, collector)
+    assert updated.nginx_port == 8446
+    assert "443 is already in use" in " ".join(collector.warnings)
+    assert "nginx_port: 8446" in config_path.read_text(encoding="utf-8")

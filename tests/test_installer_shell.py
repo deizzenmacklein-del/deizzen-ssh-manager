@@ -45,3 +45,12 @@ def test_installer_installs_component_packages_even_when_base_preflight_passes()
         r'if \[\[ "\$\{INSTALL_PACKAGES\}" -eq 1 \]\]; then\s+install_packages',
         text,
     )
+
+
+def test_installer_removes_only_the_stock_nginx_default_site() -> None:
+    """The relay owns port 80, but a customised default site is not ours to remove."""
+    text = (REPO / "scripts" / "install.sh").read_text(encoding="utf-8")
+    assert "readlink -f /etc/nginx/sites-enabled/default" in text
+    assert '== "/etc/nginx/sites-available/default"' in text
+    assert "default_server" in text
+    assert "/var/www/html" in text

@@ -34,6 +34,7 @@ from .logsetup import get_logger
 from .run import Command, CommandRunner
 from .services import ServiceProbe, ServiceSpec, ServiceState
 from .timeutil import utcnow
+from .tunnel import TUNNEL_SHELL
 from .validation import validate_password, validate_username
 
 LOGIN_SHELL = "/bin/bash"
@@ -64,7 +65,15 @@ class LinuxUser:
 
     @property
     def is_login_shell(self) -> bool:
-        return self.shell not in {NON_LOGIN_SHELL, "/bin/false", "/usr/bin/false", ""}
+        # The managed tunnel shell sleeps instead of reading input, so it is a
+        # non-login shell even though it is not the system nologin binary.
+        return self.shell not in {
+            NON_LOGIN_SHELL,
+            TUNNEL_SHELL,
+            "/bin/false",
+            "/usr/bin/false",
+            "",
+        }
 
 
 LookupFn = Callable[[str], LinuxUser | None]

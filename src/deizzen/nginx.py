@@ -429,7 +429,7 @@ class NginxManager:
                     f"nginx accepted its configuration but {settings.site} is not included; "
                     "add an include for the sites-enabled directory to nginx.conf"
                 )
-            self._reload()
+            self._reload(start_if_stopped=True)
         except Exception:
             self._restore(settings, previous_site, previous_enabled)
             raise
@@ -490,17 +490,47 @@ class NginxManager:
             )
         )
 
-    def _reload(self) -> None:
+    def _reload(self, *, start_if_stopped: bool = False) -> None:
+        """Reload Nginx, starting it first when it was not running.
+
+        ``systemctl reload`` fails on an inactive unit. A fresh installation
+        writes and validates the managed site before the package's service has
+        ever been started, so apply must be able to start it. Every other caller
+        keeps the reload-only behaviour and never starts a service by accident.
+        """
         result = self.runner.run(
             Command.of(
                 "systemctl", "reload", "nginx", description="reload Nginx", env={"LC_ALL": "C"}
             )
         )
-        if not result.ok:
-            raise BackendError(
-                f"Nginx configuration is valid but the reload failed: "
-                f"{result.output() or 'systemctl reload nginx failed'}"
+        if result.ok:
+            return
+        if start_if_stopped:
+            # Start only when the unit is genuinely inactive. Starting an
+            # already-running unit is a no-op success, which would hide a real
+            # reload failure (for example a bind error or a bad certificate).
+            active = self.runner.run(
+                Command.of("systemctl", "is-active", "nginx", description="check Nginx state")
             )
+            if not active.ok or active.stdout.strip() not in {
+                "active",
+                "activating",
+                "reloading",
+            }:
+                started = self.runner.run(
+                    Command.of("systemctl", "start", "nginx", description="start Nginx")
+                )
+                if started.ok:
+                    return
+                raise BackendError(
+                    "Nginx configuration is valid but the service could not be reloaded or "
+                    f"started: reload: {result.output() or 'failed'}; "
+                    f"start: {started.output() or 'failed'}"
+                )
+        raise BackendError(
+            f"Nginx configuration is valid but the reload failed: "
+            f"{result.output() or 'systemctl reload nginx failed'}"
+        )
 
     def _check_certificate(self, settings: NginxSettings) -> None:
         if not settings.tls:

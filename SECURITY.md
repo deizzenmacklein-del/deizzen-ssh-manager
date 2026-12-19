@@ -371,9 +371,15 @@ advertised as fully verified:
   longer bundle `geoip.dat` and a geodata rule makes the whole configuration
   invalid on a fresh install. The only loopback exception is the local UDP
   gateway port `7300`.
-* New accounts can join the tunnel-only group: `PermitTTY no`,
-  `AllowAgentForwarding no`, `X11Forwarding no` and `ForceCommand
-  /usr/sbin/nologin`. `ssh -N` still forwards; an interactive shell does not.
+* New accounts can join the tunnel-only group: `DisableForwarding no`,
+  `AllowTcpForwarding yes`, `PermitTTY no`, `AllowAgentForwarding no`,
+  `X11Forwarding no` and a `ForceCommand` that runs
+  `/usr/local/sbin/deizzen-tunnel-shell`. That managed shell ignores stdin and
+  sleeps, so a client that opens a session channel does not tear down its
+  forwarded channels, while no interactive prompt is ever exposed. The account
+  shell is the same no-input shell; `/usr/sbin/nologin` is still used when an
+  account is suspended. `ssh -N` continues to use its forwarded channels
+  directly.
 * The relay never dials a client-supplied destination. `CONNECT host:GET` is
   accepted for client compatibility but the target is ignored in favour of the
   configured loopback listener. A per-source-address cap and the existing

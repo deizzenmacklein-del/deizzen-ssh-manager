@@ -461,7 +461,7 @@ The single-VPS stack now has these additional pieces:
 | `theme.py` | the Cyber-Blue palette, display-width maths, rounded frames and solid bars used by every screen |
 | `udpgw.py` / `deizzen-udpgw.service` | loopback UDP gateway on `127.0.0.1:7300`, BadVPN `udpgw` framing, one connection-id space per TCP client |
 | `firewall.py` | read-only detection of ufw/firewalld, then opening only the requested public ports; never disables a firewall |
-| `tunnel.py` | `deizzen-tunnel` group and the `zz-deizzen-tunnel.conf` match block: forwarding yes, TTY/agent/X11 no, `ForceCommand nologin` |
+| `tunnel.py` | `deizzen-tunnel` group, a managed no-input shell, and the `zz-deizzen-tunnel.conf` match block: forwarding yes, TTY/agent/X11 no, `ForceCommand` runs the sleeping shell |
 | `relay.py` | additionally serves `/.well-known/acme-challenge/<token>` from `acme_webroot`, accepts `CONNECT <host>:GET`, a two-stage CONNECT + GET and a per-IP cap |
 | `certificates.py` | self-signed bootstrap pair when ACME is not possible; the public pair still goes through the same validation |
 | `nginx.py` | one managed server block on `nginx_port` with the relay path plus `/vless`, `/vmess` and `/trojan` to the loopback inbounds |

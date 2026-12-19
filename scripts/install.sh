@@ -240,14 +240,17 @@ install_packages() {
         echo "Required distribution packages are already installed."
     fi
     # A stock Nginx default site always takes port 80, while ORBIT's relay is
-    # designed to own that port. Remove only the untouched stock symlink, and
-    # only when it is the sole enabled site; an existing website is never
-    # touched, in which case the relay falls back to another free port.
+    # designed to own that port. Remove only the untouched stock site: the
+    # symlink must point at the distribution file and that file must still look
+    # like the stock default. A customised default or any other website is left
+    # alone; the relay then falls back to another free port.
     if [[ -L /etc/nginx/sites-enabled/default ]]; then
-        enabled_count="$(find /etc/nginx/sites-enabled -mindepth 1 -maxdepth 1 -type l 2>/dev/null | wc -l)"
-        if [[ "${enabled_count}" -eq 1 ]]; then
+        default_target="$(readlink -f /etc/nginx/sites-enabled/default 2>/dev/null || true)"
+        if [[ "${default_target}" == "/etc/nginx/sites-available/default" ]] \
+            && grep -q "default_server" "${default_target}" 2>/dev/null \
+            && grep -q "/var/www/html" "${default_target}" 2>/dev/null; then
             mkdir -p /etc/deizzen/backups
-            cp -a /etc/nginx/sites-enabled/default "/etc/deizzen/backups/nginx-default-$(date +%Y%m%dT%H%M%SZ)" 2>/dev/null || true
+            cp -a "${default_target}" "/etc/deizzen/backups/nginx-default-$(date +%Y%m%dT%H%M%SZ)" 2>/dev/null || true
             rm -f /etc/nginx/sites-enabled/default
             systemctl reload nginx 2>/dev/null || systemctl stop nginx 2>/dev/null || true
         fi
