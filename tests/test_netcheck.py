@@ -9,7 +9,13 @@ import pytest
 
 from deizzen import commands
 from deizzen.config import Config
-from deizzen.netcheck import Answer, check_domain, check_ports, listening_ports
+from deizzen.netcheck import (
+    Answer,
+    check_domain,
+    check_ports,
+    listening_ports,
+    udp_listening_ports,
+)
 from deizzen.paths import Paths
 from deizzen.system_monitor import TextReading
 from tests.conftest import FakeHost
@@ -49,6 +55,17 @@ def test_listening_ports_parses_proc_without_running_anything(tmp_path: Path) ->
     )
     ports = listening_ports({"tcp": tcp, "missing": tmp_path / "none"})
     assert ports == {22: "tcp", 8080: "tcp"}
+
+
+def test_udp_listening_ports_parses_bound_sockets(tmp_path: Path) -> None:
+    udp = tmp_path / "udp"
+    udp.write_text(
+        "  sl  local_address rem_address   st\n"
+        "   0: 0100007F:1C84 00000000:0000 07 00000000:00000000\n"
+        "   1: 0100007F:0035 00000000:0000 01 00000000:00000000\n",
+        encoding="utf-8",
+    )
+    assert udp_listening_ports({"udp": udp}) == {7300: "udp"}
 
 
 def test_port_checks_report_use_without_changing_anything() -> None:

@@ -26,7 +26,8 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from .clientconfig import render_client_config
-from .models import Account, Protocol
+from .console import PLAIN, Theme
+from .models import Account, AccountStatus, Protocol
 from .timeutil import format_local, human_duration
 from .validation import format_bytes
 from .xray import Inbound, XrayCredential
@@ -148,6 +149,25 @@ def _connection_warnings(context: ReceiptContext) -> list[str]:
     return warnings
 
 
+def _rule(theme: Theme = PLAIN, width: int = WIDTH) -> str:
+    return theme.dim("─" * max(20, width))
+
+
+def _field(icon: str, label: str, value: str) -> str:
+    return f"{icon} {label:<18}: {value}"
+
+
+def _status_badge(account: Account, theme: Theme) -> str:
+    text = account.status.value
+    if account.status is AccountStatus.ACTIVE:
+        return theme.green(f"🟢 {text}")
+    if account.status is AccountStatus.SUSPENDED:
+        return theme.yellow(f"🟡 {text}")
+    if account.status is AccountStatus.EXPIRED:
+        return theme.red(f"🔴 {text}")
+    return theme.yellow(f"🟡 {text}")
+
+
 def build_ssh_receipt(
     account: Account,
     password: str | None,
@@ -155,66 +175,69 @@ def build_ssh_receipt(
     tz: ZoneInfo,
     now: datetime,
     dry_run: bool = False,
+    theme: Theme = PLAIN,
 ) -> str:
-    """Render the full confirmation shown after creating an account."""
+    """Render the clean, copy-friendly confirmation shown after creation."""
     title = (
-        "SSH ACCOUNT DRY RUN - NOTHING WAS CREATED"
+        "🧪 SSH ACCOUNT DRY RUN — NOTHING WAS CREATED"
         if dry_run
-        else "SSH ACCOUNT CREATED SUCCESSFULLY"
+        else "🎉 SSH ACCOUNT CREATED SUCCESSFULLY"
     )
-    lines = [title, "", "👤 ACCOUNT INFORMATION"]
-    lines.append(f"Username: {account.username}")
+    lines = [theme.heading(title), "", theme.heading("👤 ACCOUNT INFORMATION"), _rule(theme)]
+    lines.append(_field("👤", "Username", account.username))
     if password is not None:
-        lines.append(f"Password: {password}")
+        lines.append(_field("🔑", "Password", password))
     else:
-        lines.append("Password: (set previously, not stored by DEIZZEN)")
+        lines.append(_field("🔑", "Password", "(set previously, not stored by DEIZZEN)"))
 
     days = expiry_days(account, tz)
     if account.expires_on is None:
-        lines.append("Expiry: no expiry")
-        lines.append("Expires on: never")
+        lines.append(_field("📅", "Expiry", "no expiry"))
+        lines.append(_field("📅", "Expires On", "never"))
     else:
-        lines.append(f"Expiry: {days} day(s)")
-        lines.append(f"Expires on: {account.expires_on.isoformat()}")
+        lines.append(_field("📅", "Expiry", f"{days} day(s)"))
+        lines.append(_field("📅", "Expires On", account.expires_on.isoformat()))
         remaining = account.remaining(now, tz)
         if remaining is not None and remaining.total_seconds() > 0:
-            lines.append(f"Time remaining: {human_duration(remaining)}")
-    lines.append(f"Bandwidth quota: {format_bytes(account.quota_bytes)}")
-    lines.append(f"Maximum connections: {_connections_text(account, dry_run)}")
+            lines.append(_field("🕒", "Remaining", human_duration(remaining)))
+    lines.append(_field("📦", "Bandwidth Quota", format_bytes(account.quota_bytes)))
+    lines.append(_field("📱", "Max Connections", _connections_text(account, dry_run)))
+    lines.append(_field("🟢", "Status", _status_badge(account, theme)))
     if account.max_connections is not None and context.dropbear_port is not None:
-        lines.append(
-            "  Dropbear: this limit applies to OpenSSH only; Dropbear has no "
-            "per-account session limit"
-        )
-    lines.append(f"Status: {account.status.value}")
+        lines.append(_field("🐻", "Dropbear Limit", "not enforced; OpenSSH only"))
+    if account.notes:
+        lines.append(_field("📝", "Note", account.notes))
 
-    lines.extend(["", "🌐 CONNECTION INFORMATION"])
-    lines.append(f"IP address: {context.ip_address or NOT_CONFIGURED}")
-    lines.append(f"Host: {context.host or NOT_CONFIGURED}")
+    lines.extend(["", theme.heading("🌐 CONNECTION INFORMATION"), _rule(theme)])
+    lines.append(_field("🌍", "Host / Domain", context.quick_host or NOT_CONFIGURED))
+    if context.host and context.quick_host and context.quick_host != context.host:
+        lines.append(_field("🌐", "Configured Domain", context.host))
+    lines.append(_field("📍", "Server IP", context.ip_address or NOT_CONFIGURED))
     if context.ssh_port is not None:
         source = f" (detected from {context.ssh_port_source})" if context.ssh_port_source else ""
-        lines.append(f"SSH port: {context.ssh_port}{source}")
+        lines.append(_field("🔐", "SSH Port", f"{context.ssh_port}{source}"))
     else:
-        lines.append(f"SSH port: {NOT_CONFIGURED}")
-
-    ws_port = context.ssh_ws_port
-    if ws_port is not None:
-        lines.append(f"SSH-WS port: {ws_port} ({_relay_state(context)})")
+        lines.append(_field("🔐", "SSH Port", NOT_CONFIGURED))
+    if context.ssh_ws_port is not None:
+        lines.append(
+            _field("🌐", "SSH-WS Port", f"{context.ssh_ws_port} ({_relay_state(context)})")
+        )
     else:
-        lines.append("SSH-WS port: not configured (no relay port is set in deizzen.yaml)")
+        lines.append(_field("🌐", "SSH-WS Port", "not configured"))
     if context.dropbear_port is not None:
-        lines.append(f"Dropbear port: {context.dropbear_port} ({_dropbear_state(context)})")
-    lines.append(f"UDPGW port: {context.udpgw_port} (SSH UDP forwarding on loopback)")
+        lines.append(
+            _field("🐻", "Dropbear Port", f"{context.dropbear_port} ({_dropbear_state(context)})")
+        )
+    lines.append(_field("🎮", "UDPGW Port", f"{context.udpgw_port} (loopback UDP gateway)"))
     if context.tls_port is not None:
-        lines.append(f"TLS port: {context.tls_port} (Nginx WebSocket front end)")
-    relay_configured = bool(context.payload_host or context.quick_host)
+        lines.append(_field("🔒", "TLS Port", f"{context.tls_port} (Nginx front end)"))
 
-    _append_quick_connection(lines, account, password, context)
-    _append_payloads(lines, context, relay_configured)
+    _append_quick_connection(lines, account, password, context, theme)
+    _append_payloads(lines, context, theme)
 
     for problem in _connection_warnings(context):
-        lines.append(problem)
-    lines.extend(["", f"Generated {format_local(now, tz)}"])
+        lines.append(theme.yellow(f"🚨  {problem}"))
+    lines.extend(["", f"🕒 Generated {format_local(now, tz)}"])
     return "\n".join(lines)
 
 
@@ -222,15 +245,15 @@ def _connections_text(account: Account, dry_run: bool) -> str:
     if account.max_connections is None:
         return "unlimited"
     if dry_run:
-        return f"{account.max_connections} simultaneous login(s), planned PAM maxlogins entry"
+        return f"{account.max_connections} simultaneous login(s), planned PAM maxlogins"
     return f"{account.max_connections} simultaneous login(s), enforced by PAM maxlogins"
 
 
 def _relay_state(context: ReceiptContext) -> str:
     if context.ssh_ws_active is True:
-        return "relay service running"
+        return "relay running"
     if context.ssh_ws_active is False:
-        return "relay service is NOT running"
+        return "relay is NOT running"
     return f"relay state unknown: {context.ssh_ws_detail or 'not probed'}"
 
 
@@ -247,55 +270,39 @@ def _append_quick_connection(
     account: Account,
     password: str | None,
     context: ReceiptContext,
+    theme: Theme = PLAIN,
 ) -> None:
-    lines.extend(["", "🚀 QUICK CONNECTION FORMAT (HTTP CUSTOM)"])
-    lines.append(theme_rule())
     if password is None:
-        lines.append(
-            "Not shown: DEIZZEN does not know the password, and a connection field "
-            "without it would be a broken example."
-        )
         return
     host = context.quick_host
-    port = context.ssh_ws_port if context.ssh_ws_port is not None else context.ssh_port
+    # The public entrance is the TLS front end when Nginx is configured; the
+    # relay itself may be bound to loopback behind it.
+    tls = context.tls_port is not None
+    port = context.tls_port or context.ssh_ws_port or context.ssh_port
     if host is None or port is None:
-        lines.append(
-            "Not available: the receipt has no host or no port. "
-            "Set a domain and check the SSH port first."
-        )
         return
-    transport = "SSH-WS" if context.ssh_ws_port is not None else "SSH"
+    transport = "SSH-WS TLS" if tls else ("SSH-WS" if context.ssh_ws_port is not None else "SSH")
+    lines.extend(["", theme.heading(f"🚀 QUICK CONNECTION ({transport})"), _rule(theme)])
     lines.append(build_quick_connection(host, port, account.username, password))
-    lines.append(theme_rule())
-    warning = ""
-    if context.ssh_ws_port is not None and context.ssh_ws_active is not True:
-        warning = " - the relay service is not running yet"
-    lines.append(f"Transport: {transport} on port {port}{warning}.")
+    lines.append(_rule(theme))
 
 
 def _append_payloads(
     lines: list[str],
     context: ReceiptContext,
-    relay_configured: bool,
+    theme: Theme = PLAIN,
 ) -> None:
     host = context.payload_host or context.quick_host
-    if not relay_configured or host is None:
+    if host is None:
         return
-    payload_port = context.ssh_ws_port or context.tls_port or 80
-    lines.extend(["", "📦 NGINX PAYLOAD", theme_rule()])
-    lines.append(build_nginx_payload(host, payload_port))
-    lines.append(theme_rule())
-    lines.extend(["", "📦 HTTP CUSTOM PAYLOAD", theme_rule()])
+    port = context.tls_port or context.ssh_ws_port or 80
+    lines.extend(["", theme.heading("🔗 READY PAYLOADS"), _rule(theme)])
+    lines.append(theme.label("📥 Payload 1 — GET WebSocket"))
     lines.append(build_http_custom_payload(host, context.ssh_ws_path))
-    lines.append(theme_rule())
-    if context.ssh_ws_active is not True:
-        lines.append("")
-        _append_wrapped(
-            lines,
-            "REFERENCE ONLY: the relay service is not running, so this payload will not "
-            "connect until the SSH-WebSocket relay is installed and started.",
-            "  ",
-        )
+    lines.append(_rule(theme))
+    lines.append(theme.label("🔁 Payload 2 — CONNECT :GET"))
+    lines.append(build_nginx_payload(host, port))
+    lines.append(_rule(theme))
 
 
 def account_lines(account: Account, tz: ZoneInfo, now: datetime) -> list[tuple[str, str]]:
@@ -330,65 +337,70 @@ def build_proxy_receipt(
     now: datetime,
     dry_run: bool = False,
     heading: str | None = None,
+    theme: Theme = PLAIN,
 ) -> str:
-    """Render the confirmation for one Trojan, VLESS or VMess account."""
+    """Render the clean confirmation for one Trojan, VLESS or VMess account."""
     protocol = account.protocol
     title = heading or (
-        f"{protocol.label} ACCOUNT DRY RUN - NOTHING WAS CREATED"
+        f"🧪 {protocol.label} ACCOUNT DRY RUN — NOTHING WAS CREATED"
         if dry_run
-        else f"{protocol.label} ACCOUNT CREATED SUCCESSFULLY"
+        else f"🎉 {protocol.label} ACCOUNT CREATED SUCCESSFULLY"
     )
-    lines = [title, "", "👤 ACCOUNT INFORMATION"]
-    lines.append(f"Username: {account.username}")
-    lines.append(f"Protocol: {protocol.label}")
+    lines = [theme.heading(title), "", theme.heading("👤 ACCOUNT INFORMATION"), _rule(theme)]
+    lines.append(_field("👤", "Username", account.username))
+    lines.append(_field("🧩", "Protocol", protocol.label))
     if credential.uuid:
-        lines.append(f"UUID: {credential.uuid}")
+        lines.append(_field("🔑", "UUID", credential.uuid))
     if credential.password:
-        lines.append(f"Password: {credential.password}")
+        lines.append(_field("🔑", "Password", credential.password))
     days = expiry_days(account, tz)
     if account.expires_on is None:
-        lines.append("Expiry: no expiry")
-        lines.append("Expires on: never")
+        lines.append(_field("📅", "Expiry", "no expiry"))
+        lines.append(_field("📅", "Expires On", "never"))
     else:
-        lines.append(f"Expiry: {days} day(s)")
-        lines.append(f"Expires on: {account.expires_on.isoformat()}")
+        lines.append(_field("📅", "Expiry", f"{days} day(s)"))
+        lines.append(_field("📅", "Expires On", account.expires_on.isoformat()))
         remaining = account.remaining(now, tz)
         if remaining is not None and remaining.total_seconds() > 0:
-            lines.append(f"Time remaining: {human_duration(remaining)}")
-    lines.append(f"Bandwidth quota: {format_bytes(account.quota_bytes)}")
-    lines.append("Maximum connections: not supported by Xray (no limit is stored)")
-    lines.append(f"Status: {account.status.value}")
-    lines.append(f"Engine identity: {credential.email}")
-    lines.append(f"Inbound: {inbound.tag} (port {inbound.port}, {inbound.network})")
+            lines.append(_field("🕒", "Remaining", human_duration(remaining)))
+    lines.append(_field("📦", "Bandwidth Quota", format_bytes(account.quota_bytes)))
+    lines.append(_field("📱", "Max Connections", "unlimited (Xray has no session limit)"))
+    lines.append(_field("🟢", "Status", _status_badge(account, theme)))
+    lines.append(_field("🧾", "Engine Identity", credential.email))
+    lines.append(_field("🔌", "Inbound", f"{inbound.tag} (port {inbound.port}, {inbound.network})"))
 
     host = context.quick_host
-    lines.extend(["", "🌐 CONNECTION INFORMATION"])
-    lines.append(f"IP address: {context.ip_address or NOT_CONFIGURED}")
-    lines.append(f"Host: {context.host or NOT_CONFIGURED}")
-    lines.append(f"Port: {inbound.port}")
-    lines.append(f"Transport: {inbound.network}")
-    lines.append(f"Security: {inbound.security}")
+    lines.extend(["", theme.heading("🌐 CONNECTION INFORMATION"), _rule(theme)])
+    lines.append(_field("🌍", "Host / Domain", context.quick_host or NOT_CONFIGURED))
+    if context.host and context.quick_host and context.quick_host != context.host:
+        lines.append(_field("🌐", "Configured Domain", context.host))
+    lines.append(_field("📍", "Server IP", context.ip_address or NOT_CONFIGURED))
+    lines.append(_field("🔐", "Port", str(inbound.port)))
+    lines.append(_field("🚀", "Transport", inbound.network))
+    lines.append(_field("🛡", "Security", inbound.security))
     if inbound.path:
-        lines.append(f"Path: {inbound.path}")
+        lines.append(_field("🛤", "Path", inbound.path))
     if inbound.security == "tls":
-        lines.append(f"SNI: {context.host or host or NOT_CONFIGURED}")
+        lines.append(_field("🏷", "SNI", context.host or host or NOT_CONFIGURED))
+
     if host is None:
         lines.extend(
             [
                 "",
-                "No connection link can be generated without a host. Set the primary "
-                "domain with 'deizzen domain set <domain>'.",
+                "🚨  No connection link can be generated without a host. "
+                "Set the primary domain with 'deizzen domain set <domain>'.",
             ]
         )
         return "\n".join(lines)
 
     sni = context.host or host
-    lines.extend(["", "🔗 SHARE LINK", theme_rule()])
+    lines.extend(["", theme.heading("🔗 SHARE LINK"), _rule(theme)])
     lines.append(_share_link(protocol, credential, inbound, host, account.username, sni))
-    lines.append(theme_rule())
+    lines.append(_rule(theme))
+
     lines.extend(["", "🧾 CLIENT FIELDS"])
     for label, value in _client_fields(protocol, credential, inbound, host, sni).items():
-        lines.append(f"{label}: {value}")
+        lines.append(f"• {label}: {value}")
 
     lines.extend(["", "📄 CLIENT CONFIGURATION (JSON)"])
     _append_wrapped(
@@ -402,7 +414,7 @@ def build_proxy_receipt(
     )
     lines.extend(config.splitlines())
 
-    lines.extend(["", f"Generated {format_local(now, tz)}"])
+    lines.extend(["", f"🕒 Generated {format_local(now, tz)}"])
     return "\n".join(lines)
 
 

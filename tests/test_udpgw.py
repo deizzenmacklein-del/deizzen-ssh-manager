@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import socket
 import struct
+from pathlib import Path
+
+import pytest
 
 from deizzen import udpgw
 
@@ -97,3 +100,22 @@ def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def test_install_verifies_the_udp_socket_not_the_tcp_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deizzen import netcheck
+    from deizzen.config import Config
+    from deizzen.paths import Paths
+    from deizzen.run import Command, CommandResult
+
+    class Runner:
+        def run(self, command: Command) -> CommandResult:
+            return CommandResult(command=command, returncode=0)
+
+    monkeypatch.setattr(netcheck, "udp_listening_ports", lambda: {7300: "udp"})
+    config = Config(paths=Paths(config_file=tmp_path / "deizzen.yaml", state_dir=tmp_path))
+    manager = udpgw.UdpgwManager(config, Runner(), Path(tmp_path / "systemd"))
+    assert "127.0.0.1:7300" in manager.install()
+    assert "deizzen.udpgw --bind 127.0.0.1 --port 7300" in manager.unit_path.read_text()

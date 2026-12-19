@@ -660,7 +660,12 @@ def render_protocol_detail(
                 "account needs a managed inbound and a reachable Xray API."
             )
     elif status.spec.account_protocol is None:
-        command = "deizzen relay" if status.spec.key is ProtocolKey.SSH_WS else "deizzen dropbear"
+        commands = {
+            ProtocolKey.SSH_WS: "deizzen relay",
+            ProtocolKey.UDPGW: "deizzen setup --all",
+            ProtocolKey.DROPBEAR: "deizzen dropbear",
+        }
+        command = commands.get(status.spec.key, "deizzen setup")
         capability = (
             f"{status.title} is a transport for the SSH account family, not a separate "
             "account type. Create, renew, suspend, activate and delete the Linux users "

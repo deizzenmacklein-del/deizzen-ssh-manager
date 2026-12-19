@@ -30,6 +30,7 @@ class ProtocolKey(str, Enum):
 
     SSH = "ssh"
     SSH_WS = "ssh-ws"
+    UDPGW = "udpgw"
     DROPBEAR = "dropbear"
     TROJAN = "trojan"
     VLESS = "vless"
@@ -86,6 +87,18 @@ SSH_WS = ProtocolSpec(
     session_source="shared with SSH",
     note="SSH over a WebSocket relay; same credentials as SSH",
 )
+
+UDPGW = ProtocolSpec(
+    key=ProtocolKey.UDPGW,
+    title="UDPGW",
+    account_protocol=None,
+    default_port=7300,
+    service_units=("deizzen-udpgw",),
+    manages_accounts=False,
+    session_source="shared with SSH",
+    note="loopback UDP gateway used by SSH clients for UDP forwarding",
+)
+
 
 DROPBEAR = ProtocolSpec(
     key=ProtocolKey.DROPBEAR,
@@ -215,6 +228,8 @@ def port_for(
         if config.ssh_ws_port is not None:
             return PortReading(port=config.ssh_ws_port, source="config")
         return PortReading(port=spec.default_port, source="unconfigured")
+    if spec.key is ProtocolKey.UDPGW:
+        return PortReading(port=config.udpgw_port, source="config")
     if spec.key is ProtocolKey.DROPBEAR:
         return PortReading(port=config.dropbear_port, source="config")
     return PortReading(port=spec.default_port, source="default")

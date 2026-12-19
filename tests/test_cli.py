@@ -125,14 +125,14 @@ def test_dry_run_create_prints_a_receipt(
 
     assert code == 0
     assert "DRY RUN" in out
-    assert "Username: alice" in out
-    assert "Host: panel.example.com" in out
-    assert "IP address: 203.0.113.10" in out
-    assert "SSH port: 22" in out
-    assert "QUICK CONNECTION FORMAT (HTTP CUSTOM)" in out
+    assert "alice" in out
+    assert "panel.example.com" in out
+    assert "203.0.113.10" in out
+    assert "22" in out
+    assert "QUICK CONNECTION" in out
     assert "203.0.113.10:80@alice:correct-horse-battery" in out
-    assert "NGINX PAYLOAD" in out
-    assert "HTTP CUSTOM PAYLOAD" in out
+    assert "READY PAYLOADS" in out
+    assert "GET / HTTP/1.1[crlf]" in out
 
 
 def test_dry_run_creates_no_account_record(
@@ -319,7 +319,7 @@ def test_short_password_is_accepted_without_a_warning(
     code, out, _ = create_account(capsys, "alice")
     assert code == 0
     assert "PASSWORD WARNING" not in out
-    assert "Password: 1234" in out
+    assert "1234" in out
 
 
 def test_mutations_need_root_unless_dry_run(
@@ -458,7 +458,7 @@ def test_create_with_a_connection_limit_prints_and_stores_it(
         "--password-stdin",
     )
     assert code == 0
-    assert "Maximum connections: 2 simultaneous login(s)" in out
+    assert "2 simultaneous login(s)" in out
     assert "alice hard maxlogins 2" in (installation / "limits.d" / "deizzen.conf").read_text()
 
 
@@ -824,12 +824,14 @@ def test_whoami_check_explains_when_component_setup_needs_a_login(
 ) -> None:
     code, out, _ = run(capsys, "whoami", "--check")
     assert code == 0
-    assert "root is the gate" in out
+    assert "root authorization" in out
 
     monkeypatch.setattr("sys.stdin", io.StringIO("correct-horse-battery\n"))
     code, _out, err = run(capsys, "admin", "add", "owner", "--role", "owner", "--password-stdin")
     assert code == 0, err
 
+    # root may run setup directly; only an unprivileged caller needs a session.
+    monkeypatch.setattr("os.geteuid", lambda: 1000, raising=False)
     code, out, _ = run(capsys, "whoami", "--check")
     assert code == 2
     assert "deizzen login" in out

@@ -163,7 +163,7 @@ def test_dashboard_is_shown_first_and_after_each_action(
 ) -> None:
     code, out = drive(context, monkeypatch, ["9", "12"])
     assert code == 0
-    assert out.count("VPS MANAGEMENT CONSOLE") == 2
+    assert out.count("VPS CONSOLE") == 2
     assert "CHECK" in out  # the diagnostics table
 
 
@@ -190,7 +190,7 @@ def test_b_returns_from_the_ssh_menu(
     assert code == 0
     assert "SSH ACCOUNT MANAGEMENT" in out
     # Dashboard, SSH menu, dashboard again.
-    assert out.count("VPS MANAGEMENT CONSOLE") == 2
+    assert out.count("VPS CONSOLE") == 2
 
 
 def test_ssh_account_list_runs_from_the_menu(
@@ -315,7 +315,7 @@ def test_create_ssh_account_asks_for_and_applies_a_connection_limit(
     # username, expiry, quota, maximum connections, note, then back and exit
     code, out = drive(context, monkeypatch, ["1", "1", "alice", "30", "2", "0", "B", "12"])
     assert code == 0
-    assert "Maximum connections: 2 simultaneous login(s)" in out
+    assert "2 simultaneous login(s)" in out
     assert context.service().get_account("alice").max_connections == 2
 
 
@@ -421,7 +421,7 @@ def test_protocol_menu_opens_and_returns_to_the_dashboard(
     flat = " ".join(out.replace("|", " ").split())
     assert "VLESS MANAGEMENT" in flat
     assert "CREATE VLESS ACCOUNT" in flat
-    assert "VPS MANAGEMENT CONSOLE" in out
+    assert "VPS CONSOLE" in out
 
 
 def test_create_accepts_a_mixed_case_username_and_asks_for_the_password_once(
@@ -445,5 +445,5 @@ def test_create_accepts_a_mixed_case_username_and_asks_for_the_password_once(
     password_prompts = [prompt for prompt in prompts if prompt.startswith("Password for")]
     assert password_prompts == ["Password for HomeUser: "]
     assert not any("Repeat" in prompt for prompt in prompts)
-    assert "SSH ACCOUNT CREATED SUCCESSFULLY" in out
+    assert "SSH ACCOUNT CREATED" in out
     assert context.service().get_account("HomeUser").username == "HomeUser"

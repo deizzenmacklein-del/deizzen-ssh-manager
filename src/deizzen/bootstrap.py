@@ -148,6 +148,11 @@ def provisioning_authorization(
     """
     if context.dry_run:
         return True, "dry run: no change is made"
+    # `sudo deizzen setup` is an explicit root action. It is the same narrow
+    # installer path scripts/install.sh uses; an unprivileged caller still has
+    # to authenticate and pass the administrator role check below.
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return True, "root authorization for setup; actions are audited as root"
     environment_installer = os.environ.get("DEIZZEN_INSTALLER") == "1"
     if installer_mode or environment_installer:
         if not hasattr(os, "geteuid") or os.geteuid() != 0:
@@ -679,7 +684,8 @@ def run_setup(
     if not authorized:
         collector.add("Administrator session", "FAIL", authorization_detail)
         return SetupReport(tuple(collector.steps), tuple(collector.warnings))
-    if installer_mode or os.environ.get("DEIZZEN_INSTALLER") == "1":
+    root = hasattr(os, "geteuid") and os.geteuid() == 0
+    if installer_mode or os.environ.get("DEIZZEN_INSTALLER") == "1" or root:
         # The installer itself is root; component commands then pass their own
         # role check, and the audit trail records the actor as root.
         context.actor = "root"

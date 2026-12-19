@@ -46,3 +46,16 @@ def test_console_uses_the_shared_palette_and_rounded_frames() -> None:
     assert "\u256d" in lines[0] and "\u256e" in lines[0]
     assert "\u250c" not in lines[0] and "\u2510" not in lines[0]
     assert all(console.visible_len(line) == 40 for line in lines)
+
+
+def test_responsive_width_is_phone_first_and_desktop_wide() -> None:
+    assert theme.responsive(120) == (120, True, 96)
+    assert theme.responsive(78) == (78, False, 54)
+    assert theme.responsive(54) == (54, False, 52)
+    assert 46 <= theme.W <= 96
+    assert isinstance(theme.wide, bool)
+
+
+def test_section_titles_get_an_icon_once() -> None:
+    assert console.section_title("SERVER INFORMATION") == "🌐 SERVER INFORMATION"
+    assert console.section_title("🖥 SERVER INFORMATION") == "🖥 SERVER INFORMATION"

@@ -111,6 +111,35 @@ class PortCheck:
         return f"{self.port}: in use ({self.source})" if self.in_use else f"{self.port}: free"
 
 
+def udp_listening_ports(paths: Mapping[str, Path] | None = None) -> dict[int, str]:
+    """UDP ports with a bound local socket, read from /proc.
+
+    UDP has no LISTEN state; an unconnected bound socket is state ``07`` in
+    ``/proc/net/udp`` and ``/proc/net/udp6``. This is what the loopback UDP
+    gateway binds, so verifying it with the TCP table would always fail.
+    """
+    files = paths or {
+        "/proc/net/udp": Path("/proc/net/udp"),
+        "/proc/net/udp6": Path("/proc/net/udp6"),
+    }
+    ports: dict[int, str] = {}
+    for label, path in files.items():
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 4 or fields[3] != "07":
+                continue
+            try:
+                port = int(fields[1].rsplit(":", 1)[1], 16)
+            except (IndexError, ValueError):
+                continue
+            ports.setdefault(port, label.rsplit("/", 1)[-1])
+    return ports
+
+
 def check_ports(
     ports: Iterable[int], listening: Mapping[int, str] | None = None
 ) -> tuple[PortCheck, ...]:

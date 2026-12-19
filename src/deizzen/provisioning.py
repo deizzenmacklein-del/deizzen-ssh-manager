@@ -44,7 +44,14 @@ from .models import (
     ensure_transition,
 )
 from .run import CommandRunner, DryRunRunner, RecordingRunner
-from .ssh_manager import PROC_ROOT, LinuxAccountBackend, LinuxUser, LookupFn, passwd_lookup
+from .ssh_manager import (
+    NON_LOGIN_SHELL,
+    PROC_ROOT,
+    LinuxAccountBackend,
+    LinuxUser,
+    LookupFn,
+    passwd_lookup,
+)
 from .timeutil import utcnow
 from .validation import AccountRequest, format_bytes, validate_password, validate_username
 
@@ -178,6 +185,7 @@ class SshAccountService:
                 expires_on=request.expires_on,
                 verify=not self._dry_run,
                 groups=groups,
+                shell=self._managed_shell(),
             )
             if request.max_connections is not None:
                 self._limits.set(username, request.max_connections)
@@ -257,8 +265,10 @@ class SshAccountService:
         ensure_transition(account.status, AccountStatus.ACTIVE)
         operation_id = self._start_operation(username, "activate", account.id)
         try:
-            self._backend.activate(username, expires_on=account.expires_on)
-            self._verify_shell(username, expect_login=True)
+            self._backend.activate(
+                username, expires_on=account.expires_on, shell=self._managed_shell()
+            )
+            self._verify_shell(username, expect_login=not self._tunnel_only())
         except DeizzenError as exc:
             self._fail(operation_id, username, "activate", str(exc))
             raise
@@ -283,8 +293,8 @@ class SshAccountService:
                 self._backend.set_expiry(username, expires_on)
             else:
                 ensure_transition(account.status, AccountStatus.ACTIVE)
-                self._backend.activate(username, expires_on=expires_on)
-                self._verify_shell(username, expect_login=True)
+                self._backend.activate(username, expires_on=expires_on, shell=self._managed_shell())
+                self._verify_shell(username, expect_login=not self._tunnel_only())
             if not self._dry_run and self._backend.read_expiry(username) != expires_on:
                 raise VerificationError(
                     f"chage reported a different expiry for {username!r} than requested"
@@ -551,6 +561,13 @@ class SshAccountService:
             detail = f"{detail}; open sessions could not be ended: {session_error}"
         self._succeed(operation_id, username, action, detail)
         return self.get_account(username)
+
+    def _tunnel_only(self) -> bool:
+        return bool(self._config.tunnel_only_accounts and self._config.tunnel_group)
+
+    def _managed_shell(self) -> str | None:
+        """Tunnel-only accounts get nologin; ForceCommand remains a second guard."""
+        return NON_LOGIN_SHELL if self._tunnel_only() else None
 
     def _verify_shell(self, username: str, expect_login: bool) -> None:
         if self._dry_run:

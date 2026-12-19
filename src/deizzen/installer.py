@@ -650,6 +650,12 @@ def _ensure_relay_settings(
         chosen.add(nginx_port)
         if warning:
             warnings.append(warning)
+    if "nginx_enabled" not in values:
+        # An older configuration without the key would otherwise silently keep
+        # Nginx off after an upgrade. Enable it only when a validated pair is
+        # already recorded; otherwise setup enables it after publishing one.
+        has_pair = bool(values.get("nginx_tls_cert") and values.get("nginx_tls_key"))
+        assignments["nginx_enabled"] = "true" if has_pair else "false"
 
     if assignments:
         names = ", ".join(assignments)
@@ -930,6 +936,7 @@ tunnel_group: deizzen-tunnel
 udpgw_port: 7300
 
 # Nginx terminates TLS on this port and proxies the relay plus Xray WebSockets.
+nginx_enabled: false
 nginx_port: {nginx_port}
 
 # Dropbear is a second SSH daemon on its own port. It shares the Linux accounts

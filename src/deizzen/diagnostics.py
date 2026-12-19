@@ -477,6 +477,7 @@ def _firewall_ports(config: Config, ssh_port: int) -> tuple[int, ...]:
     for value in (
         config.ssh_ws_port,
         config.dropbear_port,
+        config.nginx_port if config.nginx_enabled else None,
         config.xray_trojan_port,
         config.xray_vless_port,
         config.xray_vmess_port,
@@ -880,7 +881,7 @@ def has_failures(checks: list[Check]) -> bool:
 
 def format_checks(checks: list[Check]) -> str:
     width = max((len(check.name) for check in checks), default=0)
-    lines = [f"{'CHECK':<{width}}  {'STATUS':<7}  DETAIL"]
+    lines = [f"🩺 {'CHECK':<{width}}  {'STATUS':<7}  DETAIL"]
     for check in checks:
         lines.append(f"{check.name:<{width}}  {_STATUS_LABEL[check.status]:<7}  {check.detail}")
     return "\n".join(lines)

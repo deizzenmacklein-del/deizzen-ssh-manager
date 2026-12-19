@@ -17,6 +17,7 @@ from deizzen.models import Protocol
 from deizzen.paths import Paths
 from deizzen.protocols import (
     REGISTRY,
+    UDPGW,
     ProtocolKey,
     port_for,
     probe_protocols,
@@ -201,3 +202,11 @@ def test_a_running_service_without_its_listener_is_not_active(config: Config) ->
     assert missing[0].active is False
     assert missing[0].state_label == "INACTIVE"
     assert "nothing is listening on port 22" in missing[0].reason
+
+
+def test_udpgw_is_a_reported_transport_on_its_loopback_port(config: Config) -> None:
+    assert UDPGW.title == "UDPGW"
+    assert UDPGW.manages_accounts is False
+    reading = port_for(UDPGW, config)
+    assert reading.port == config.udpgw_port == 7300
+    assert reading.detected is True

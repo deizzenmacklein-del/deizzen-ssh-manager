@@ -125,6 +125,16 @@ class TestLinuxAccountBackend:
         assert backend.get("HomeUser") is not None
         assert backend.get("homeuser") is None
 
+    def test_tunnel_only_accounts_use_nologin_and_keep_it_after_activate(
+        self, fake_host: FakeHost
+    ) -> None:
+        backend = self.backend(fake_host)
+        backend.create("alice", "correct-horse-battery", None, shell=NON_LOGIN_SHELL)
+        assert fake_host.users["alice"].shell == NON_LOGIN_SHELL
+        backend.suspend("alice")
+        backend.activate("alice", shell=NON_LOGIN_SHELL)
+        assert fake_host.users["alice"].shell == NON_LOGIN_SHELL
+
     def test_password_never_appears_in_argv(self, fake_host: FakeHost) -> None:
         self.backend(fake_host).create("alice", "correct-horse-battery", None)
         for command in fake_host.commands:

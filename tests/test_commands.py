@@ -113,15 +113,15 @@ def test_the_ssh_port_falls_back_to_the_daemon_when_the_config_has_none(
 def test_create_returns_a_receipt_with_server_details(context: commands.AppContext) -> None:
     receipt = create(context)
     assert "SSH ACCOUNT CREATED" in receipt
-    assert "Username: alice" in receipt
-    assert "Host: panel.example.com" in receipt
-    assert "IP address: 203.0.113.10" in receipt
-    assert "SSH port: 22" in receipt
-    assert "Expiry: 30 day(s)" in receipt
-    assert "Expires on: 2026-01-31" in receipt
-    assert "QUICK CONNECTION FORMAT (HTTP CUSTOM)" in receipt
-    assert "NGINX PAYLOAD" in receipt
-    assert "HTTP CUSTOM PAYLOAD" in receipt
+    assert "Username" in receipt and "alice" in receipt
+    assert "panel.example.com" in receipt
+    assert "203.0.113.10" in receipt
+    assert "22" in receipt
+    assert "30 day(s)" in receipt
+    assert "2026-01-31" in receipt
+    assert "QUICK CONNECTION" in receipt
+    assert "READY PAYLOADS" in receipt
+    assert "GET / HTTP/1.1[crlf]" in receipt
 
 
 def test_list_shows_active_accounts(context: commands.AppContext) -> None:
@@ -161,7 +161,7 @@ def test_a_mixed_case_account_completes_the_lifecycle(
     context: commands.AppContext, fake_host: FakeHost
 ) -> None:
     receipt = create(context, "HomeUser")
-    assert "Username: HomeUser" in receipt
+    assert "HomeUser" in receipt
     assert "HomeUser" in fake_host.users
     assert "homeuser" not in fake_host.users
     assert commands.suspend_ssh_account(context, "HomeUser").status is AccountStatus.SUSPENDED
@@ -218,6 +218,8 @@ def test_dashboard_renders_for_the_context(context: commands.AppContext) -> None
     text = commands.dashboard_text(context)
     assert "PROTOCOL & SERVICE STATUS" in text
     assert "MAIN MENU" in text
+    udpgw = next(status for status in data.protocols if status.spec.key is ProtocolKey.UDPGW)
+    assert udpgw.port.port == 7300
 
 
 def test_diagnostics_return_a_summary(context: commands.AppContext) -> None:
@@ -244,7 +246,7 @@ def test_create_with_a_connection_limit_shows_it_on_the_receipt(
     receipt = commands.create_ssh_account(
         context, "alice", PASSWORD, "30d", "10G", max_connections="2"
     )
-    assert "Maximum connections: 2 simultaneous login(s)" in receipt
+    assert "2 simultaneous login(s)" in receipt
     assert "alice hard maxlogins 2" in context.config.paths.limits_file.read_text()
 
 

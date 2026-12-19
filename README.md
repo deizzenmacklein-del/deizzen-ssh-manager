@@ -33,11 +33,13 @@ open work by ID so it cannot disappear between phases.
 
 * `deizzen status` (or `deizzen menu`) draws the DEIZZEN ORBIT dashboard: a
   clocked title bar, server information, CPU/RAM/storage usage tracks, network
-  totals, a protocol and service status table, the twelve-function main menu and
-  the footer. It uses the reference console's cyan Unicode frames, green live
-  values and solid-block usage bars; a wide emoji is counted as two terminal
-  columns so panels stay aligned. Colour is dropped automatically when the
-  output is not a terminal.
+  totals, a protocol and service status table (SSH, SSH-WS, UDPGW, Dropbear,
+  Trojan, VLESS, VMess), the newest SSH accounts, copy-ready payloads, the
+  twelve-function main menu and the footer. It uses the reference console's
+  Cyber-Blue rounded frames, emoji section labels, green live values and
+  solid-block usage bars; a wide emoji is counted as two terminal columns so
+  panels stay aligned. Colour is dropped automatically when the output is not a
+  terminal.
 * The same twelve numbered functions, `[L] MORE ACTIONS` with the existing
   grouped entries and icons, and `B` to go back. No number is spent on
   navigation; no menu was added, removed, renamed or reordered. `MORE ACTIONS`
@@ -53,14 +55,24 @@ open work by ID so it cannot disappear between phases.
 * `list`, `show`, `renew`, `suspend`, `activate`, `passwd`, `delete` and `expire`
   operate on the real account and verify the result before reporting success.
   The expiry sweep is idempotent.
-* The creation receipt contains the full account and connection details, a
-  copy-ready HTTP Custom connection field, the Nginx `CONNECT` payload and the
-  HTTP Custom WebSocket payload. Payloads are built from the configured domain
-  and the actual ports; the relay now exists, but no third-party HTTP Custom app
-  was driven, so those rows stay reference-only in the compatibility matrix.
+* The creation receipt is a clean emoji receipt with the account and connection
+  fields, a copy-ready HTTP Custom field, and both payloads (WebSocket `GET` and
+  reverse-proxy `CONNECT …:GET`) printed between `────` rules without side
+  walls, so Termux can copy them. Payloads are built from the configured domain
+  and the actual ports, falling back to the public IP when the domain does not
+  resolve here. There is no compatibility block and no password warning. No
+  third-party HTTP Custom app has been driven; the compatibility matrix records
+  that honestly.
 * Each account carries a traffic quota (unlimited with `0`) and a simultaneous
   login limit enforced by PAM `maxlogins` for OpenSSH. Dropbear has no
   per-account session limit, so that field is not claimed for it.
+* New SSH accounts are tunnel-only when `tunnel_only_accounts` is enabled: they
+  join the managed `deizzen-tunnel` group, use `/usr/sbin/nologin`, and the
+  `zz-deizzen-tunnel.conf` drop-in keeps TCP forwarding while disabling TTY,
+  X11 and agent forwarding. OpenSSH's `PermitOpen` has no exclusion syntax, so
+  private/loopback forwarding destinations cannot be blocked at the sshd layer;
+  Xray inbounds do block private and metadata ranges. This limitation is real
+  and is not hidden by a menu status.
 * `deizzen dropbear install|status|restart|set-port|remove` manages an optional
   second SSH daemon on port 2222 (configurable). It has its own host key, unit
   and ledger transport, never replaces OpenSSH or a distribution Dropbear, and
@@ -108,8 +120,8 @@ open work by ID so it cannot disappear between phases.
 * `create trojan|vless|vmess` creates a genuine Xray client identity and adds it
   to the running engine through the HandlerService. The credential is written to
   a root-only file (`/etc/deizzen/secrets/xray`, mode 0600) and never to the
-  database. VLESS and VMess get a generated UUID; Trojan uses the password the
-  administrator chose.
+  database. VLESS and VMess get a generated UUID; Trojan gets a generated
+  password, so the creation flow asks only for a username and expiry.
 * `list`, `show`, `renew`, `suspend`, `activate` and `delete` change both the
   configuration and the live engine. The API change is verified by reading the
   inbound user back; "Added 0 users" is a failure, not a success.
@@ -325,7 +337,7 @@ open work by ID so it cannot disappear between phases.
 
 | Check | Result |
 | --- | --- |
-| Tests, lint, format, strict typing | `pytest`: 1087 passed on Python 3.10.17 and 3.12.16; 8 Nginx tests skipped only because this build host has no `/usr/sbin/nginx` (GitHub Actions installs it). `ruff check`, `ruff format --check` and `mypy --strict` are clean. Dropbear, the relay, the UDP gateway and the real-host install remain partially live-verified; see `docs/VERIFICATION.md` |
+| Tests, lint, format, strict typing | `pytest`: 1101 passed on Python 3.10.22 and 3.12.16; 8 Nginx tests skipped only because this build host has no `/usr/sbin/nginx` (GitHub Actions installs it). `ruff check`, `ruff format --check` and `mypy --strict` are clean. Dropbear, the relay, the UDP gateway and the real-host install remain partially live-verified; see `docs/VERIFICATION.md` |
 | Installer | Ran end to end on official Ubuntu 22.04.5 and 24.04.5 root filesystems in the Phase 7 verification: preflight passed, venv built, the package installed, the launcher and config were written, schema 8 was created, `deizzen diagnose` ran, and a second `--upgrade` kept the configuration and database. The current one-command component setup, upgrade backfill, administrator authorization and domain decision are covered by `tests/test_installer.py`, `tests/test_bootstrap.py` and `tests/test_cli.py`; the latest container had no Ubuntu/systemd host to boot |
 | Administrator roles | On those Ubuntu trees: the first owner bootstrapped the model, `login` created a `0600` session, `backup create` was refused without a session, a viewer was refused `backup:create` while account reads still worked, and the audit rows were written |
 | Backup and restore | Created, listed, verified and restored on the Ubuntu trees and in the test suite; the restore kept accounts, settings and audit history, wrote a safety archive, migrated schema 8 and reported the files it replaced |

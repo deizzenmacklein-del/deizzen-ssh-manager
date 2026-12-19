@@ -1775,6 +1775,7 @@ class LinuxAccountBackend:
         expires_on: date | None = None,
         verify: bool = True,
         groups: Sequence[str] = (),
+        shell: str | None = None,
     ) -> LinuxUser | None:
         """Create the Linux account and set its password.
 
@@ -1787,7 +1788,7 @@ class LinuxAccountBackend:
         if self.get(name) is not None:
             raise BackendError(f"Linux user {name!r} already exists on this host")
 
-        argv = ["useradd", "--create-home", "--shell", self._login_shell]
+        argv = ["useradd", "--create-home", "--shell", shell or self._login_shell]
         if groups:
             argv += ["--groups", ",".join(groups)]
         if expires_on is not None:
@@ -1826,14 +1827,16 @@ class LinuxAccountBackend:
             )
         )
 
-    def activate(self, username: str, expires_on: date | None = None) -> None:
+    def activate(
+        self, username: str, expires_on: date | None = None, shell: str | None = None
+    ) -> None:
         """Restore the login shell, unlock the password and apply the expiry."""
         name = self._require(username)
         self._run(
             Command.of(
                 "usermod",
                 "--shell",
-                self._login_shell,
+                shell or self._login_shell,
                 name,
                 description="restore login shell",
             )

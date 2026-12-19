@@ -62,6 +62,72 @@ FRAME_VERTICAL = "│"
 FRAME_LEFT_TEE = "├"
 FRAME_RIGHT_TEE = "┤"
 
+#: Section icons keep every screen recognisable without changing a title that
+#: callers and tests already rely on. The first matching fragment wins.
+_SECTION_ICONS: tuple[tuple[str, str], ...] = (
+    ("SERVER INFORMATION", "🌐"),
+    ("HOST INFORMATION", "🌐"),
+    ("SYSTEM PERFORMANCE", "💻"),
+    ("NETWORK PERFORMANCE", "📡"),
+    ("PROTOCOL & SERVICE STATUS", "📊"),
+    ("MAIN MENU", "🧭"),
+    ("MORE ACTIONS", "🌟"),
+    ("ACCOUNT ENGAGEMENT", "📈"),
+    ("SSH ACCOUNT", "🔐"),
+    ("SSH-WEBSOCKET", "🌐"),
+    ("SSH SERVICE", "🔑"),
+    ("SSH SESSIONS", "👥"),
+    ("ONLINE", "👥"),
+    ("TROJAN", "🔷"),
+    ("VLESS", "🚀"),
+    ("VMESS", "💎"),
+    ("DROPBEAR", "🐻"),
+    ("XRAY", "🚀"),
+    ("UDP", "🎮"),
+    ("RELAY", "🔌"),
+    ("NGINX", "🛡"),
+    ("TLS", "🛡"),
+    ("CERTIFICATE", "🛡"),
+    ("DIAGNOSTIC", "🔧"),
+    ("HEALTH", "🩺"),
+    ("SETTINGS", "🔒"),
+    ("CONFIGURATION", "🛠"),
+    ("LOG", "📜"),
+    ("AUDIT", "📜"),
+    ("BACKUP", "📦"),
+    ("RESTORE", "♻"),
+    ("DATABASE", "🗄"),
+    ("AUTOMATION", "📅"),
+    ("SCHEDUL", "📅"),
+    ("WELCOME", "💬"),
+    ("ADMIN", "👤"),
+    ("VERSION", "📘"),
+    ("TRAFFIC", "📊"),
+    ("BANDWIDTH", "📊"),
+    ("USAGE", "📊"),
+    ("QUOTA", "📊"),
+    ("ACCOUNT", "👥"),
+    ("SESSION", "👥"),
+    ("TIMEZONE", "🕒"),
+)
+
+
+def section_title(title: str) -> str:
+    """Prefix a panel title with its section icon, once.
+
+    A title may already carry an icon (the dashboard does); in that case it is
+    returned untouched so a caller can choose a more specific symbol.
+    """
+    if not title:
+        return title
+    if any(ord(character) >= 0x1F000 for character in title):
+        return title
+    upper = title.upper()
+    for fragment, icon in _SECTION_ICONS:
+        if fragment in upper:
+            return f"{icon} {title}"
+    return title
+
 
 @dataclass(frozen=True)
 class Theme:
@@ -254,7 +320,7 @@ def _top(width: int, theme: Theme = PLAIN, title: str = "") -> str:
     inner = max(width - 2, 0)
     if not title:
         return theme.border(FRAME_TOP_LEFT + FRAME_HORIZONTAL * inner + FRAME_TOP_RIGHT)
-    label = f" {title} "
+    label = f" {section_title(title)} "
     dashes = max(inner - 1 - visible_len(label), 0)
     return (
         theme.border(FRAME_TOP_LEFT + FRAME_HORIZONTAL)
@@ -464,7 +530,7 @@ def banner(
     if left_text:
         left = f"{left_text}  {left}"
     centre = theme.green(subtitle)
-    right_text = theme.green(f"● {right}") if right else ""
+    right_text = theme.green(f"🟢 {right}") if right else ""
     budget = width - 4
     gap = budget - visible_len(left) - visible_len(centre) - visible_len(right_text)
     lines = [_top(width, theme)]

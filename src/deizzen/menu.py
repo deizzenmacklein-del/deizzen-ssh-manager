@@ -112,6 +112,62 @@ def _ask(prompt: str) -> str:
         raise SystemExit("end of input, leaving the menu") from None
 
 
+def _option_icon(action: str) -> str:
+    """One icon per action family, so every menu reads the same way."""
+    rules = (
+        ("create", "🆕"),
+        ("add", "🆕"),
+        ("install", "🛠"),
+        ("setup", "🛠"),
+        ("apply", "🛠"),
+        ("config", "🛠"),
+        ("set", "🛠"),
+        ("change", "🛠"),
+        ("reset", "🔄"),
+        ("renew", "🔄"),
+        ("restore", "🔄"),
+        ("suspend", "🚫"),
+        ("disable", "🚫"),
+        ("activate", "✅"),
+        ("enable", "✅"),
+        ("verify", "✅"),
+        ("delete", "🗑"),
+        ("remove", "🗑"),
+        ("list", "📋"),
+        ("detail", "🔍"),
+        ("show", "🔍"),
+        ("status", "🔍"),
+        ("password", "🔑"),
+        ("quota", "📊"),
+        ("usage", "📊"),
+        ("bandwidth", "📊"),
+        ("online", "👥"),
+        ("session", "👥"),
+        ("limit", "📱"),
+        ("history", "📜"),
+        ("log", "📜"),
+        ("backup", "📦"),
+        ("diagnostic", "🩺"),
+        ("health", "🩺"),
+        ("domain", "🌐"),
+        ("welcome", "💬"),
+        ("admin", "👤"),
+        ("disconnect", "🔌"),
+        ("relay", "🔌"),
+        ("nginx", "🛡"),
+        ("tls", "🛡"),
+        ("xray", "🚀"),
+        ("port", "🔑"),
+        ("exit", "🚪"),
+        ("back", "🚪"),
+    )
+    lowered = action.lower()
+    for fragment, icon in rules:
+        if fragment in lowered:
+            return icon
+    return "•"
+
+
 class InteractiveMenu:
     """One interactive session against one :class:`AppContext`."""
 
@@ -124,7 +180,7 @@ class InteractiveMenu:
     ) -> None:
         self.context = context
         self.theme = theme if theme is not None else console.PLAIN
-        self.width = width or DEFAULT_WIDTH
+        self.width = width or console.terminal_width()
         self.stream = stream or sys.stdout
 
     # -- output ------------------------------------------------------------ #
@@ -142,8 +198,8 @@ class InteractiveMenu:
         labels = []
         for option in options:
             label = option.render()
-            if option.action == "back":
-                label = label.replace("[B]", "[B] ←", 1)
+            prefix = f"[{int(option.key):02d}]" if option.numbered else f"[{option.key}]"
+            label = label.replace(prefix, f"{prefix} {_option_icon(option.action)}", 1)
             labels.append(label)
         content = console.columns(
             tuple(labels), theme=self.theme, width=self.width - 4, count=count
@@ -169,14 +225,14 @@ class InteractiveMenu:
         icons = {
             "more.domain": "🌐",
             "more.welcome": "💬",
-            "more.server": "⚙",
+            "more.server": "🛠",
             "more.protocols": "🧩",
             "more.maintenance": "📅",
             "more.logs": "📜",
             "more.database": "🗄",
             "backup": "💾",
             "diagnostics": "🩺",
-            "version": "ℹ",
+            "version": "📘",
             "more.admin": "👤",
             "more.relay": "🔌",
             "more.nginx": "🛡",

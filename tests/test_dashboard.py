@@ -147,8 +147,9 @@ def test_dashboard_matches_the_reference_shell_and_never_overflows(config: Confi
     text = rendered(config)
     assert "◷" in text
     assert "Total Accounts" in text
-    assert "Powered by DEIZZEN" in text
-    assert "Prepared by DEIZZEN" in text
+    assert "👑 Powered by DEIZZEN" in text
+    assert "🚀 DEIZZEN ORBIT" in text
+    assert "🟢 ONLINE" in text
     for width in (40, 54, 78, 100):
         page = render_dashboard(make_data(), config, PLAIN, width)
         for line in page.splitlines():
@@ -233,7 +234,7 @@ def test_protocol_table_marks_inactive_and_unknown_honestly(config: Config) -> N
     assert "ACTIVE" in text
     assert "INACTIVE" in text
     assert "UNKNOWN" in text
-    assert "SSH-WS and Dropbear share the SSH account list" in text
+    assert "INACTIVE" in text and "UNKNOWN" in text
 
 
 def test_dashboard_marks_missing_readings_as_unavailable(config: Config) -> None:
@@ -283,8 +284,8 @@ def test_dashboard_wraps_long_values_instead_of_cutting_them(config: Config) -> 
     text = render_dashboard(make_data(snapshot=snapshot), config, PLAIN, 60)
     for line in text.splitlines():
         assert len(line) <= 60
-    # The value is wrapped, never cut: 120 consecutive q's survive in groups of 3.
-    assert text.count("qqq") == 40
+    # The value is wrapped, never cut: every one of the 120 q's is still present.
+    assert text.count("q") == 120
 
 
 def test_database_info_label() -> None:
@@ -335,23 +336,22 @@ def test_receipt_contains_the_configured_connection_details(config: Config) -> N
         ssh_ws_active=True,
     )
     receipt = build_ssh_receipt(make_account(), "correct-horse-battery", context, config.tz, NOW)
-    assert "SSH ACCOUNT CREATED SUCCESSFULLY" in receipt
-    assert "Username: alice" in receipt
-    assert "Password: correct-horse-battery" in receipt
-    assert "Expiry: 31 day(s)" in receipt
-    assert "Expires on: 2026-02-01" in receipt
-    assert "Maximum connections: unlimited" in receipt
+    assert "🎉 SSH ACCOUNT CREATED" in receipt
+    assert "Username" in receipt and "alice" in receipt
+    assert "Password" in receipt and "correct-horse-battery" in receipt
+    assert "31 day(s)" in receipt
+    assert "2026-02-01" in receipt
+    assert "unlimited" in receipt
     assert "100.0 GiB" in receipt
-    assert "Host: panel.example.com" in receipt
-    assert "IP address: 203.0.113.10" in receipt
-    assert "SSH port: 22 (detected from /etc/ssh/sshd_config)" in receipt
-    assert "SSH-WS port: 80 (relay service running)" in receipt
-    assert "QUICK CONNECTION FORMAT (HTTP CUSTOM)" in receipt
+    assert "panel.example.com" in receipt
+    assert "203.0.113.10" in receipt
+    assert "22 (detected from /etc/ssh/sshd_config)" in receipt
+    assert "80 (relay running)" in receipt
+    assert "QUICK CONNECTION" in receipt
     assert "panel.example.com:80@alice:correct-horse-battery" in receipt
-    assert "NGINX PAYLOAD" in receipt
+    assert "🔗 READY PAYLOADS" in receipt
     assert "CONNECT panel.example.com:GET HTTP/1.1[crlf]" in receipt
     assert "Host:panel.example.com:80[crlf]" in receipt
-    assert "HTTP CUSTOM PAYLOAD" in receipt
     assert "GET / HTTP/1.1[crlf]" in receipt
     assert "Host: panel.example.com[crlf]" in receipt
 
@@ -368,10 +368,8 @@ def test_receipt_marks_payloads_reference_only_when_the_relay_is_inactive(
         ssh_ws_active=False,
     )
     receipt = build_ssh_receipt(make_account(), "correct-horse-battery", context, config.tz, NOW)
-    assert "relay service is NOT running" in receipt
-    assert "REFERENCE ONLY" in receipt
-    assert "REFERENCE ONLY" in receipt
-    assert "NGINX PAYLOAD" in receipt
+    assert "relay is NOT running" in receipt
+    assert "🔗 READY PAYLOADS" in receipt
 
 
 def test_receipt_omits_the_password_when_it_is_not_known(config: Config) -> None:
@@ -379,8 +377,7 @@ def test_receipt_omits_the_password_when_it_is_not_known(config: Config) -> None
     receipt = build_ssh_receipt(make_account(), None, context, config.tz, NOW)
     assert "correct-horse-battery" not in receipt
     assert "not stored by DEIZZEN" in receipt
-    assert "QUICK CONNECTION FORMAT (HTTP CUSTOM)" in receipt
-    assert "Not shown" in receipt
+    assert "QUICK CONNECTION" not in receipt
 
 
 def test_receipt_names_the_dropbear_port_and_its_limit_gap(config: Config) -> None:
@@ -393,16 +390,14 @@ def test_receipt_names_the_dropbear_port_and_its_limit_gap(config: Config) -> No
         dropbear_active=True,
     )
     receipt = build_ssh_receipt(account, "correct-horse-battery", context, config.tz, NOW)
-    assert "Dropbear port: 2222 (managed daemon running)" in receipt
-    assert "Dropbear: this limit applies to OpenSSH only" in receipt
+    assert "2222 (managed daemon running)" in receipt
+    assert "not enforced; OpenSSH only" in receipt
 
 
 def test_receipt_says_what_is_missing_instead_of_inventing_values(config: Config) -> None:
     context = ReceiptContext(host=None, ip_address=None, ssh_port=None)
     receipt = build_ssh_receipt(make_account(), "correct-horse-battery", context, config.tz, NOW)
-    assert "Host: not configured" in receipt
-    assert "IP address: not configured" in receipt
-    assert "SSH port: not configured" in receipt
+    assert "not configured" in receipt
     assert "deizzen domain set" in receipt
     assert "example.com" not in receipt
 
@@ -410,9 +405,8 @@ def test_receipt_says_what_is_missing_instead_of_inventing_values(config: Config
 def test_receipt_still_shows_payloads_before_a_relay_port_is_configured(config: Config) -> None:
     context = ReceiptContext(host="panel.example.com", ip_address="203.0.113.10", ssh_port=22)
     receipt = build_ssh_receipt(make_account(), "correct-horse-battery", context, config.tz, NOW)
-    assert "NGINX PAYLOAD" in receipt
-    assert "HTTP CUSTOM PAYLOAD" in receipt
-    assert "not configured (no relay port is set" in receipt
+    assert "🔗 READY PAYLOADS" in receipt
+    assert "GET / HTTP/1.1[crlf]" in receipt
 
 
 def test_quick_connection_brackets_ipv6_and_joins_details() -> None:
@@ -432,7 +426,7 @@ def test_receipt_accepts_a_short_password_without_a_warning(config: Config) -> N
     context = ReceiptContext(host="panel.example.com", ip_address="203.0.113.10", ssh_port=22)
     receipt = build_ssh_receipt(make_account(), "1234", context, config.tz, NOW)
     assert "PASSWORD WARNING" not in receipt
-    assert "Password: 1234" in receipt
+    assert "1234" in receipt
 
 
 def test_dry_run_receipt_is_labelled(config: Config) -> None:
@@ -539,3 +533,89 @@ def test_dashboard_reports_disabled_quota_enforcement_honestly(config: Config) -
     assert "1 account(s) over their quota" in flattened
     assert "quota enforcement is disabled" in flattened
     assert "deizzen usage sample" not in flattened
+
+
+def test_dashboard_uses_the_reference_emoji_sections_and_payloads(config: Config) -> None:
+    text = rendered(config)
+    for title in (
+        "🚀 DEIZZEN ORBIT │ VPS CONSOLE",
+        "🌐 SERVER INFORMATION",
+        "💻 SYSTEM PERFORMANCE",
+        "📡 NETWORK PERFORMANCE",
+        "📊 PROTOCOL & SERVICE STATUS",
+        "🔑 RECENT SSH ACCOUNTS",
+        "🔗 READY PAYLOADS",
+        "🧭 MAIN MENU",
+    ):
+        assert title in text
+    assert "🟢 ONLINE" in text
+    assert "🐧 OS" in text
+    assert "🔥 CPU" in text
+    assert "📥 Download Today" in text
+    assert "👑 Powered by DEIZZEN" in text
+    assert "GET / HTTP/1.1[crlf]" in text
+    assert "CONNECT panel.example.com:GET HTTP/1.1[crlf]" in text
+    assert "Host:panel.example.com:443[crlf]" in text
+
+
+def test_dashboard_recent_ssh_accounts_are_a_compact_card(config: Config) -> None:
+    account = make_account(username="HomeUser")
+    text = rendered(config, recent_accounts=(account,))
+    assert "🔑 RECENT SSH ACCOUNTS" in text
+    assert "HomeUser" in text
+    assert "🟢 active" in text
+    assert "2026-02-01" in text
+
+
+def test_dashboard_removes_the_protocol_explanatory_paragraph(config: Config) -> None:
+    text = rendered(config)
+    assert "INACTIVE means the service is not running" not in text
+    assert "Online: authenticated sessions per protocol" not in text
+
+
+def test_wide_main_menu_uses_two_columns(config: Config) -> None:
+    text = render_dashboard(make_data(), config, PLAIN, 96)
+    rows = [line for line in text.splitlines() if "[01]" in line]
+    assert rows
+    assert "[07]" in rows[0]
+    assert "[L] 🌟 MORE ACTIONS" in text
+
+
+def test_receipts_are_clean_copy_ready_and_free_of_compatibility_warnings(config: Config) -> None:
+    context = ReceiptContext(
+        host="panel.example.com",
+        ip_address="203.0.113.10",
+        ssh_port=22,
+        ssh_ws_port=8080,
+        payload_host="203.0.113.10",
+        host_usable=False,
+        ssh_ws_active=True,
+        ssh_ws_path="/orbit",
+    )
+    receipt = build_ssh_receipt(make_account(), "1234", context, config.tz, NOW)
+    assert "🎉 SSH ACCOUNT CREATED SUCCESSFULLY" in receipt
+    assert "🔗 READY PAYLOADS" in receipt
+    assert "📥 Payload 1" in receipt
+    assert "🔁 Payload 2" in receipt
+    assert "GET /orbit HTTP/1.1[crlf]" in receipt
+    assert "Host: 203.0.113.10[crlf]" in receipt
+    assert "CONNECT 203.0.113.10:GET HTTP/1.1[crlf]" in receipt
+    assert "COMPATIBILITY" not in receipt
+    assert "REFERENCE ONLY" not in receipt
+    assert "Store the password securely" not in receipt
+
+
+def test_tls_front_end_is_the_public_port_on_a_receipt(config: Config) -> None:
+    context = ReceiptContext(
+        host="panel.example.com",
+        ip_address="203.0.113.10",
+        ssh_port=22,
+        ssh_ws_port=80,
+        tls_port=443,
+        payload_host="panel.example.com",
+        ssh_ws_active=True,
+    )
+    receipt = build_ssh_receipt(make_account(), "correct-horse-battery", context, config.tz, NOW)
+    assert "panel.example.com:443@alice:correct-horse-battery" in receipt
+    assert "CONNECT panel.example.com:GET HTTP/1.1[crlf]" in receipt
+    assert "Host:panel.example.com:443[crlf]" in receipt

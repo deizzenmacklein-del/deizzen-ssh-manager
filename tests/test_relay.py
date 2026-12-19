@@ -104,6 +104,19 @@ def test_parse_request_accepts_a_websocket_upgrade() -> None:
     assert request.headers["host"] == "panel.example.com"
 
 
+def test_parse_request_accepts_the_nginx_orbit_alias() -> None:
+    raw = (
+        "GET /orbit HTTP/1.1\r\n"
+        "Host: panel.example.com\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {KEY}\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    ).encode("ascii")
+    request = relay._parse_request(raw, "/")
+    assert request.target == "/orbit"
+
+
 @pytest.mark.parametrize(
     ("mutation", "message"),
     [

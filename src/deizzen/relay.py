@@ -546,8 +546,11 @@ def _parse_request(raw: bytes, path: str) -> Request:
     # The request body is irrelevant; only the upgrade headers and path count.
     if method not in {"GET", "POST", "HEAD"}:
         raise ProtocolError("only a WebSocket GET, POST or HEAD request or CONNECT is accepted")
-    if request.target.split("?", 1)[0] != path:
-        raise ProtocolError(f"this relay only serves {path}")
+    target = request.target.split("?", 1)[0]
+    # The managed Nginx site publishes both the configured path and /orbit;
+    # accepting the alias here keeps that route working when ssh_ws_path is "/".
+    if target not in {path, "/orbit"}:
+        raise ProtocolError(f"this relay only serves {path} or /orbit")
     if headers.get("upgrade", "").lower() != "websocket":
         raise ProtocolError("Upgrade: websocket is required")
     connection_tokens = {

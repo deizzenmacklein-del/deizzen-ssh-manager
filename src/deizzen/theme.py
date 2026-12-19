@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import unicodedata
 from collections.abc import Mapping
 
@@ -46,6 +47,26 @@ FALLBACK_256: Mapping[str, str] = {
 }
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def responsive(columns: int | None = None) -> tuple[int, bool, int]:
+    """Return ``(columns, wide, content_width)`` for the current terminal.
+
+    Phones and Termux usually get fewer than 106 columns; there the content is
+    capped at 54 cells so a card never runs off the screen. A desktop terminal
+    gets the wider 96-cell reference layout.
+    """
+    if columns is None:
+        columns = shutil.get_terminal_size((56, 24)).columns
+    columns = max(20, int(columns))
+    is_wide = columns >= 106
+    width = 96 if is_wide else min(max(columns - 2, 46), 54)
+    return columns, is_wide, width
+
+
+#: Live terminal dimensions, also exported as the reference did. Screens that
+#: take an explicit width keep using that; these values are the default.
+cols, wide, W = responsive()
 
 
 def truecolor(environ: Mapping[str, str] | None = None) -> bool:

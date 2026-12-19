@@ -1528,3 +1528,43 @@ bash -n scripts/install.sh
 * A real `ssh -N` login to a tunnel-only account and a real UDP client through
   the gateway.
 * A production VPS. Nothing was pushed, merged or deployed by this run.
+
+## Cyber-Blue dashboard, clean receipts and UDPGW row (2026-12-19)
+
+This run refreshed the terminal presentation and the account receipt without
+changing the account, quota or protocol back ends. It was executed on the
+Amazon Linux 2023 development host with Python 3.10.22 and 3.12.16.
+
+### Commands
+
+```bash
+PYTHONPATH=src python3.12 -m pytest
+# 1101 passed, 8 skipped (the Nginx tests need /usr/sbin/nginx)
+
+PYTHONPATH=src python3.10 -m pytest
+# 1101 passed, 8 skipped
+
+ruff check src tests
+ruff format --check src tests
+mypy
+# clean
+```
+
+### What this run proves
+
+| Area | Evidence |
+| --- | --- |
+| Responsive Cyber-Blue layout | `tests/test_theme.py` checks the 46–54 cell phone width, the 96 cell desktop width and the single-codepoint width maths; `tests/test_dashboard.py` renders the dashboard at 40, 54, 78, 96 and 120 columns with zero lines wider than the terminal |
+| Dashboard content | the dashboard test asserts the clocked `🚀 DEIZZEN ORBIT │ VPS CONSOLE` title, `🟢 ONLINE`, the emoji section headings, the protocol table, the newest SSH accounts card, both ready payloads, the two-column wide menu and the `👑 Powered by DEIZZEN` footer |
+| Protocol table | `tests/test_commands.py` asserts the UDPGW row is present on its configured 7300 listener in addition to SSH, SSH-WS, Dropbear, Trojan, VLESS and VMess |
+| Clean receipts | `tests/test_dashboard.py` asserts both payloads, the `/orbit` path, the public-IP fallback, the password shown once, and the absence of `COMPATIBILITY`, `REFERENCE ONLY` and the old password warning |
+| Every screen keeps rounded frames | `tests/test_console.py` and `tests/test_theme.py` build a themed panel and check the corners and visible width; `console.section_title()` supplies the section icon for panels, tables and boxes |
+| Account creation flow | the menu tests drive username, one visible password prompt, expiry, connection limit and quota in that order; proxy tests drive only username and expiry and check the generated Trojan password/UUID |
+
+### Still unverified
+
+* A real terminal-emulator screenshot or recording; the renders above are
+  captured text at several widths, not images.
+* A third-party HTTP Custom/HTTP Injector/Android client and Termux tap-to-copy.
+* A clean booted Ubuntu install with this exact UI build. No VPS was accessed,
+  and nothing was merged or deployed by this run.

@@ -280,11 +280,13 @@ class UdpgwManager:
         from . import netcheck
 
         for _ in range(50):
-            if self.port in netcheck.listening_ports():
+            if self.port in netcheck.udp_listening_ports():
                 break
             time.sleep(0.1)
         else:
-            raise DeizzenError(f"{UNIT} was installed but 127.0.0.1:{self.port} is not listening")
+            raise DeizzenError(
+                f"{UNIT} was installed but 127.0.0.1:{self.port}/udp is not listening"
+            )
         return f"{UNIT} installed on 127.0.0.1:{self.port}"
 
     def remove(self) -> str:

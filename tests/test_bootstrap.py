@@ -300,6 +300,7 @@ def test_an_existing_administrator_blocks_setup_without_a_session(
     calls: list[str] = []
     fake_commands(monkeypatch, calls)
 
+    monkeypatch.setattr("os.geteuid", lambda: 1000, raising=False)
     report = bootstrap.run_setup(context, bootstrap.SetupOptions(xray=True, schedule=True))
 
     assert report.failed
@@ -345,12 +346,33 @@ def test_an_operator_role_cannot_provision_components(
     calls: list[str] = []
     fake_commands(monkeypatch, calls)
 
+    monkeypatch.setattr("os.geteuid", lambda: 1000, raising=False)
     report = bootstrap.run_setup(context, bootstrap.SetupOptions(relay=True))
 
     assert report.failed
     assert calls == []
     detail = next(step.detail for step in report.steps if step.name == "Administrator session")
     assert "lacks" in detail
+
+
+def test_a_plain_root_setup_is_authorized_without_an_installer_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deizzen import auth
+    from deizzen.auth import Role
+
+    context = make_context(tmp_path, monkeypatch)
+    context.database.migrate()
+    with context.database.session() as connection:
+        auth.AdminRepository(connection).create("owner", Role.OWNER, "correct horse", NOW)
+    monkeypatch.delenv("DEIZZEN_INSTALLER", raising=False)
+    monkeypatch.setattr("os.geteuid", lambda: 0, raising=False)
+    calls: list[str] = []
+    fake_commands(monkeypatch, calls)
+    report = bootstrap.run_setup(context, bootstrap.SetupOptions(relay=True))
+    assert not report.failed, report.render()
+    assert context.actor == "root"
+    assert "relay.install" in calls
 
 
 def test_installer_mode_authorizes_root_without_a_session(
@@ -383,6 +405,7 @@ def test_setup_without_a_session_refuses_an_existing_administrator(
     with context.database.session() as connection:
         auth.AdminRepository(connection).create("owner", Role.OWNER, "correct horse", NOW)
     monkeypatch.delenv("DEIZZEN_INSTALLER", raising=False)
+    monkeypatch.setattr("os.geteuid", lambda: 1000, raising=False)
     report = bootstrap.run_setup(context, bootstrap.SetupOptions(relay=True))
     assert report.failed
     assert any(step.name == "Administrator session" for step in report.steps)

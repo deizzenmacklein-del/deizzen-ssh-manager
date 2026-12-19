@@ -58,7 +58,7 @@ from .expiry import expire_due, expire_proxy_due, merge_reports
 from .integration import build_plan, discover_certificates
 from .logsetup import get_logger
 from .models import Account, AccountStatus, Protocol
-from .netcheck import check_domain, check_ports, listening_ports
+from .netcheck import check_domain, check_ports, listening_ports, udp_listening_ports
 from .protocols import PortReading, ProtocolKey, ProtocolStatus
 from .provisioning import SshAccountService
 from .proxy_provisioning import ProxyAccountRequest, XrayAccountService
@@ -292,6 +292,17 @@ def dashboard_data(context: AppContext) -> DashboardData:
     sessions = scan_sessions(context)
     overview = usage_overview(context)
     accounts = managed_accounts(context)
+    address = snapshot.primary_address()
+    configured_payload = context.config.effective_payload_host
+    payload_host: str | None
+    if context.config.payload_host:
+        # An explicit payload host (for example a CDN name) is the operator's
+        # choice and is used even when the receipt domain is the fallback IP.
+        payload_host = context.config.payload_host
+    elif configured_payload and _domain_matches_host(context, address, log_mismatch=False):
+        payload_host = configured_payload
+    else:
+        payload_host = address or configured_payload
     return DashboardData(
         snapshot=snapshot,
         protocols=protocol_statuses(context, sessions),
@@ -306,6 +317,14 @@ def dashboard_data(context: AppContext) -> DashboardData:
             warn_percent=context.config.quota_warn_percent,
             alert_percent=context.config.quota_alert_percent,
         ),
+        recent_accounts=tuple(
+            sorted(
+                (account for account in accounts if account.protocol is Protocol.SSH),
+                key=lambda account: account.created_at,
+                reverse=True,
+            )[:5]
+        ),
+        payload_host=payload_host,
     )
 
 
@@ -320,7 +339,7 @@ def dashboard_text(
         data,
         context.config,
         theme or console.PLAIN,
-        width or console.DEFAULT_WIDTH,
+        width or console.terminal_width(),
     )
 
 
@@ -421,14 +440,32 @@ def protocol_statuses(
         ProtocolKey.VMESS: by_protocol.get(Protocol.VMESS, 0),
     }
     port, source = resolved_ssh_port(context)
-    statuses = protocols.probe_protocols(
-        context.config,
-        context.probe(),
-        accounts=counts,
-        ssh_port=port,
-        ssh_port_source=source,
-        ports=protocol_ports(context),
-        listening=listening_ports(),
+    statuses = list(
+        protocols.probe_protocols(
+            context.config,
+            context.probe(),
+            accounts=counts,
+            ssh_port=port,
+            ssh_port_source=source,
+            ports=protocol_ports(context),
+            listening=listening_ports(),
+        )
+    )
+    # UDPGW is a loopback UDP gateway, not an account family. It appears in
+    # the dashboard table between the SSH transports and the Xray protocols so
+    # operators can see whether the UDP forwarding path is installed.
+    udpgw_service = protocols.probe_service(protocols.UDPGW, context.probe())
+    udpgw_port = protocols.port_for(protocols.UDPGW, context.config)
+    udpgw_bound = udpgw_port.port is not None and udpgw_port.port in udp_listening_ports()
+    statuses.insert(
+        2,
+        ProtocolStatus(
+            spec=protocols.UDPGW,
+            service=udpgw_service,
+            accounts=accounts,
+            port=udpgw_port,
+            active=udpgw_service.state is ServiceState.RUNNING and udpgw_bound,
+        ),
     )
     online = _online_accounts(context, reading) if reading.available else None
     dropbear_online, dropbear_detail = _dropbear_online(context)
@@ -587,7 +624,9 @@ def _health_detail(report: str) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def _domain_matches_host(context: AppContext, address: str | None) -> bool:
+def _domain_matches_host(
+    context: AppContext, address: str | None, *, log_mismatch: bool = True
+) -> bool:
     """Whether the configured name currently points at this host.
 
     A receipt must never hand a customer a host name that resolves elsewhere.
@@ -601,7 +640,7 @@ def _domain_matches_host(context: AppContext, address: str | None) -> bool:
     if not expected:
         return False
     reading = check_domain(domain, expected)
-    if not reading.ok:
+    if not reading.ok and log_mismatch:
         log.warning(
             "receipt domain does not resolve to this host",
             extra={"context": {"domain": domain, "detail": reading.summary()}},
@@ -614,7 +653,13 @@ def receipt_context(context: AppContext) -> ReceiptContext:
     address = primary_ip(context.runner)
     relay = protocols.probe_service(protocols.SSH_WS, context.probe())
     domain_ok = _domain_matches_host(context, address.value)
-    payload_host = context.config.effective_payload_host if domain_ok else address.value
+    payload_host: str | None
+    if context.config.payload_host:
+        payload_host = context.config.payload_host
+    elif domain_ok:
+        payload_host = context.config.effective_payload_host
+    else:
+        payload_host = address.value
     dropbear_status: dropbear.DropbearStatus | None = None
     if dropbear.unit_installed(context.config):
         dropbear_status = dropbear.DropbearManager(context.config, context.runner).status()
@@ -680,6 +725,7 @@ def create_ssh_account(
             context.config.tz,
             context.now,
             dry_run=True,
+            theme=console.stream_theme(),
         )
     return build_ssh_receipt(
         result.account,
@@ -687,6 +733,7 @@ def create_ssh_account(
         receipt_context(context),
         context.config.tz,
         context.now,
+        theme=console.stream_theme(),
     )
 
 
@@ -758,6 +805,7 @@ def create_proxy_account(
         context.config.tz,
         context.now,
         dry_run=result.dry_run,
+        theme=console.stream_theme(),
     )
 
 
@@ -841,7 +889,8 @@ def proxy_connection_info(context: AppContext, protocol: Protocol, username: str
         receipt_context(context),
         context.config.tz,
         context.now,
-        heading=f"{protocol.label} CONNECTION INFORMATION - {account.username.upper()}",
+        heading=f"🔎 {protocol.label} CONNECTION INFORMATION - {account.username.upper()}",
+        theme=console.stream_theme(),
     )
 
 
@@ -979,7 +1028,8 @@ def proxy_account_detail(context: AppContext, protocol: Protocol, username: str)
     else:
         rows.append(("Usage", "not measured yet - run 'deizzen usage sample'"))
     width = max(len(label) for label, _ in rows)
-    return "\n".join(f"{label:<{width}}  {value}" for label, value in rows)
+    body = "\n".join(f"{label:<{width}}  {value}" for label, value in rows)
+    return f"👤 ACCOUNT DETAILS — {account.username}\n\n{body}"
 
 
 def proxy_session_entries(context: AppContext) -> list[tuple[Account, str]]:
@@ -1766,7 +1816,7 @@ def integration_plan_text(context: AppContext) -> str:
 def certificate_discovery_text(context: AppContext) -> str:
     """List certificate locations found for the configured domain."""
     options = discover_certificates(context.config, context.runner, filesystem=context.host_root)
-    lines = ["DEIZZEN ORBIT certificate discovery"]
+    lines = ["🛡 DEIZZEN ORBIT certificate discovery"]
     if context.config.primary_domain is None:
         lines.append("No primary domain is configured; set one before looking for a certificate.")
     if not options:
@@ -2414,7 +2464,7 @@ def welcome_manager(context: AppContext) -> welcome.WelcomeManager:
 
 def welcome_status_text(context: AppContext) -> str:
     status = welcome_manager(context).status()
-    lines = ["SSH WELCOME BANNER"]
+    lines = ["💬 SSH WELCOME BANNER"]
     configured = "yes" if status.configured else "no (set one with 'deizzen welcome set')"
     lines.append(f"Configured : {configured}")
     lines.append(f"Drop-in    : {status.drop_in_present and 'present' or 'absent'}")
@@ -2531,11 +2581,13 @@ def domain_set(context: AppContext, domain: str, path: Path | None = None) -> st
             when=context.now,
         )
     context.config = Config.load(context.config.paths.config_file)
-    address = primary_ip(context.runner)
+    ipv4 = primary_ip(context.runner)
+    ipv6 = primary_ipv6(context.runner)
+    expected = [value for value in (ipv4.value, ipv6.value) if value]
     lines = [f"Primary domain set to {value}."]
-    if address.available and address.value:
-        lines.append(f"Local primary address is {address.value}.")
-        result = check_domain(value, [address.value])
+    if expected:
+        lines.append("Local address(es): " + ", ".join(expected) + ".")
+        result = check_domain(value, expected)
         lines.append(result.summary())
         if result.answer.value == "unresolved":
             lines.append(
@@ -2552,8 +2604,9 @@ def domain_check(context: AppContext) -> str:
     domain = context.config.primary_domain
     if not domain:
         return "No primary domain configured; run 'deizzen domain set <name>' first."
-    address = primary_ip(context.runner)
-    expected = [address.value] if address.available and address.value else []
+    ipv4 = primary_ip(context.runner)
+    ipv6 = primary_ipv6(context.runner)
+    expected = [value for value in (ipv4.value, ipv6.value) if value]
     result = check_domain(domain, expected)
     return result.summary()
 
@@ -2564,7 +2617,7 @@ def nginx_manager(context: AppContext) -> nginx.NginxManager:
 
 def nginx_status_text(context: AppContext) -> str:
     status = nginx_manager(context).status()
-    lines = ["NGINX TLS FRONT END"]
+    lines = ["🛡 NGINX TLS FRONT END"]
     if not status.configured or status.settings is None:
         lines.append(f"State       : NOT CONFIGURED ({status.detail})")
         lines.append(
@@ -2855,7 +2908,7 @@ def relay_manager(context: AppContext) -> relay.RelayManager:
 def relay_status_text(context: AppContext) -> str:
     """Real unit and listener state, without touching either."""
     status = relay_manager(context).status()
-    lines = ["SSH-WEBSOCKET RELAY"]
+    lines = ["🔌 SSH-WEBSOCKET RELAY"]
     if not status.configured or status.settings is None:
         lines.append(f"State       : NOT CONFIGURED ({status.detail})")
         lines.append("To configure it without guessing at port ownership:")
@@ -3209,7 +3262,7 @@ def ssh_port_manager(context: AppContext) -> SshdPortManager:
 
 def ssh_port_status_text(context: AppContext) -> str:
     status = ssh_port_manager(context).status()
-    lines = ["SSH LISTENER"]
+    lines = ["🔑 SSH LISTENER"]
     lines.append(f"Port       : {status.port if status.port is not None else 'not detected'}")
     lines.append(f"Source     : {status.source}")
     lines.append(f"Service    : {status.service_unit or 'not found'}")
@@ -3265,7 +3318,7 @@ def ssh_set_port(context: AppContext, value: str) -> str:
 def ssh_ws_listener_status_text(context: AppContext) -> str:
     """State of the dedicated sshd listener the relay forwards to."""
     configured = context.config.ssh_ws_listener_port
-    lines = ["SSH-WEBSOCKET SSHD LISTENER"]
+    lines = ["🌐 SSH-WEBSOCKET SSHD LISTENER"]
     if configured is None:
         lines.append("State      : NOT CONFIGURED")
         lines.append(
@@ -3377,6 +3430,10 @@ def port_report(context: AppContext) -> str:
         "Xray VLESS": context.config.xray_vless_port,
         "Xray VMess": context.config.xray_vmess_port,
     }
+    if context.config.nginx_enabled:
+        wanted["Nginx TLS"] = context.config.nginx_port
+    if context.config.dropbear_port:
+        wanted["Dropbear"] = context.config.dropbear_port
     checks = check_ports(wanted.values())
     lines = ["Port   Service        State"]
     for (label, port), reading in zip(wanted.items(), checks, strict=True):

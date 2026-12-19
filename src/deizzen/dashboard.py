@@ -20,6 +20,7 @@ from pathlib import Path
 from . import console, navigation
 from .config import Config
 from .console import PLAIN, Theme
+from .models import Account, AccountStatus
 from .protocols import ProtocolStatus
 from .quotas import QuotaSummary
 from .sessions import SessionReading
@@ -63,6 +64,12 @@ class DashboardData:
     #: Measured per-account usage; separate from the server-wide traffic above.
     usage: UsageOverview = UsageOverview()
     quota: QuotaSummary = QuotaSummary()
+    #: Newest SSH accounts, shown on the compact dashboard card.
+    recent_accounts: tuple[Account, ...] = ()
+    #: Host used in the copy-ready payloads. ``None`` means use the configured
+    #: domain/payload host; the collector sets the public address when the
+    #: configured name does not resolve to this host.
+    payload_host: str | None = None
 
 
 def _percent(ratio: float | None) -> str:
@@ -101,16 +108,16 @@ def _server_rows(data: DashboardData, config: Config, theme: Theme) -> list[tupl
     snapshot = data.snapshot
     host = snapshot.host
     return [
-        ("OS", host.os_release_name),
-        ("Kernel", host.kernel),
-        ("CPU Model", host.cpu_model),
-        ("CPU Cores", theme.value(f"{host.cpu_cores} core(s)")),
-        ("Domain", _measured(config.primary_domain, theme, "not configured")),
-        ("IPv4 Address", _measured(snapshot.primary_address(), theme)),
-        ("IPv6 Address", _measured(snapshot.ipv6.value, theme, "not available")),
-        ("Uptime", theme.value(_uptime(snapshot.uptime_seconds))),
-        ("Load Average", _load(snapshot.load_average)),
-        ("Virtualisation", snapshot.virtualization.value or UNAVAILABLE),
+        ("🐧 OS", host.os_release_name),
+        ("🔩 Kernel", host.kernel),
+        ("🧠 CPU", host.cpu_model),
+        ("🛠 Cores", theme.value(f"{host.cpu_cores} core(s)")),
+        ("🌍 Domain", _measured(config.primary_domain, theme, "not configured")),
+        ("📍 Public IPv4", _measured(snapshot.primary_address(), theme)),
+        ("📍 Public IPv6", _measured(snapshot.ipv6.value, theme, "not available")),
+        ("🕒 Uptime", theme.value(_uptime(snapshot.uptime_seconds))),
+        ("📈 Load", _load(snapshot.load_average)),
+        ("🖥 Virtualisation", snapshot.virtualization.value or UNAVAILABLE),
     ]
 
 
@@ -154,10 +161,10 @@ def _performance_rows(data: DashboardData, theme: Theme) -> list[tuple[str, str]
         else theme.yellow(_sessions_text(sessions))
     )
     return [
-        ("CPU", cpu_cell),
-        ("RAM", memory_cell),
-        ("STORAGE", disk_cell),
-        ("ACTIVE DEVICES", devices),
+        ("🔥 CPU", cpu_cell),
+        ("💾 RAM", memory_cell),
+        ("💽 STORAGE", disk_cell),
+        ("📱 ACTIVE DEVICES", devices),
     ]
 
 
@@ -165,22 +172,22 @@ def _network_rows(data: DashboardData, theme: Theme) -> list[tuple[str, str]]:
     traffic = data.traffic
     if not traffic.available:
         server_rows = [
-            ("Daily Download", NOT_MEASURED),
-            ("Daily Upload", NOT_MEASURED),
-            ("Daily Total", NOT_MEASURED),
-            ("Monthly Total", NOT_MEASURED),
-            ("Lifetime Total", NOT_MEASURED),
-            ("Interface", f"{UNAVAILABLE} ({traffic.detail or 'no sample taken yet'})"),
+            ("📥 Download Today", NOT_MEASURED),
+            ("📤 Upload Today", NOT_MEASURED),
+            ("📊 Daily Total", NOT_MEASURED),
+            ("🗓 Monthly Total", NOT_MEASURED),
+            ("🔁 Lifetime Total", NOT_MEASURED),
+            ("🔌 Interface", f"{UNAVAILABLE} ({traffic.detail or 'no sample taken yet'})"),
         ]
     else:
         interface = ", ".join(traffic.interfaces) if traffic.interfaces else "baseline only"
         server_rows = [
-            ("Daily Download", theme.value(format_bytes(traffic.today.down_bytes))),
-            ("Daily Upload", theme.value(format_bytes(traffic.today.up_bytes))),
-            ("Daily Total", theme.value(format_bytes(traffic.today.total_bytes))),
-            ("Monthly Total", theme.value(format_bytes(traffic.month.total_bytes))),
-            ("Lifetime Total", theme.value(format_bytes(traffic.lifetime.total_bytes))),
-            ("Interface", theme.value(interface)),
+            ("📥 Download Today", theme.value(format_bytes(traffic.today.down_bytes))),
+            ("📤 Upload Today", theme.value(format_bytes(traffic.today.up_bytes))),
+            ("📊 Daily Total", theme.value(format_bytes(traffic.today.total_bytes))),
+            ("🗓 Monthly Total", theme.value(format_bytes(traffic.month.total_bytes))),
+            ("🔁 Lifetime Total", theme.value(format_bytes(traffic.lifetime.total_bytes))),
+            ("🔌 Interface", theme.value(interface)),
         ]
     return [*server_rows, *_account_rows(data, theme)]
 
@@ -196,9 +203,9 @@ def _account_rows(data: DashboardData, theme: Theme) -> list[tuple[str, str]]:
     over = data.quota.exhausted
     over_cell = theme.red(f"{len(over)} over quota") if over else theme.value("0 over quota")
     return [
-        ("Accounts Measured", measured),
-        ("Near Quota", theme.yellow(f"{len(near)} near quota") if near else "0 near quota"),
-        ("Over Quota", over_cell),
+        ("👥 Accounts Measured", measured),
+        ("🚨 Near Quota", theme.yellow(f"{len(near)} near quota") if near else "0 near quota"),
+        ("🚫 Over Quota", over_cell),
     ]
 
 
@@ -207,11 +214,11 @@ def _protocol_rows(data: DashboardData, theme: Theme) -> list[list[str]]:
     for status in data.protocols:
         state = status.state_label
         if status.active:
-            coloured = theme.green(state)
+            coloured = theme.green(f"🟢 {state}")
         elif state == "UNKNOWN":
-            coloured = theme.yellow(state)
+            coloured = theme.yellow(f"🟡 {state}")
         else:
-            coloured = theme.red(state)
+            coloured = theme.red(f"🔴 {state}")
         online = "-" if status.sessions is None else str(status.sessions)
         rows.append(
             [
@@ -225,30 +232,114 @@ def _protocol_rows(data: DashboardData, theme: Theme) -> list[list[str]]:
     return rows
 
 
-def _protocol_notes(data: DashboardData) -> list[str]:
-    notes: list[str] = [
-        "Server traffic is measured from interface counters; account figures come from "
-        "SSH connections and the Xray StatsService and are never derived from the server total."
-    ]
-    if any(status.spec.account_protocol is None for status in data.protocols):
-        notes.append(
-            "SSH-WS and Dropbear share the SSH account list: they are additional "
-            "transports for the same Linux credentials, not separate accounts."
+def _account_badge(account: Account, theme: Theme) -> str:
+    if account.status is AccountStatus.ACTIVE:
+        return theme.green("🟢 active")
+    if account.status is AccountStatus.SUSPENDED:
+        return theme.yellow("🟡 suspended")
+    if account.status is AccountStatus.EXPIRED:
+        return theme.red("🔴 expired")
+    if account.status is AccountStatus.PENDING:
+        return theme.yellow("🟡 pending")
+    return theme.dim(account.status.value)
+
+
+def recent_accounts_panel(
+    data: DashboardData, theme: Theme = PLAIN, width: int = console.DEFAULT_WIDTH
+) -> list[str]:
+    """The newest SSH accounts as a compact, phone-readable card."""
+    accounts = data.recent_accounts[:5]
+    if not accounts:
+        return console.boxed(
+            "🔑 RECENT SSH ACCOUNTS",
+            ["No SSH accounts yet. Create one from the SSH ACCOUNT MANAGEMENT menu."],
+            theme,
+            width,
         )
-    unavailable = [status for status in data.protocols if status.sessions is None]
-    if unavailable:
-        notes.append(
-            "Online: authenticated sessions per protocol. '-' means the source could "
-            "not be read (or no source exists); see ONLINE DEVICES / CONNECTIONS."
-        )
-    inactive = [status for status in data.protocols if not status.active]
-    if inactive:
-        notes.append(
-            "INACTIVE means the service is not running on this host, not that the "
-            "protocol is unavailable in DEIZZEN; UNKNOWN means the service state "
-            "could not be read and is not a claim either way."
-        )
-    return notes
+    rows: list[list[str]] = []
+    for account in accounts:
+        expiry = account.expires_on.isoformat() if account.expires_on else "never"
+        rows.append([account.username, _account_badge(account, theme), expiry])
+    return console.table(
+        ["Username", "Status", "Expires"],
+        rows,
+        theme,
+        width,
+        title="🔑 RECENT SSH ACCOUNTS",
+    )
+
+
+def _payload_host(data: DashboardData, config: Config) -> str | None:
+    if data.payload_host:
+        return data.payload_host
+    return config.effective_payload_host or config.primary_domain or data.snapshot.primary_address()
+
+
+def ready_payloads_block(
+    data: DashboardData, config: Config, theme: Theme = PLAIN, width: int = console.DEFAULT_WIDTH
+) -> list[str]:
+    """Both copy-ready payloads, outside a frame so Termux can copy them cleanly."""
+    from .receipt import build_http_custom_payload, build_nginx_payload
+
+    host = _payload_host(data, config)
+    port = (
+        config.nginx_port
+        if config.nginx_enabled
+        else (config.ssh_ws_port or config.nginx_port or 80)
+    )
+    rule = theme.dim("─" * max(20, width))
+    lines = [theme.cyan("🔗 READY PAYLOADS")]
+    if not host:
+        lines.append(theme.yellow("unavailable: no primary domain or public address is configured"))
+        return lines
+    payloads = (
+        ("📥 Payload 1 — GET WebSocket", build_http_custom_payload(host, config.ssh_ws_path)),
+        ("🔁 Payload 2 — CONNECT :GET", build_nginx_payload(host, port)),
+    )
+    clipped = False
+    for label, payload in payloads:
+        if console.visible_len(payload) > width:
+            payload = payload[: max(0, width - 1)] + "…"
+            clipped = True
+        lines.extend([rule, theme.label(label), payload])
+    lines.append(rule)
+    if clipped:
+        note = "Compact view; the full copy-ready payload is printed on the account receipt."
+        lines.extend(theme.dim(piece) for piece in console.wrap(note, width))
+    return lines
+
+
+_MENU_ICONS: dict[str, str] = {
+    "ssh": "🔐",
+    "protocol:trojan": "🔷",
+    "protocol:vless": "🚀",
+    "protocol:vmess": "💎",
+    "engagement": "📈",
+    "server": "🌐",
+    "bandwidth": "📊",
+    "online": "👥",
+    "diagnostics": "🔧",
+    "backup": "📦",
+    "settings": "🔒",
+    "exit": "🚪",
+    "more": "🌟",
+}
+
+
+def menu_lines(theme: Theme = PLAIN, width: int = console.DEFAULT_WIDTH) -> list[str]:
+    """The unchanged main menu, with the reference icons and two columns."""
+    labels = []
+    for option in navigation.MAIN_MENU:
+        prefix = f"[{int(option.key):02d}]"
+        labels.append(option.render().replace(prefix, f"{prefix} {_MENU_ICONS[option.action]}", 1))
+    lines = console.columns(tuple(labels), theme=theme, width=width - 4, count=2)
+    lines.append("")
+    lines.append(theme.cyan(navigation.MORE_ACTIONS.render().replace("[L]", "[L] 🌟", 1)))
+    return lines
+
+
+def menu_panel(theme: Theme = PLAIN, width: int = console.DEFAULT_WIDTH) -> list[str]:
+    return console.boxed("🧭 MAIN MENU", menu_lines(theme, width), theme, width)
 
 
 def server_panel(
@@ -277,18 +368,8 @@ def protocol_table(
         _protocol_rows(data, theme),
         theme,
         width,
-        title="PROTOCOL & SERVICE STATUS",
-        notes=[theme.dim(note) for note in _protocol_notes(data)],
+        title="📊 PROTOCOL & SERVICE STATUS",
     )
-
-
-def menu_panel(theme: Theme = PLAIN, width: int = console.DEFAULT_WIDTH) -> list[str]:
-    lines = console.columns(
-        navigation.labels(navigation.MAIN_MENU), theme=theme, width=width - 4, count=2
-    )
-    lines.append("")
-    lines.append(theme.cyan(navigation.MORE_ACTIONS.render()))
-    return console.boxed("MAIN MENU", lines, theme, width)
 
 
 def _problems(data: DashboardData, config: Config) -> list[str]:
@@ -326,9 +407,9 @@ def render_dashboard(
     blocks.append(
         "\n".join(
             console.banner(
-                "DEIZZEN ORBIT",
-                "VPS MANAGEMENT CONSOLE",
-                "Online",
+                "🚀 DEIZZEN ORBIT │ VPS CONSOLE",
+                "",
+                "ONLINE",
                 theme,
                 width,
                 left=f"◷ {clock}",
@@ -339,14 +420,27 @@ def render_dashboard(
     blocks.append("\n".join(server_panel(data, config, theme, width)))
     blocks.append("\n".join(performance_panel(data, theme, width)))
     blocks.append("\n".join(network_panel(data, theme, width)))
+    blocks.append(
+        "\n".join(
+            console.wrap(
+                theme.dim(
+                    "Server traffic is measured from interface counters; account figures "
+                    "come from SSH and Xray and are never derived from the server total."
+                ),
+                width,
+            )
+        )
+    )
     blocks.append("\n".join(protocol_table(data, theme, width)))
+    blocks.append("\n".join(recent_accounts_panel(data, theme, width)))
+    blocks.append("\n".join(ready_payloads_block(data, config, theme, width)))
 
     problems = _problems(data, config)
     if problems:
         blocks.append(
             "\n".join(
                 console.boxed(
-                    "COLLECTION PROBLEMS",
+                    "🩺 COLLECTION PROBLEMS",
                     [theme.yellow(f"- {issue}") for issue in problems],
                     theme,
                     width,
@@ -355,28 +449,15 @@ def render_dashboard(
         )
 
     blocks.append("\n".join(menu_panel(theme, width)))
-    status = "  |  ".join(
+    db_state = "OK" if data.database.healthy else "PROBLEM"
+    status = "  │  ".join(
         [
-            theme.dim(f"DB {data.database.label()}"),
-            theme.dim(f"TZ {config.timezone}"),
-            theme.dim(config.environment),
+            theme.cyan("👑 Powered by DEIZZEN"),
+            theme.dim(f"DB: {db_state}"),
+            theme.dim(f"TZ: {config.timezone}"),
         ]
     )
     if config.dry_run:
-        status += "  |  " + theme.yellow("DRY RUN - no host change will be made")
-    blocks.append(
-        "\n".join(
-            console.boxed(
-                "",
-                [
-                    theme.cyan("★ Powered by DEIZZEN")
-                    + "   |   "
-                    + theme.cyan("♛ Prepared by DEIZZEN"),
-                    status,
-                ],
-                theme,
-                width,
-            )
-        )
-    )
+        status += "  │  " + theme.yellow("DRY RUN - no host change will be made")
+    blocks.append("\n".join(console.boxed("", [status], theme, width)))
     return "\n\n".join(blocks)
