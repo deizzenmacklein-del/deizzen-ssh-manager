@@ -29,7 +29,7 @@ class HybridRunner:
     def run(self, command: Command) -> CommandResult:
         self.commands.append(command)
         if command.argv[0] == "systemctl":
-            if self.fail_reload and command.argv[1] == "reload":
+            if self.fail_reload and command.argv[1] in {"reload", "start"}:
                 return CommandResult(command=command, returncode=1, stderr="reload failed")
             return CommandResult(command=command, returncode=0)
         return SubprocessRunner().run(command)

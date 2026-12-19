@@ -494,11 +494,32 @@ class NginxManager:
                 "systemctl", "reload", "nginx", description="reload Nginx", env={"LC_ALL": "C"}
             )
         )
-        if not result.ok:
-            raise BackendError(
-                f"Nginx configuration is valid but the reload failed: "
-                f"{result.output() or 'systemctl reload nginx failed'}"
+        if result.ok:
+            return
+        # A freshly installed package is not always enabled or started. Start
+        # it now; a real port conflict shows up in the start error text.
+        started = self.runner.run(
+            Command.of(
+                "systemctl", "start", "nginx", description="start Nginx", env={"LC_ALL": "C"}
             )
+        )
+        if started.ok:
+            self.runner.run(
+                Command.of(
+                    "systemctl",
+                    "enable",
+                    "nginx",
+                    description="enable Nginx at boot",
+                    env={"LC_ALL": "C"},
+                )
+            )
+            return
+        raise BackendError(
+            f"Nginx configuration is valid but the reload failed: "
+            f"{result.output() or 'systemctl reload nginx failed'}; "
+            f"starting Nginx also failed: "
+            f"{started.output() or 'systemctl start nginx failed'}"
+        )
 
     def _check_certificate(self, settings: NginxSettings) -> None:
         if not settings.tls:

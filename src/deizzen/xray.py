@@ -597,7 +597,52 @@ class XrayEngine:
                 self._check_port_available(document, port, self.tag_for(protocol))
                 raw["port"] = port
             self._apply_managed_transport(raw, protocol)
+        self._align_managed_inbounds(document)
         return self._stage(document)
+
+    def stage_repair_managed(self) -> ConfigTransaction | None:
+        """Align existing managed inbounds with the saved settings.
+
+        Returns ``None`` when nothing needs to change. The candidate is still
+        validated by the engine before it can replace the live file.
+        """
+        if not self.config_file.exists():
+            return None
+        document = self.load()
+        before = json.dumps(document, sort_keys=True)
+        self._align_managed_inbounds(document)
+        if json.dumps(document, sort_keys=True) == before:
+            return None
+        return self._stage(document)
+
+    def _align_managed_inbounds(self, document: dict[str, Any]) -> None:
+        """Bring existing managed inbounds in line with the saved settings.
+
+        Xray validates the whole document. An older inbound that names a
+        certificate file which no longer exists, or that still carries TLS on a
+        loopback WebSocket, blocks every later repair. Aligning the managed
+        inbounds first makes the candidate valid before it is checked.
+        """
+        cert = self._config.xray_tls_cert
+        key = self._config.xray_tls_key
+        for protocol in PROXY_PROTOCOLS:
+            raw = self._find_inbound(document, self.tag_for(protocol))
+            if raw is None or str(raw.get("protocol", "")).lower() != protocol.value:
+                continue
+            if self._config.nginx_enabled:
+                self._apply_managed_transport(raw, protocol)
+                continue
+            if cert is None or key is None:
+                continue
+            stream = raw.get("streamSettings")
+            if not isinstance(stream, dict) or stream.get("security") != "tls":
+                continue
+            tls = stream.get("tlsSettings")
+            if not isinstance(tls, dict):
+                tls = {}
+            tls["certificates"] = [{"certificateFile": str(cert), "keyFile": str(key)}]
+            stream["tlsSettings"] = tls
+            raw["streamSettings"] = stream
 
     def stage_api(self) -> ConfigTransaction:
         """Create the loopback API and statistics plumbing without an inbound.

@@ -569,7 +569,16 @@ def _validate_config(config: Config, runner: CommandRunner) -> None:
         text = config.xray_config.read_text(encoding="utf-8")
     except OSError as exc:
         raise BackendError(f"cannot read {config.xray_config}: {exc}") from exc
-    engine.validate_text(text)
+    try:
+        engine.validate_text(text)
+    except BackendError:
+        # An older managed inbound can name a certificate file that no longer
+        # exists or keep TLS where the saved settings now use Nginx. Repair
+        # only the managed inbounds, then validate again.
+        repaired = engine.stage_repair_managed()
+        if repaired is None:
+            raise
+        engine.commit(repaired)
 
 
 def provision_xray(

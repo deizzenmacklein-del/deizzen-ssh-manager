@@ -624,27 +624,26 @@ def _atomic_write(path: Path, text: str, mode: int = 0o644) -> None:
         raise
 
 
-def _listen_address(host: str) -> str:
-    value = host.strip()
+def _listen_address(host: str, port: int) -> str:
+    """One explicit ListenAddress value for a preserved main binding."""
+    value = host.strip().strip("[]")
     if value in {"", "*", "0.0.0.0"}:
-        return "0.0.0.0"
-    if value == "::":
-        return "[::]"
+        value = "0.0.0.0"
     if ":" in value:
-        return f"[{value}]"
-    return value
+        return f"[{value}]:{port}"
+    return f"{value}:{port}"
 
 
-def _ws_block(port: int, preserve: tuple[str, ...]) -> str:
+def _ws_block(port: int, preserve: tuple[str, ...], base: int) -> str:
     # A single explicit Loopback ListenAddress would replace sshd's default
     # wildcard listener, potentially locking the administrator out of the main
     # SSH port. When no ListenAddress exists yet, the addresses sshd is really
-    # listening on are written **without a port**, so they continue to apply to
-    # the main Port and move with a later port change. The relay listener has an
-    # explicit port and is therefore unaffected by those wildcard entries.
+    # listening on are written with the main port, so the main listener keeps
+    # its exact address and port whatever the default port of the host is. The
+    # relay listener is loopback-only.
     lines = [WS_LISTENER_BEGIN]
     for host in preserve:
-        lines.append(f"ListenAddress {_listen_address(host)}")
+        lines.append(f"ListenAddress {_listen_address(host, base)}")
     lines.append(f"ListenAddress 127.0.0.1:{port}")
     lines.append(WS_LISTENER_END)
     return "\n".join(lines) + "\n"
@@ -1112,7 +1111,7 @@ class SshdPortManager:
                     "be read. Keep sshd running and install 'ss', or add a ListenAddress to "
                     "sshd_config before adding the relay listener."
                 )
-        block = _ws_block(port, preserve)
+        block = _ws_block(port, preserve, base)
         drop_in = self.ws_listener_path
         previous: dict[Path, tuple[str, int] | None] = {}
         if _has_include_for(self.config_path, drop_in):
