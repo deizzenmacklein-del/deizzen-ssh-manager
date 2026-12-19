@@ -79,6 +79,7 @@ def make_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> commands.Ap
     monkeypatch.setenv("DEIZZEN_LOG_DIR", str(paths.log_dir))
     monkeypatch.setenv("DEIZZEN_SECRETS_DIR", str(paths.secrets_dir))
     monkeypatch.setenv("DEIZZEN_SYSTEMD_DIR", str(paths.systemd_dir))
+    monkeypatch.setenv("DEIZZEN_SSHD_CONFIG", str(sshd_config))
     return commands.AppContext(
         config=config,
         database=Database(paths.database_file),
@@ -169,6 +170,9 @@ def test_components_are_configured_in_dependency_order(
         "schedule.install",
     ]
     assert (context.config.paths.config_file.parent / "tls" / "privkey.pem").is_file()
+    # The setup reloads the settings file after TLS; the reload must keep the
+    # redirected sshd_config, or the tunnel policy writes to the real host.
+    assert context.config.paths.sshd_config == tmp_path / "ssh" / "sshd_config"
 
 
 def test_trojan_is_skipped_when_no_certificate_exists(

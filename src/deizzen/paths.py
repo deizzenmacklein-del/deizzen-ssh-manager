@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 ENV_CONFIG = "DEIZZEN_CONFIG"
@@ -18,6 +18,7 @@ ENV_LOG_DIR = "DEIZZEN_LOG_DIR"
 ENV_DB = "DEIZZEN_DB"
 ENV_SECRETS_DIR = "DEIZZEN_SECRETS_DIR"
 ENV_SYSTEMD_DIR = "DEIZZEN_SYSTEMD_DIR"
+ENV_SSHD_CONFIG = "DEIZZEN_SSHD_CONFIG"
 
 DEFAULT_CONFIG_FILE = Path("/etc/deizzen/deizzen.yaml")
 DEFAULT_STATE_DIR = Path("/var/lib/deizzen")
@@ -27,6 +28,8 @@ DEFAULT_LOG_DIR = Path("/var/log/deizzen")
 DEFAULT_SECRETS_DIR = Path("/etc/deizzen/secrets")
 #: Where the six DEIZZEN-owned systemd units are installed.
 DEFAULT_SYSTEMD_DIR = Path("/etc/systemd/system")
+#: sshd reads its managed drop-ins from the directory next to this file.
+DEFAULT_SSHD_CONFIG = Path("/etc/ssh/sshd_config")
 #: DEIZZEN manages one marked block in this file. Other lines are preserved.
 DEFAULT_LIMITS_FILE = Path("/etc/security/limits.d/deizzen.conf")
 DEFAULT_PAM_DIR = Path("/etc/pam.d")
@@ -42,7 +45,7 @@ class Paths:
     state_dir: Path = DEFAULT_STATE_DIR
     log_dir: Path = DEFAULT_LOG_DIR
     secrets_dir: Path = DEFAULT_SECRETS_DIR
-    sshd_config: Path = field(default_factory=lambda: Path("/etc/ssh/sshd_config"))
+    sshd_config: Path = DEFAULT_SSHD_CONFIG
     limits_file: Path = DEFAULT_LIMITS_FILE
     pam_dir: Path = DEFAULT_PAM_DIR
     #: A missing session-records file means no limit is enforced, which is why
@@ -74,6 +77,7 @@ class Paths:
             state_dir=Path(env.get(ENV_STATE_DIR) or DEFAULT_STATE_DIR),
             log_dir=Path(env.get(ENV_LOG_DIR) or DEFAULT_LOG_DIR),
             secrets_dir=Path(env.get(ENV_SECRETS_DIR) or DEFAULT_SECRETS_DIR),
+            sshd_config=Path(env.get(ENV_SSHD_CONFIG) or DEFAULT_SSHD_CONFIG),
             systemd_dir=Path(env.get(ENV_SYSTEMD_DIR) or DEFAULT_SYSTEMD_DIR),
         )
 

@@ -282,6 +282,13 @@ def test_systemd_unit_directory_can_be_redirected(tmp_path: Path) -> None:
     assert config.paths.systemd_dir == systemd
 
 
+def test_sshd_config_can_be_redirected(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "deizzen.yaml", "primary_domain: panel.example.com\n")
+    sshd_config = tmp_path / "ssh" / "sshd_config"
+    config = Config.load(path, environ={"DEIZZEN_SSHD_CONFIG": str(sshd_config)})
+    assert config.paths.sshd_config == sshd_config
+
+
 # --------------------------------------------------------------------------- #
 # Phase 8: relay, Nginx and welcome banner settings
 # --------------------------------------------------------------------------- #
