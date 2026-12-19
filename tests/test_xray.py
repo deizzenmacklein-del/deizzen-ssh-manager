@@ -185,6 +185,38 @@ def test_setup_creates_the_api_policy_and_managed_inbound(
     assert inbound.clients == 0
 
 
+def test_setup_adds_a_freedom_outbound_that_prefers_ipv4(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, _runner, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    document = json.loads(xray.config_file.read_text(encoding="utf-8"))
+    freedom = [item for item in document["outbounds"] if item["protocol"] == "freedom"]
+    assert freedom == [
+        {
+            "protocol": "freedom",
+            "tag": "direct",
+            "settings": {"domainStrategy": "UseIPv4"},
+        }
+    ]
+
+
+def test_plain_vless_and_vmess_use_websocket_without_tls(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, _runner, _ = engine
+    xray.commit(xray.stage_setup(Protocol.VLESS))
+    xray.commit(xray.stage_setup(Protocol.VMESS))
+    document = json.loads(xray.config_file.read_text(encoding="utf-8"))
+    for tag in ("deizzen-vless", "deizzen-vmess"):
+        inbound = next(item for item in document["inbounds"] if item["tag"] == tag)
+        assert inbound["streamSettings"] == {
+            "network": "ws",
+            "security": "none",
+            "wsSettings": {"path": "/orbit"},
+        }
+
+
 def test_stage_api_creates_a_valid_engine_without_a_proxy_inbound(
     engine: tuple[XrayEngine, FakeXrayRunner, Config],
 ) -> None:

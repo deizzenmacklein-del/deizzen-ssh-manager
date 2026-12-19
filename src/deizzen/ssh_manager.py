@@ -29,7 +29,7 @@ from pathlib import Path
 
 from . import netcheck
 from .config import Config
-from .errors import BackendError, ValidationError, VerificationError
+from .errors import BackendError, DeizzenError, ValidationError, VerificationError
 from .logsetup import get_logger
 from .run import Command, CommandRunner
 from .services import ServiceProbe, ServiceSpec, ServiceState
@@ -357,6 +357,95 @@ def _resolve_ssh_port(
         source=str(config_path),
         detail="no Port directive found; sshd falls back to its compiled-in default",
     )
+
+
+def find_sshd_binary(binary: str | None = None) -> str | None:
+    """Locate the sshd binary used for read-only ``sshd -T`` queries."""
+    if binary:
+        return binary
+    found = shutil.which("sshd")
+    if found:
+        return found
+    for candidate in ("/usr/sbin/sshd", "/usr/local/sbin/sshd"):
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def sshd_effective_settings(
+    config_path: Path,
+    runner: CommandRunner,
+    *,
+    binary: str | None = None,
+) -> dict[str, list[str]] | None:
+    """Return ``sshd -T`` settings, or ``None`` when sshd cannot be asked.
+
+    Ubuntu ships no active ``Port`` line, so the effective port and the
+    forwarding policy only exist in the daemon's merged view. This is a
+    read-only query; it never validates or applies a configuration.
+    """
+    executable = find_sshd_binary(binary)
+    if executable is None:
+        return None
+    try:
+        result = runner.run(
+            Command.of(
+                executable,
+                "-T",
+                "-f",
+                str(config_path),
+                description="read effective SSH settings",
+                env={"LC_ALL": "C"},
+            )
+        )
+    except DeizzenError:
+        return None
+    if not result.ok:
+        return None
+    settings: dict[str, list[str]] = {}
+    for raw in result.stdout.splitlines():
+        fields = raw.split(None, 1)
+        if len(fields) == 2:
+            settings.setdefault(fields[0].lower(), []).append(fields[1].strip())
+    return settings
+
+
+def effective_ssh_port(
+    config_path: Path,
+    runner: CommandRunner,
+    *,
+    exclude: Iterable[int] = (),
+    binary: str | None = None,
+) -> int | None:
+    """The port sshd itself reports, excluding any relay-only listener."""
+    settings = sshd_effective_settings(config_path, runner, binary=binary)
+    if settings is None:
+        return None
+    excluded = set(exclude)
+    for value in settings.get("port", []):
+        if value.isdigit():
+            port = int(value)
+            if port not in excluded:
+                return port
+    return None
+
+
+def forwarding_policy(
+    settings: Mapping[str, Sequence[str]] | None,
+) -> tuple[bool | None, str]:
+    """Whether TCP forwarding is allowed, and the effective values behind it.
+
+    ``DisableForwarding yes`` overrides ``AllowTcpForwarding``. sshd defaults to
+    forwarding enabled when neither keyword is present in its merged view.
+    """
+    if settings is None:
+        return None, "sshd -T could not be read"
+    allow = (settings.get("allowtcpforwarding") or ["yes"])[-1].lower()
+    disabled = (settings.get("disableforwarding") or ["no"])[-1].lower()
+    detail = f"allowtcpforwarding={allow}, disableforwarding={disabled}"
+    if disabled in {"yes", "true", "on", "1"} or allow == "no":
+        return False, detail
+    return True, detail
 
 
 # --------------------------------------------------------------------------- #
@@ -749,14 +838,9 @@ class SshdPortManager:
         return self.config.paths.sshd_config
 
     def _sshd(self) -> str:
-        if self._binary:
-            return self._binary
-        found = shutil.which("sshd")
-        if found:
+        found = find_sshd_binary(self._binary)
+        if found is not None:
             return found
-        for candidate in ("/usr/sbin/sshd", "/usr/local/sbin/sshd"):
-            if Path(candidate).is_file():
-                return candidate
         raise BackendError(
             "the sshd binary was not found; install the OpenSSH server or put sshd on PATH"
         )

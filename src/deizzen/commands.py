@@ -34,7 +34,12 @@ from .acme import issue_certificate, renew_certificate
 from .audit import AuditLog, OperationLog
 from .auth import Admin, AuthError, Permission, Role
 from .backup import BackupEntry, BackupManager, BackupResult, RestoreResult, Verification
-from .certificates import CertificateChange, apply_certificate
+from .certificates import (
+    CertificateChange,
+    apply_certificate,
+    publish_certificate,
+    validate_pair,
+)
 from .clientconfig import DEFAULT_SOCKS_PORT, render_client_config
 from .config import Config
 from .config_writer import write_setting, write_settings
@@ -512,7 +517,9 @@ def _online_accounts(context: AppContext, sessions: SessionReading) -> int:
 def diagnostics_report(context: AppContext) -> tuple[str, bool]:
     """Return the rendered checks and whether any of them failed."""
     snapshot = collect_snapshot(context.runner, cpu_interval=0.05)
-    checks = run_diagnostics(context.config, context.database, snapshot, context.probe())
+    checks = run_diagnostics(
+        context.config, context.database, snapshot, context.probe(), context.runner
+    )
     return f"{format_checks(checks)}\n\nSummary: {summarise(checks)}", has_failures(checks)
 
 
@@ -1837,18 +1844,37 @@ def configure_certificate(
     services: str = "both",
     restart: bool = False,
 ) -> str:
-    """Validate and save one certificate pair for Nginx and/or Xray."""
+    """Validate and save one certificate pair for Nginx and/or Xray.
+
+    The managed Xray unit runs as an unprivileged service account. Certbot and
+    CyberPanel keep their private keys root-only, so a pair used by the engine
+    is first copied into DEIZZEN's own store with a group-readable key. Nginx
+    alone keeps the original paths, because its master process is root.
+    """
     context.require_privileges(Permission.SETTINGS_WRITE)
     context.migrate()
+    source_cert = Path(cert)
+    source_key = Path(key)
+    publication_warnings: tuple[str, ...] = ()
+    if services in {"both", "xray"} and not context.dry_run:
+        validate_pair(source_cert, source_key, context.runner)
+        publication = publish_certificate(context.config, source_cert, source_key)
+        source_cert, source_key = publication.cert, publication.key
+        publication_warnings = publication.warnings
     change: CertificateChange = apply_certificate(
         context.config,
         context.runner,
-        cert=Path(cert),
-        key=Path(key),
+        cert=source_cert,
+        key=source_key,
         services=services,
         restart=restart,
         dry_run=context.dry_run,
     )
+    if publication_warnings:
+        change = replace(
+            change,
+            warnings=tuple(dict.fromkeys((*change.warnings, *publication_warnings))),
+        )
     if not context.dry_run:
         with context.database.session() as connection:
             AuditLog(connection, context.config.environment).record(
@@ -2471,6 +2497,7 @@ def domain_set(context: AppContext, domain: str, path: Path | None = None) -> st
             detail=f"primary domain changed from {previous} to {value}",
             when=context.now,
         )
+    context.config = Config.load(context.config.paths.config_file)
     address = primary_ip(context.runner)
     lines = [f"Primary domain set to {value}."]
     if address.available and address.value:
@@ -2862,6 +2889,180 @@ def relay_restart(context: AppContext) -> str:
                 when=context.now,
             )
     return change.summary()
+
+
+def relay_configure(
+    context: AppContext,
+    *,
+    port: str | int | None = None,
+    listener_port: str | int | None = None,
+    bind: str | None = None,
+    path: str | None = None,
+) -> str:
+    """Set the relay ports, bind address and path in one validated change.
+
+    All four values belong together: changing the target listener without the
+    unit (or the path without a restart) leaves a relay that answers on the old
+    URL. The unit is rewritten only when it already exists; a failed apply puts
+    the previous configuration and sshd listener back and reinstalls the old
+    unit, so a partial change cannot be left behind.
+    """
+    context.require_privileges(Permission.SETTINGS_WRITE)
+    context.migrate()
+    if port is None and listener_port is None and bind is None and path is None:
+        raise ValidationError(
+            "nothing to configure; pass at least one of --port, --listener-port, --bind or --path"
+        )
+    config = context.config
+
+    def number(value: str | int | None, label: str, current: int | None) -> int | None:
+        if value is None:
+            return current
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(f"{label} must be a number between 1 and 65535") from exc
+        if not 1 <= parsed <= 65535:
+            raise ValidationError(f"{label} must be between 1 and 65535")
+        return parsed
+
+    public = number(port, "the relay port", config.ssh_ws_port)
+    listener = number(listener_port, "the relay listener port", config.ssh_ws_listener_port)
+    selected_bind = bind if bind is not None else config.ssh_ws_bind
+    selected_path = path if path is not None else config.ssh_ws_path
+    if public is None or listener is None:
+        raise ValidationError(
+            "the relay needs both ssh_ws_port and ssh_ws_listener_port; supply the missing "
+            "value with --port and --listener-port"
+        )
+    old_public = config.ssh_ws_port
+    old_listener = config.ssh_ws_listener_port
+    old_relay = config.ssh_ws_relay_port
+    old_values: dict[str, object] = {
+        "ssh_ws_port": old_public,
+        "ssh_ws_listener_port": old_listener,
+        "ssh_ws_bind": config.ssh_ws_bind,
+        "ssh_ws_path": config.ssh_ws_path,
+        "ssh_ws_relay_port": old_relay,
+    }
+    if config.nginx_enabled and public != old_public:
+        raise ValidationError(
+            "Nginx owns the public port while nginx_enabled is true; change its listen "
+            "port and ssh_ws_port together, then run 'deizzen nginx apply'"
+        )
+    if public != old_public and old_relay is not None and old_relay != old_public:
+        raise ValidationError(
+            f"the relay listens on ssh_ws_relay_port {old_relay}, not the public port "
+            f"{old_public}; change ssh_ws_relay_port in deizzen.yaml and reinstall the "
+            "relay before changing the public port"
+        )
+    if public == old_public:
+        new_relay = old_relay
+    elif old_relay is None or old_relay == old_public:
+        new_relay = public
+    else:  # pragma: no cover - guarded above
+        new_relay = old_relay
+    proposed = replace(
+        config,
+        ssh_ws_port=public,
+        ssh_ws_listener_port=listener,
+        ssh_ws_bind=selected_bind,
+        ssh_ws_path=selected_path,
+        ssh_ws_relay_port=new_relay,
+    )
+    relay.RelaySettings.from_config(proposed)
+    if public != old_public and check_ports([public])[0].in_use:
+        raise ValidationError(
+            f"port {public} is already listening; stop the service that owns it or choose "
+            "another port"
+        )
+    listener_changed = listener != old_listener
+    if listener_changed and check_ports([listener])[0].in_use:
+        raise ValidationError(
+            f"listener port {listener} is already listening; stop that service or choose "
+            "another port"
+        )
+    unit_exists = (config.paths.systemd_dir / relay.UNIT).is_file()
+    if context.dry_run:
+        changes = []
+        for label, before, after in (
+            ("public port", old_public, public),
+            ("listener port", old_listener, listener),
+            ("bind", config.ssh_ws_bind, selected_bind),
+            ("path", config.ssh_ws_path, selected_path),
+        ):
+            if before != after:
+                changes.append(f"{label} {before} -> {after}")
+        return (
+            "DRY RUN: would set "
+            + "; ".join(changes)
+            + (", rewrite and restart the relay unit" if unit_exists else ", save deizzen.yaml")
+        )
+
+    manager = ssh_port_manager(context)
+    values: dict[str, object] = {
+        "ssh_ws_port": public,
+        "ssh_ws_listener_port": listener,
+        "ssh_ws_bind": selected_bind,
+        "ssh_ws_path": selected_path,
+    }
+    if public != old_public and new_relay != old_relay:
+        values["ssh_ws_relay_port"] = new_relay
+    config_written = False
+
+    def restore() -> None:
+        if listener_changed:
+            with contextlib.suppress(Exception):
+                if old_listener is None:
+                    manager.remove_ws_listener(listener)
+                else:
+                    manager.add_ws_listener(old_listener)
+        if config_written:
+            with contextlib.suppress(Exception):
+                write_settings(config, old_values)
+        if unit_exists:
+            with contextlib.suppress(Exception):
+                relay.RelayManager(
+                    config,
+                    context.runner,
+                    unit_dir=config.paths.systemd_dir,
+                    python=relay.relay_python(),
+                ).install()
+
+    try:
+        if listener_changed:
+            manager.add_ws_listener(listener)
+        write_settings(config, values)
+        config_written = True
+        context.config = Config.load(config.paths.config_file)
+        if unit_exists:
+            relay_install(context)
+    except Exception:
+        restore()
+        context.config = Config.load(config.paths.config_file)
+        raise
+    with context.database.session() as connection:
+        AuditLog(connection, context.config.environment).record(
+            actor=context.actor,
+            action="relay.configure",
+            target=relay.UNIT,
+            outcome="success",
+            detail=(
+                f"public={public}; listener=127.0.0.1:{listener}; "
+                f"bind={selected_bind}; path={selected_path}"
+            ),
+            when=context.now,
+        )
+    context.config = Config.load(config.paths.config_file)
+    return (
+        f"Relay configuration saved: public {public}, listener 127.0.0.1:{listener}, "
+        f"bind {selected_bind}, path {selected_path}."
+        + (
+            " The unit was rewritten and restarted."
+            if unit_exists
+            else " Install it with 'deizzen relay install'."
+        )
+    )
 
 
 def relay_set_port(context: AppContext, value: str) -> str:

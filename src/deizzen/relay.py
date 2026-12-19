@@ -500,8 +500,11 @@ def _parse_request(raw: bytes, path: str) -> Request:
         # so it cannot be turned into an open proxy.
         _validate_connect_target(target)
         return request
-    if method != "GET":
-        raise ProtocolError("only a WebSocket GET request or CONNECT is accepted")
+    # HTTP Custom and HTTP Injector payloads commonly use GET, but some send
+    # POST or HEAD before switching the connection to a raw SSH byte stream.
+    # The request body is irrelevant; only the upgrade headers and path count.
+    if method not in {"GET", "POST", "HEAD"}:
+        raise ProtocolError("only a WebSocket GET, POST or HEAD request or CONNECT is accepted")
     if request.target.split("?", 1)[0] != path:
         raise ProtocolError(f"this relay only serves {path}")
     if headers.get("upgrade", "").lower() != "websocket":
@@ -510,8 +513,12 @@ def _parse_request(raw: bytes, path: str) -> Request:
         token.strip().lower() for token in headers.get("connection", "").split(",")
     }:
         raise ProtocolError("Connection: Upgrade is required")
-    if headers.get("sec-websocket-version") != "13":
-        raise ProtocolError("only WebSocket version 13 is supported")
+    websocket_key = headers.get("sec-websocket-key")
+    if websocket_key is not None:
+        _validate_key(websocket_key)
+        websocket_version = headers.get("sec-websocket-version")
+        if websocket_version is not None and websocket_version != "13":
+            raise ProtocolError("only WebSocket version 13 is supported")
     return request
 
 
@@ -538,7 +545,7 @@ def _validate_key(value: str) -> None:
 
 
 async def _read_websocket_frame(
-    reader: asyncio.StreamReader, *, max_payload: int = MAX_FRAME_BYTES
+    reader: _ReplayReader, *, max_payload: int = MAX_FRAME_BYTES
 ) -> tuple[int, bool, bytes]:
     header = await reader.readexactly(2)
     first, second = header[0], header[1]
@@ -580,7 +587,7 @@ def _frame(opcode: int, payload: bytes = b"") -> bytes:
 
 
 async def _pump_client_to_target(
-    reader: asyncio.StreamReader,
+    reader: _ReplayReader,
     target: asyncio.StreamWriter,
     websocket: asyncio.StreamWriter,
     idle_timeout: float,
@@ -609,7 +616,7 @@ async def _pump_client_to_target(
 
 
 async def _raw_pump(
-    reader: asyncio.StreamReader,
+    reader: asyncio.StreamReader | _ReplayReader,
     writer: asyncio.StreamWriter,
     idle_timeout: float,
 ) -> None:
@@ -638,6 +645,63 @@ async def _pump_target_to_client(
             return
         writer.write(_frame(0x2, chunk))
         await writer.drain()
+
+
+async def _client_speaks_raw_ssh(
+    reader: asyncio.StreamReader, *, key_present: bool, timeout: float = 2.0
+) -> tuple[bool, _ReplayReader]:
+    """Whether the bytes after the 101 belong to a raw SSH stream.
+
+    Clients that send ``Sec-WebSocket-Key`` are normally RFC 6455 framed, but
+    HTTP Custom payloads may also include the key for a CDN and then send the
+    plain ``SSH-2.0-...`` identification string. The initial bytes are read
+    once and replayed into the chosen pump, so no byte is lost. With no key,
+    the connection is raw by definition and no wait is needed.
+    """
+    if not key_present:
+        return True, _ReplayReader(reader, b"")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    prefix = b"SSH-"
+    data = b""
+    while loop.time() < deadline and len(data) < len(prefix):
+        remaining = deadline - loop.time()
+        try:
+            chunk = await asyncio.wait_for(reader.read(len(prefix) - len(data)), remaining)
+        except asyncio.TimeoutError:
+            break
+        if not chunk:
+            break
+        data += chunk
+        if not prefix.startswith(data):
+            return False, _ReplayReader(reader, data)
+    # A framed client may legitimately wait for the server banner first, so a
+    # timeout keeps the RFC 6455 path rather than guessing raw.
+    return data.startswith(prefix), _ReplayReader(reader, data)
+
+
+class _ReplayReader:
+    """Replay bytes already read before delegating to the socket reader."""
+
+    def __init__(self, reader: asyncio.StreamReader, prefix: bytes) -> None:
+        self._reader = reader
+        self._prefix = prefix
+
+    async def read(self, n: int = -1) -> bytes:
+        if self._prefix:
+            if n < 0 or n >= len(self._prefix):
+                data, self._prefix = self._prefix, b""
+                return data
+            data, self._prefix = self._prefix[:n], self._prefix[n:]
+            return data
+        return await self._reader.read(n)
+
+    async def readexactly(self, n: int) -> bytes:
+        if len(self._prefix) >= n:
+            data, self._prefix = self._prefix[:n], self._prefix[n:]
+            return data
+        prefix, self._prefix = self._prefix, b""
+        return prefix + await self._reader.readexactly(n - len(prefix))
 
 
 async def _handle_client(
@@ -674,8 +738,6 @@ async def _handle_client(
             return
         try:
             request = _parse_request(raw, settings.path)
-            if request.method == "GET":
-                _validate_key(request.headers.get("sec-websocket-key", ""))
         except ProtocolError as exc:
             client_writer.write(_response("400 Bad Request", str(exc)))
             with contextlib.suppress(Exception):
@@ -716,26 +778,37 @@ async def _handle_client(
             )
             transport = "CONNECT tunnel"
         else:
-            assert request.method == "GET"
-            client_writer.write(
-                (
-                    "HTTP/1.1 101 Switching Protocols\r\n"
-                    "Upgrade: websocket\r\n"
-                    "Connection: Upgrade\r\n"
-                    f"Sec-WebSocket-Accept: {_accept_key(request.headers['sec-websocket-key'])}\r\n"
-                    "\r\n"
-                ).encode("ascii")
-            )
+            key = request.headers.get("sec-websocket-key")
+            response = [
+                "HTTP/1.1 101 Switching Protocols",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+            ]
+            if key is not None:
+                response.append(f"Sec-WebSocket-Accept: {_accept_key(key)}")
+            client_writer.write(("\r\n".join(response) + "\r\n\r\n").encode("ascii"))
             await client_writer.drain()
-            upstream = asyncio.create_task(
-                _pump_client_to_target(
-                    client_reader, target_writer, client_writer, settings.idle_timeout
+            raw_stream, replay = await _client_speaks_raw_ssh(
+                client_reader, key_present=key is not None
+            )
+            if raw_stream:
+                upstream = asyncio.create_task(
+                    _raw_pump(replay, target_writer, settings.idle_timeout)
                 )
-            )
-            downstream = asyncio.create_task(
-                _pump_target_to_client(target_reader, client_writer, settings.idle_timeout)
-            )
-            transport = "WebSocket"
+                downstream = asyncio.create_task(
+                    _raw_pump(target_reader, client_writer, settings.idle_timeout)
+                )
+                transport = "raw SSH over WebSocket upgrade"
+            else:
+                upstream = asyncio.create_task(
+                    _pump_client_to_target(
+                        replay, target_writer, client_writer, settings.idle_timeout
+                    )
+                )
+                downstream = asyncio.create_task(
+                    _pump_target_to_client(target_reader, client_writer, settings.idle_timeout)
+                )
+                transport = "WebSocket"
         log.info(
             "relay connection opened",
             extra={

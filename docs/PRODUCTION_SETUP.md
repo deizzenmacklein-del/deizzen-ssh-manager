@@ -84,12 +84,13 @@ sudo deizzen setup --xray --tls-cert /path/fullchain.pem --tls-key /path/privkey
 sudo deizzen setup --xray --acme-email admin@example.com --acme-standalone
 ```
 
-On an installation that already has an administrator, setup is subject to the
-normal role check. Sign in first, or let `scripts/install.sh` prompt for it:
+On an installation that already has an administrator, a manual `deizzen setup`
+is subject to the normal role check. The one-command installer runs as root and
+uses its installer authorization instead, recording the actor as `root`.
 
 ```bash
 sudo deizzen whoami --check   # 0 = ready, 2 = run 'sudo deizzen login'
-sudo deizzen login
+sudo deizzen login            # only for manual setup, not the installer
 ```
 
 The individual commands below remain the repair/manual path. ORBIT does not

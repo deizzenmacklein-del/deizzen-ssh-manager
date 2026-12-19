@@ -107,7 +107,7 @@ def test_parse_request_accepts_a_websocket_upgrade() -> None:
 @pytest.mark.parametrize(
     ("mutation", "message"),
     [
-        (lambda text: text.replace("GET ", "POST "), "GET"),
+        (lambda text: text.replace("GET ", "PUT "), "GET, POST or HEAD"),
         (lambda text: text.replace("/orbit", "/other"), "only serves"),
         (lambda text: text.replace("Upgrade: websocket", "Upgrade: h2c"), "websocket"),
         (lambda text: text.replace("Sec-WebSocket-Version: 13", "Sec-WebSocket-Version: 12"), "13"),
@@ -128,6 +128,28 @@ def test_parse_request_refuses_anything_that_is_not_the_configured_upgrade(
     changed = mutation(raw)
     with pytest.raises(relay.ProtocolError, match=message):
         relay._parse_request(changed.encode("ascii"), "/orbit")
+
+
+def test_parse_request_accepts_a_payload_without_a_websocket_key() -> None:
+    raw = (
+        "GET /orbit HTTP/1.1\r\n"
+        "Host: panel.example.com\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n\r\n"
+    ).encode("ascii")
+    request = relay._parse_request(raw, "/orbit")
+    assert "sec-websocket-key" not in request.headers
+
+
+def test_parse_request_accepts_post_and_head_payloads() -> None:
+    for method in ("POST", "HEAD"):
+        raw = (
+            f"{method} /orbit HTTP/1.1\r\n"
+            "Host: panel.example.com\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n\r\n"
+        ).encode("ascii")
+        assert relay._parse_request(raw, "/orbit").method == method
 
 
 def test_accept_key_matches_rfc_6455() -> None:
@@ -173,9 +195,32 @@ async def handshake(
         ).encode("ascii")
     )
     await writer.drain()
-    response = await reader.readuntil(b"\r\n\r\n")
+    response = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5)
     assert response.startswith(b"HTTP/1.1 101")
     assert f"Sec-WebSocket-Accept: {relay._accept_key(KEY)}".encode("ascii") in response
+    return reader, writer
+
+
+async def handshake_without_key(
+    port: int, path: str = "/orbit", *, send_key: bool = False
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    request = [
+        f"GET {path} HTTP/1.1",
+        "Host: panel.example.com",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+    ]
+    if send_key:
+        request.extend([f"Sec-WebSocket-Key: {KEY}", "Sec-WebSocket-Version: 13"])
+    writer.write(("\r\n".join(request) + "\r\n\r\n").encode("ascii"))
+    await writer.drain()
+    response = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5)
+    assert response.startswith(b"HTTP/1.1 101")
+    if send_key:
+        assert f"Sec-WebSocket-Accept: {relay._accept_key(KEY)}".encode("ascii") in response
+    else:
+        assert b"Sec-WebSocket-Accept" not in response
     return reader, writer
 
 
@@ -275,6 +320,51 @@ async def _ping_is_answered_without_reaching_the_target() -> None:
         await writer.drain()
         opcode, payload = await asyncio.wait_for(read_server_frame(reader), timeout=5)
         assert (opcode, payload) == (0xA, b"hello")
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+    target.close()
+    await target.wait_closed()
+
+
+def test_raw_ssh_after_a_101_without_a_key_reaches_the_target() -> None:
+    asyncio.run(_raw_ssh_after_a_101_reaches_the_target(send_key=False))
+
+
+def test_raw_ssh_after_a_101_with_a_key_also_reaches_the_target() -> None:
+    asyncio.run(_raw_ssh_after_a_101_reaches_the_target(send_key=True))
+
+
+async def _raw_ssh_after_a_101_reaches_the_target(*, send_key: bool) -> None:
+    target_port = free_port()
+    relay_port = free_port()
+    received: list[bytes] = []
+
+    async def echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        data = await reader.readuntil(b"\r\n")
+        received.append(data)
+        writer.write(b"SSH-2.0-orbit-server\r\n")
+        await writer.drain()
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+
+    target = await asyncio.start_server(echo, "127.0.0.1", target_port)
+    settings = relay.RelaySettings(
+        bind="127.0.0.1",
+        port=relay_port,
+        path="/orbit",
+        target_host="127.0.0.1",
+        target_port=target_port,
+        idle_timeout=5,
+    )
+    async with relay_server(settings):
+        reader, writer = await handshake_without_key(relay_port, send_key=send_key)
+        writer.write(b"SSH-2.0-http-custom\r\n")
+        await writer.drain()
+        reply = await asyncio.wait_for(reader.read(1024), timeout=5)
+        assert reply == b"SSH-2.0-orbit-server\r\n"
+        assert received and received[0].startswith(b"SSH-2.0-http-custom")
         writer.close()
         with contextlib.suppress(Exception):
             await writer.wait_closed()

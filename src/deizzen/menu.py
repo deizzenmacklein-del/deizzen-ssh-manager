@@ -55,6 +55,7 @@ from .commands import (
     provision_xray_download,
     provision_xray_engine,
     proxy_connection_info,
+    relay_configure,
     relay_install,
     relay_remove,
     relay_restart,
@@ -93,6 +94,7 @@ from .commands import (
     xray_uninstall,
     xray_verify,
 )
+from .config import Config
 from .errors import DeizzenError, ValidationError
 from .models import Account, AccountStatus, Protocol
 from .protocols import ProtocolKey
@@ -331,6 +333,7 @@ class InteractiveMenu:
             return
         self.context.refresh_time()
         self.say(ssh_set_port(self.context, port))
+        self.refresh_config()
         self.say(ssh_port_status_text(self.context))
 
     def relay_actions(self) -> dict[str, Callable[[], object]]:
@@ -339,6 +342,7 @@ class InteractiveMenu:
             "relay.install": self.install_relay,
             "relay.restart": self.restart_relay,
             "relay.port": self.change_relay_port,
+            "relay.configure": self.configure_relay,
             "relay.remove": self.remove_relay,
             "relay.ws": self.show_ws_listener,
             "relay.ws_add": self.add_ws_listener,
@@ -839,7 +843,44 @@ class InteractiveMenu:
             return
         self.context.refresh_time()
         self.say(relay_set_port(self.context, port))
+        self.refresh_config()
         self.say(relay_status_text(self.context))
+
+    def configure_relay(self) -> None:
+        self.say(relay_status_text(self.context))
+        public = _ask(f"Public SSH-WS port [{self.context.config.ssh_ws_port or 'unset'}]: ")
+        listener = _ask(
+            f"Loopback sshd listener [{self.context.config.ssh_ws_listener_port or 'unset'}]: "
+        )
+        bind = _ask(f"Bind address [{self.context.config.ssh_ws_bind}]: ")
+        path = _ask(f"WebSocket path [{self.context.config.ssh_ws_path}]: ")
+        if not any((public, listener, bind, path)):
+            self.say("unchanged")
+            return
+        self.say(
+            "DEIZZEN validates the ports and path, adds the listener if needed, saves "
+            "deizzen.yaml and restarts the relay only after the change is valid. A "
+            "failure restores the previous settings and listener."
+        )
+        if _ask("Apply this relay configuration? [y/N]: ").lower() not in {"y", "yes"}:
+            self.say("cancelled")
+            return
+        self.context.refresh_time()
+        self.say(
+            relay_configure(
+                self.context,
+                port=public or None,
+                listener_port=listener or None,
+                bind=bind or None,
+                path=path or None,
+            )
+        )
+        self.refresh_config()
+        self.say(relay_status_text(self.context))
+
+    def refresh_config(self) -> None:
+        """Pick up a configuration change without leaving the menu."""
+        self.context.config = Config.load(self.context.config.paths.config_file)
 
     def show_ws_listener(self) -> None:
         self.say(ssh_ws_listener_status_text(self.context))
@@ -860,6 +901,7 @@ class InteractiveMenu:
             return
         self.context.refresh_time()
         self.say(ssh_ws_listener_add(self.context, port))
+        self.refresh_config()
 
     def remove_ws_listener(self) -> None:
         self.say(ssh_ws_listener_status_text(self.context))
@@ -871,6 +913,7 @@ class InteractiveMenu:
             return
         self.context.refresh_time()
         self.say(ssh_ws_listener_remove(self.context))
+        self.refresh_config()
 
     def remove_relay(self) -> None:
         self.say(
@@ -1027,6 +1070,7 @@ class InteractiveMenu:
                 raise ValidationError("the port must be a number between 1 and 65535") from None
         self.context.refresh_time()
         self.say(xray_setup(self.context, protocol, port=port))
+        self.refresh_config()
 
     def renew_proxy(self, protocol: Protocol) -> None:
         username = _ask("Username: ")
@@ -1226,6 +1270,7 @@ class InteractiveMenu:
             self.say("cancelled")
             return
         self.say(domain_set(self.context, new_domain))
+        self.refresh_config()
 
     def exit(self) -> bool:
         self.say("Goodbye.")

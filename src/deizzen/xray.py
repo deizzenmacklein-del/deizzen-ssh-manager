@@ -993,6 +993,7 @@ class XrayEngine:
         outbounds = document.setdefault("outbounds", [])
         if not isinstance(outbounds, list):
             raise BackendError("the Xray 'outbounds' setting must be a list")
+        _ensure_freedom_outbound(outbounds, self._config.xray_domain_strategy)
         if not any(isinstance(item, dict) and item.get("tag") == "api" for item in outbounds):
             outbounds.append({"protocol": "blackhole", "tag": "api"})
         routing = document.setdefault("routing", {})
@@ -1029,6 +1030,27 @@ class XrayEngine:
 def _address_port(address: str) -> int:
     _, _, port = address.rpartition(":")
     return int(port)
+
+
+def _ensure_freedom_outbound(outbounds: list[Any], strategy: str) -> None:
+    """Make sure the engine has a real route to the internet.
+
+    An inbound without a matching outbound accepts the client and then drops
+    every request, which looks like a broken account. A pre-existing freedom
+    outbound is kept as-is except for a missing ``domainStrategy``; an explicit
+    value chosen by the administrator is never overwritten.
+    """
+    for item in outbounds:
+        if not isinstance(item, dict) or str(item.get("protocol", "")).lower() != "freedom":
+            continue
+        settings = item.setdefault("settings", {})
+        if not isinstance(settings, dict):
+            raise BackendError("an Xray freedom outbound has a non-object settings value")
+        settings.setdefault("domainStrategy", strategy)
+        return
+    tags = {str(item.get("tag", "")) for item in outbounds if isinstance(item, dict)}
+    tag = "direct" if "direct" not in tags else "freedom"
+    outbounds.append({"protocol": "freedom", "tag": tag, "settings": {"domainStrategy": strategy}})
 
 
 def _address_host(address: str) -> str:
@@ -1156,23 +1178,30 @@ def _settings_for(protocol: Protocol, clients: list[dict[str, Any]]) -> dict[str
 
 
 def _stream_settings_for(protocol: Protocol, config: Config) -> dict[str, Any]:
-    stream: dict[str, Any] = {"network": "tcp", "security": "none"}
-    if config.xray_tls_cert and config.xray_tls_key:
-        stream = {
-            "network": "tcp",
-            "security": "tls",
-            "tlsSettings": {
-                "certificates": [
-                    {
-                        "certificateFile": str(config.xray_tls_cert),
-                        "keyFile": str(config.xray_tls_key),
-                    }
-                ]
-            },
+    if not (config.xray_tls_cert and config.xray_tls_key):
+        if protocol is Protocol.TROJAN:
+            raise ValidationError("a Trojan inbound requires TLS certificate paths")
+        # Without a certificate a plain TCP inbound would only be reachable by
+        # clients that speak the raw protocol on a public port. VLESS/VMess over
+        # WebSocket works through a CDN or a directly reached port and matches the
+        # inbound the generated client configuration describes.
+        return {
+            "network": "ws",
+            "security": "none",
+            "wsSettings": {"path": config.xray_ws_path},
         }
-    if protocol is Protocol.TROJAN and stream["security"] != "tls":
-        raise ValidationError("a Trojan inbound requires TLS certificate paths")
-    return stream
+    return {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+            "certificates": [
+                {
+                    "certificateFile": str(config.xray_tls_cert),
+                    "keyFile": str(config.xray_tls_key),
+                }
+            ]
+        },
+    }
 
 
 def _config_secrets(text: str) -> tuple[str, ...]:

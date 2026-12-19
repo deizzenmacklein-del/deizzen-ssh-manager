@@ -136,12 +136,16 @@
 # xray_vmess_tag: deizzen-vmess
 
 # TLS certificate and key for a newly created inbound. Trojan setup requires
-# both; VLESS/VMess setup uses them when present, otherwise plain TCP.
+# both; VLESS/VMess setup uses them when present, otherwise plain WebSocket.
 # xray_tls_cert: /etc/deizzen/tls/fullchain.pem
 # xray_tls_key: /etc/deizzen/tls/privkey.pem
 
-# Path used by a managed WebSocket inbound (reserved for a later phase).
+# Path used by a managed WebSocket inbound.
 # xray_ws_path: /orbit
+
+# Outbound address family. UseIPv4 keeps clients working on a host whose IPv6
+# route is unreachable; the other values are UseIPv6, UseIP and AsIs.
+# xray_domain_strategy: UseIPv4
 
 # Root-only directory for proxy credentials. The database stores only the
 # mapping to the engine identity, never the UUID or password.

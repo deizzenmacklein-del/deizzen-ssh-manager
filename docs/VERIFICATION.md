@@ -1414,3 +1414,66 @@ was syntax-checked and its Python pieces were tested, but not executed against a
 real installer on Ubuntu. The three originally failing components were not
 installed on a live host here. A clean booted Ubuntu one-command install remains
 the release check for ORB-010; this fix does not close it.
+
+## Installer, setup, relay and protocol follow-up (2026-12-18)
+
+This pass did not open a new phase. It fixed the installer/setup deadlock, port
+backfill, relay compatibility with HTTP Custom-style payloads, SSH forwarding
+and firewall diagnostics, Xray outbound and plain-WebSocket setup, and menu
+configuration refresh. No Ubuntu host was available for this run, so the
+booted-system evidence above remains the reference and is not repeated here.
+
+### Automated checks
+
+```bash
+# Amazon Linux 2023 sandbox, Nginx 1.30.7 installed
+.venv312/bin/python -m pytest
+# 1065 passed, 4 pre-existing tarfile warnings, Python 3.12.16
+
+.venv310/bin/python -m pytest
+# 1065 passed, Python 3.10.22
+
+.venv312/bin/ruff check .            # clean
+.venv312/bin/ruff format --check .   # clean
+.venv312/bin/python -m mypy          # clean (103 source files)
+# The same three checks are clean with .venv310 (Python 3.10.22).
+
+bash -n scripts/install.sh           # clean
+```
+
+### What the new tests cover
+
+| Area | Test |
+| --- | --- |
+| Installer root authorization | `tests/test_bootstrap.py::test_installer_mode_authorizes_root_without_a_session` creates an owner row, runs setup with installer authorization and asserts the actor is `root`; the companion test shows the same setup is refused without it |
+| Missing component keys | `test_setup_backfills_missing_relay_and_xray_ports` removes the SSH-WS and Xray port keys, runs `setup --relay`, and asserts every key was written and the relay used the selected listener |
+| Relay configure persistence | `tests/test_commands.py::test_relay_configure_persists_ports_bind_and_path` writes public port, listener, bind and path in one change and checks the audit row |
+| Raw HTTP Custom payload | `tests/test_relay.py::test_raw_ssh_after_a_101_without_a_key_reaches_the_target` and the `..._with_a_key` variant use a real loopback target and the relay's real asyncio listener; both send unframed `SSH-2.0-...` bytes after `101` and receive the target banner. The existing masked-frame and ping tests still pass |
+| Payload parsing | POST and HEAD upgrades are accepted; a missing `Sec-WebSocket-Key` is accepted; a wrong WebSocket version and a non-upgrade request are still refused |
+| SSH port and forwarding | `tests/test_diagnostics.py` returns `port 2200 from sshd -T` from a comment-only `sshd_config`, fails forwarding when `AllowTcpForwarding no`, and fails when `DisableForwarding yes` overrides it |
+| Xray outbound | `test_setup_adds_a_freedom_outbound_that_prefers_ipv4` asserts the `freedom` outbound and `UseIPv4` strategy |
+| Plain VLESS/VMess | `test_plain_vless_and_vmess_use_websocket_without_tls` asserts `network: ws`, `security: none` and the configured path |
+| Firewall ports | `test_firewall_check_lists_every_orbit_port` names SSH, relay, Dropbear and the three Xray ports |
+
+### Manual checks in this run
+
+* A real OpenSSH 9.9p1 `sshd` listened on loopback 22222 behind the relay on
+  18080. A raw client sent `GET / HTTP/1.1` with `Upgrade: websocket`, read
+  `101`, and received `SSH-2.0-OpenSSH_9.9` both without `Sec-WebSocket-Key` and
+  with a valid key plus an immediate `SSH-2.0-...` client banner. This is a real
+  SSH server behind the relay, not only the echo target used by the tests.
+* A temporary-prefix CLI run of `relay configure --port ... --bind ... --path /ws`
+  rewrote only `ssh_ws_*` values and wrote a `relay.configure` audit row. The
+  menu flow `[L] -> [12] -> [05]` performed the same change and the refreshed
+  screen showed the new path without restarting the menu.
+* `deizzen setup --dry-run --relay` on a configuration missing both SSH-WS keys
+  reported the backfill instead of the old missing-key failure.
+
+### Not verified in this run
+
+* No booted Ubuntu 22.04/24.04 host, so the new systemd/relay path and the
+  one-command installer were not re-executed here.
+* No HTTP Custom/HTTP Injector/Android client was driven; the raw-after-101 test
+  uses the relay's real listener but not a third-party application.
+* No public CA issuance, no external firewall/NAT change, and no production VPS
+  access.

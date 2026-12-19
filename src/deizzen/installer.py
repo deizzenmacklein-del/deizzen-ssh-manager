@@ -552,13 +552,13 @@ def _ensure_relay_settings(
     requested: RequestedPorts,
     *,
     write: bool,
-) -> tuple[dict[str, int], tuple[str, ...]]:
-    """Add missing SSH-WS ports to a configuration created by an older release.
+) -> tuple[dict[str, int | str], tuple[str, ...]]:
+    """Add missing component ports to a configuration from an older release.
 
-    A preserved configuration must not be rewritten, but leaving the relay keys
-    absent makes ``deizzen setup --relay`` impossible without manual editing.
-    Only the two missing keys are added; existing ports, comments and every
-    other setting stay exactly as they were.
+    A preserved configuration must not be rewritten, but leaving relay or Xray
+    keys absent makes ``deizzen setup`` fail with a message the operator can
+    only fix by editing YAML. Only genuinely missing keys are added; existing
+    ports, comments and every other setting stay exactly as they were.
     """
     values = _config_settings(path)
 
@@ -566,10 +566,6 @@ def _ensure_relay_settings(
         text = values.get(key, "")
         return int(text) if text.isdigit() else None
 
-    public = configured("ssh_ws_port")
-    listener = configured("ssh_ws_listener_port")
-    if public is not None and listener is not None:
-        return {}, ()
     chosen = {
         int(value)
         for key, value in values.items()
@@ -586,8 +582,10 @@ def _ensure_relay_settings(
         }
         and value.isdigit()
     }
-    assignments: dict[str, int] = {}
+    assignments: dict[str, int | str] = {}
     warnings: list[str] = []
+
+    public = configured("ssh_ws_port")
     if public is None:
         public, warning = _pick_port(
             "SSH-WS", SSH_WS_CANDIDATES, occupied, chosen, requested.ssh_ws
@@ -596,6 +594,7 @@ def _ensure_relay_settings(
         chosen.add(public)
         if warning:
             warnings.append(warning)
+    listener = configured("ssh_ws_listener_port")
     if listener is None:
         listener, warning = _pick_port(
             "SSH-WS sshd listener",
@@ -608,13 +607,36 @@ def _ensure_relay_settings(
         chosen.add(listener)
         if warning:
             warnings.append(warning)
+
+    for protocol, candidates in XRAY_CANDIDATES.items():
+        key = f"xray_{protocol}_port"
+        port = configured(key)
+        if port is not None:
+            continue
+        requested_port = getattr(requested, protocol)
+        port, warning = _pick_port(f"Xray {protocol}", candidates, occupied, chosen, requested_port)
+        assignments[key] = port
+        chosen.add(port)
+        if warning:
+            warnings.append(warning)
+
+    api_text = values.get("xray_api", "")
+    api_configured = bool(":" in api_text and api_text.rsplit(":", 1)[1].isdigit())
+    if not api_configured:
+        api_port, warning = _pick_port(
+            "Xray API", XRAY_API_CANDIDATES, occupied, chosen, requested.xray_api
+        )
+        assignments["xray_api"] = f"127.0.0.1:{api_port}"
+        chosen.add(api_port)
+        if warning:
+            warnings.append(warning)
+
     if assignments:
         names = ", ".join(assignments)
         detail = ", ".join(f"{key} {value}" for key, value in assignments.items())
         verb = "added" if write else "would add"
         warnings.append(
-            f"existing configuration was missing {names}; {verb} {detail} for the relay "
-            "(nothing was started)"
+            f"existing configuration was missing {names}; {verb} {detail} (nothing was started)"
         )
     if write and assignments:
         text = path.read_text(encoding="utf-8")
@@ -622,6 +644,22 @@ def _ensure_relay_settings(
             text = _set_yaml_scalar(text, key, value)
         _write_file(path, text, 0o600)
     return assignments, tuple(warnings)
+
+
+def ensure_component_settings(
+    path: Path,
+    occupied: Mapping[int, str],
+    requested: RequestedPorts | None = None,
+    *,
+    write: bool = True,
+) -> tuple[dict[str, int | str], tuple[str, ...]]:
+    """Public wrapper used by ``deizzen setup`` on an existing configuration."""
+    return _ensure_relay_settings(path, occupied, requested or RequestedPorts(), write=write)
+
+
+def listening_ports_with_owners(runner: CommandRunner) -> dict[int, str]:
+    """Public wrapper so setup can choose ports from real listeners."""
+    return _listening_ports_with_owners(runner)
 
 
 def _host_addresses(runner: CommandRunner) -> tuple[str, ...]:
@@ -878,6 +916,8 @@ xray_unit: deizzen-xray
 xray_trojan_port: {xray_trojan_port}
 xray_vless_port: {xray_vless_port}
 xray_vmess_port: {xray_vmess_port}
+# UseIPv4 keeps an outbound working when the host has no usable IPv6 route.
+xray_domain_strategy: UseIPv4
 """
 
 
@@ -1023,8 +1063,10 @@ def install(
             if assignments:
                 ports = replace(
                     ports,
-                    ssh_ws=assignments.get("ssh_ws_port", ports.ssh_ws),
-                    ssh_ws_listener=assignments.get("ssh_ws_listener_port", ports.ssh_ws_listener),
+                    ssh_ws=int(assignments.get("ssh_ws_port", ports.ssh_ws)),
+                    ssh_ws_listener=int(
+                        assignments.get("ssh_ws_listener_port", ports.ssh_ws_listener)
+                    ),
                 )
             dry_relay_warnings = list(relay_warnings)
         else:

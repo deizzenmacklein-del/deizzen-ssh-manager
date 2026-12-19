@@ -94,6 +94,7 @@ ALLOWED_KEYS = frozenset(
         "xray_tls_cert",
         "xray_tls_key",
         "xray_ws_path",
+        "xray_domain_strategy",
     }
 )
 
@@ -179,6 +180,9 @@ class Config:
     xray_tls_cert: Path | None = None
     xray_tls_key: Path | None = None
     xray_ws_path: str = "/orbit"
+    #: Outbound address-family hint. ``UseIPv4`` keeps clients working on a host
+    #: whose IPv6 route is unreachable, which is common on budget VPS hosts.
+    xray_domain_strategy: str = "UseIPv4"
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -247,6 +251,8 @@ class Config:
             raise ConfigError("dropbear_key_dir must be a dedicated directory, not a system path")
         if (self.xray_tls_cert is None) != (self.xray_tls_key is None):
             raise ConfigError("xray_tls_cert and xray_tls_key must be set together")
+        if self.xray_domain_strategy not in {"UseIPv4", "UseIPv6", "UseIP", "AsIs"}:
+            raise ConfigError("xray_domain_strategy must be UseIPv4, UseIPv6, UseIP or AsIs")
         if (self.nginx_tls_cert is None) != (self.nginx_tls_key is None):
             raise ConfigError("nginx_tls_cert and nginx_tls_key must be set together")
         if not self.nginx_site_name.endswith(".conf") or "/" in self.nginx_site_name:

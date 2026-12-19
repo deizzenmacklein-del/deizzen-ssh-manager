@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from deizzen import bootstrap, commands
+from deizzen import bootstrap, commands, installer
 from deizzen.config import Config
 from deizzen.config_writer import write_settings
 from deizzen.database import Database
@@ -328,3 +328,102 @@ def test_an_operator_role_cannot_provision_components(
     assert calls == []
     detail = next(step.detail for step in report.steps if step.name == "Administrator session")
     assert "lacks" in detail
+
+
+def test_installer_mode_authorizes_root_without_a_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deizzen import auth
+    from deizzen.auth import Role
+
+    context = make_context(tmp_path, monkeypatch)
+    context.database.migrate()
+    with context.database.session() as connection:
+        auth.AdminRepository(connection).create("owner", Role.OWNER, "correct horse", NOW)
+    monkeypatch.setenv("DEIZZEN_INSTALLER", "1")
+    calls: list[str] = []
+    fake_commands(monkeypatch, calls)
+    report = bootstrap.run_setup(context, bootstrap.SetupOptions(relay=True), installer_mode=True)
+    assert not report.failed, report.render()
+    assert context.actor == "root"
+    assert "relay.install" in calls
+
+
+def test_setup_without_a_session_refuses_an_existing_administrator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deizzen import auth
+    from deizzen.auth import Role
+
+    context = make_context(tmp_path, monkeypatch)
+    context.database.migrate()
+    with context.database.session() as connection:
+        auth.AdminRepository(connection).create("owner", Role.OWNER, "correct horse", NOW)
+    monkeypatch.delenv("DEIZZEN_INSTALLER", raising=False)
+    report = bootstrap.run_setup(context, bootstrap.SetupOptions(relay=True))
+    assert report.failed
+    assert any(step.name == "Administrator session" for step in report.steps)
+
+
+def test_setup_backfills_missing_relay_and_xray_ports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = make_context(tmp_path, monkeypatch)
+    path = context.config.paths.config_file
+    kept = [
+        line
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if not line.startswith(
+            (
+                "ssh_ws_port:",
+                "ssh_ws_listener_port:",
+                "xray_trojan_port:",
+                "xray_vless_port:",
+                "xray_vmess_port:",
+            )
+        )
+    ]
+    path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    context.config = Config.load(path)
+    calls: list[str] = []
+    fake_commands(monkeypatch, calls)
+    monkeypatch.setattr(installer, "listening_ports_with_owners", lambda runner: {})
+    report = bootstrap.run_setup(context, bootstrap.SetupOptions(relay=True))
+    assert not report.failed, report.render()
+    written = path.read_text(encoding="utf-8")
+    for key in (
+        "ssh_ws_port",
+        "ssh_ws_listener_port",
+        "xray_trojan_port",
+        "xray_vless_port",
+        "xray_vmess_port",
+        "xray_api",
+    ):
+        assert f"{key}:" in written
+    assert context.config.ssh_ws_listener_port is not None
+    assert calls[0] == f"relay.listener.{context.config.ssh_ws_listener_port}"
+
+
+def test_setup_does_not_select_port_80_when_it_is_occupied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = make_context(tmp_path, monkeypatch)
+    path = context.config.paths.config_file
+    kept = [
+        line
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if not line.startswith(("ssh_ws_port:", "ssh_ws_listener_port:"))
+    ]
+    path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    context.config = Config.load(path)
+    fake_commands(monkeypatch, [])
+    monkeypatch.setattr(
+        installer,
+        "listening_ports_with_owners",
+        lambda runner: {80: "openlitespeed", 8080: "other"},
+    )
+    report = bootstrap.run_setup(context, bootstrap.SetupOptions(relay=True))
+    written = path.read_text(encoding="utf-8")
+    assert "ssh_ws_port: 80\n" not in written
+    assert "ssh_ws_port: 2082" in written
+    assert "port 80 is already in use by openlitespeed; using 2082" in report.render()

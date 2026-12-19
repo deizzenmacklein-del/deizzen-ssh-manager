@@ -214,6 +214,10 @@ if [[ -n "${ACME_EMAIL}" && -z "${ACME_WEBROOT}" ]]; then
 fi
 
 export PYTHONPATH="${SOURCE_DIR}/src"
+# The installer already runs as root. This marker lets the component commands
+# record the installer actor instead of demanding a login for work the script
+# was just authorized to do; every action is still audited as root.
+export DEIZZEN_INSTALLER=1
 
 PACKAGES=(python3-venv python3-pip sqlite3 iproute2 passwd openssh-server ca-certificates tzdata)
 if [[ "${WITH_DROPBEAR}" -eq 1 ]]; then
@@ -370,43 +374,21 @@ NEEDS_AUTHORIZATION=0
 if [[ "${#SETUP_ARGS[@]}" -gt 0 || "${DOMAIN_ACTION}" -eq 1 ]]; then
     NEEDS_AUTHORIZATION=1
 fi
-AUTHORIZED=1
-AUTH_DETAIL="$("${LAUNCHER}" whoami --check 2>&1)" || AUTHORIZED=0
-if [[ "${NEEDS_AUTHORIZATION}" -eq 1 ]] && [[ "${AUTHORIZED}" -eq 0 ]]; then
+if [[ "${NEEDS_AUTHORIZATION}" -eq 1 ]]; then
     echo
-    echo "An administrator account is configured, so this work needs an authorized session."
-    echo "Status: ${AUTH_DETAIL}"
-    if [[ "${ASSUME_YES}" -eq 0 ]] && [[ -t 0 ]]; then
-        if "${LAUNCHER}" login; then
-            AUTH_DETAIL="$("${LAUNCHER}" whoami --check 2>&1)" || AUTHORIZED=0
-            [[ "${AUTHORIZED}" -eq 1 ]] && echo "Authorized: ${AUTH_DETAIL}"
-        fi
-    fi
-    if [[ "${AUTHORIZED}" -eq 0 ]]; then
-        SETUP_STATUS=1
-        echo "FAIL  administrator session: ${AUTH_DETAIL}" >&2
-        if [[ "${#SETUP_ARGS[@]}" -gt 0 ]]; then
-            echo "      Recovery: sudo deizzen login && sudo deizzen setup $(printf '%q ' "${SETUP_ARGS[@]}")" >&2
-        fi
-        if [[ "${DOMAIN_ACTION}" -eq 1 ]]; then
-            echo "      Recovery for the domain: sudo deizzen login && sudo deizzen domain set ${DOMAIN}" >&2
-        fi
-    fi
-fi
-if [[ "${NEEDS_AUTHORIZATION}" -eq 0 ]]; then
-    AUTHORIZED=1
+    echo "Installer authorization: root (component and domain changes are audited as root)."
 fi
 
-if [[ "${AUTHORIZED}" -eq 1 ]] && [[ "${DOMAIN_ACTION}" -eq 1 ]]; then
+if [[ "${DOMAIN_ACTION}" -eq 1 ]]; then
     if ! "${LAUNCHER}" domain set "${DOMAIN}"; then
         SETUP_STATUS=1
         echo "FAIL  primary domain: ${DOMAIN} was not applied." >&2
     fi
 fi
 
-if [[ "${AUTHORIZED}" -eq 1 ]] && [[ "${#SETUP_ARGS[@]}" -gt 0 ]]; then
+if [[ "${#SETUP_ARGS[@]}" -gt 0 ]]; then
     echo
-    if ! "${LAUNCHER}" setup "${SETUP_ARGS[@]}"; then
+    if ! "${LAUNCHER}" setup --installer "${SETUP_ARGS[@]}"; then
         SETUP_STATUS=1
     fi
 fi

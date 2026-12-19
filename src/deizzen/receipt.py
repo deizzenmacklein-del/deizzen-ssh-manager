@@ -133,8 +133,8 @@ def _connection_warnings(context: ReceiptContext) -> list[str]:
         )
     if context.ssh_port is None:
         warnings.append(
-            "No SSH port on this receipt: sshd_config could not be read and 'ssh_port' "
-            "is not set in deizzen.yaml."
+            "No SSH port on this receipt: sshd_config has no Port, 'sshd -T' could not "
+            "be read, and 'ssh_port' is not set in deizzen.yaml."
         )
     return warnings
 

@@ -111,11 +111,27 @@ as proof that the engine runs.
 | `xray_vmess_tag` | `deizzen-vmess` | idem |
 | `xray_tls_cert` | unset | Certificate used by a newly created inbound |
 | `xray_tls_key` | unset | Key used by a newly created inbound |
-| `xray_ws_path` | `/orbit` | Reserved for a managed WebSocket inbound |
+| `xray_ws_path` | `/orbit` | Path used by a managed WebSocket inbound |
+| `xray_domain_strategy` | `UseIPv4` | Outbound address family; `UseIPv4`, `UseIPv6`, `UseIP` or `AsIs` |
 
 The API address is deliberately restricted to loopback in
 `Config.__post_init__`. A public API would let anyone read counters and add or
 remove users.
+
+### Plain WebSocket before a certificate exists
+
+Trojan always needs TLS. VLESS and VMess do not: when no certificate pair is
+configured, a newly created inbound uses `network: ws`, `security: none` and
+`xray_ws_path`, and the generated client configuration carries the same path.
+This makes the account testable before ACME, a CDN or a web server certificate
+is arranged. Adding a certificate later updates the existing inbound to TLS in
+one validated transaction; do not create a second inbound for the same account.
+
+Every managed configuration has at least one `freedom` outbound. DEIZZEN adds
+one with `settings.domainStrategy` set from `xray_domain_strategy` (default
+`UseIPv4`) when the outbound is missing, and fills only a missing value on an
+existing freedom outbound. Without it Xray accepts the client and drops every
+request, which looks like a broken account.
 
 ## 3. One account, one engine identity
 

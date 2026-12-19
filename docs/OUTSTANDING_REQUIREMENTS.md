@@ -617,3 +617,17 @@ Xray, relay and timer components. The fixes and their evidence are in
 
 This fix does **not** close ORB-010: the full one-command install still needs a
 booted Ubuntu 22.04/24.04 run with the three components actually started.
+
+## Installer and relay compatibility update (2026-12-18)
+
+This follow-up kept every ID and status. It fixed the installer/setup deadlock
+and the relay's handling of HTTP Custom-style payloads; those changes strengthen
+ORB-007 and ORB-010 but do not close their third-party-client or booted-Ubuntu
+gaps.
+
+| ID | What changed | Evidence | Why the status is unchanged |
+| --- | --- | --- | --- |
+| ORB-007 | The relay accepts a WebSocket upgrade with or without `Sec-WebSocket-Key`, and after `101` forwards raw `SSH-` bytes as well as RFC 6455 masked frames. `relay configure` sets the public port, loopback listener, bind and path with rollback | Real relay listener plus a loopback SSH target: unframed payload with and without a key, masked frames, ping and refusal tests in `tests/test_relay.py` | No HTTP Custom/HTTP Injector/Android client was driven |
+| ORB-010 | Installer mode lets the root installer provision components and change the domain without an impossible login; setup backfills missing SSH-WS and Xray port keys; a disabled TCP forwarding policy is reported | `tests/test_bootstrap.py` (installer authorization, backfill), `tests/test_commands.py` (relay configure), `bash -n scripts/install.sh` | No clean booted Ubuntu one-command component install |
+| ORB-001 | Xray setup now adds a `freedom` outbound with `UseIPv4` by default, and uncertificated VLESS/VMess inbounds use plain WebSocket so a client can be tested before TLS | `tests/test_xray.py` outbound and plain-WebSocket tests; `xray run -test` was not re-run against a live engine in this pass | A third-party client and live engine remain unverified for this path |
+| ORB-016 | The forwarding policy and firewall port list are now visible in `deizzen diagnose`; a login that cannot tunnel is a failure, not a green status | `tests/test_diagnostics.py` | External firewall/NAT remains outside DEIZZEN |

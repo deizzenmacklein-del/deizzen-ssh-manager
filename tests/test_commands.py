@@ -710,3 +710,30 @@ def test_ssh_set_port_audits_and_updates_the_override(
     assert "SSH port : 22 -> 2222" in text
     assert "ssh.set_port" in commands.recent_audit(context)
     assert "ssh_port: 2222" in context.config.paths.config_file.read_text(encoding="utf-8")
+
+
+def test_relay_configure_persists_ports_bind_and_path(
+    context: commands.AppContext,
+) -> None:
+    import socket
+
+    context.config = replace(context.config, ssh_ws_port=80, ssh_ws_listener_port=10022)
+    path = context.config.paths.config_file
+    path.write_text(
+        path.read_text(encoding="utf-8") + "ssh_ws_listener_port: 10022\n",
+        encoding="utf-8",
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        public = int(sock.getsockname()[1])
+    commands.relay_configure(
+        context, port=public, listener_port=10022, bind="127.0.0.1", path="/ws"
+    )
+    written = path.read_text(encoding="utf-8")
+    assert f"ssh_ws_port: {public}" in written
+    assert "ssh_ws_listener_port: 10022" in written
+    assert "ssh_ws_bind: 127.0.0.1" in written
+    assert "ssh_ws_path: /ws" in written
+    with context.database.session() as connection:
+        actions = [row["action"] for row in connection.execute("SELECT action FROM audit_events")]
+    assert "relay.configure" in actions

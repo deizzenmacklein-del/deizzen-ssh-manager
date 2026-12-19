@@ -23,10 +23,16 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from . import migrations, netcheck, scheduler
 from .config import Config
 from .database import Database
-from .errors import LimitError
+from .errors import DeizzenError, LimitError
 from .login_limits import LoginLimitStore
+from .run import Command, CommandRunner, SubprocessRunner
 from .services import ServiceProbe, ServiceSpec, ServiceState
-from .ssh_manager import resolve_ssh_port
+from .ssh_manager import (
+    effective_ssh_port,
+    forwarding_policy,
+    resolve_ssh_port,
+    sshd_effective_settings,
+)
 from .system_monitor import SystemSnapshot
 from .timeutil import format_local, utcnow
 
@@ -342,15 +348,25 @@ def check_database(database: Database) -> list[Check]:
     return checks
 
 
-def check_ssh_configuration(config: Config) -> list[Check]:
-    reading = resolve_ssh_port(
-        config.paths.sshd_config,
-        exclude=(config.ssh_ws_listener_port,) if config.ssh_ws_listener_port else (),
-    )
+def check_ssh_configuration(config: Config, runner: CommandRunner | None = None) -> list[Check]:
+    excluded = (config.ssh_ws_listener_port,) if config.ssh_ws_listener_port else ()
+    reading = resolve_ssh_port(config.paths.sshd_config, exclude=excluded)
     if reading.available:
         return [
             Check("SSH configuration", CheckStatus.OK, f"port {reading.port} from {reading.source}")
         ]
+    # Ubuntu ships no active Port line; the daemon still listens on 22. Ask it
+    # for the effective value instead of reporting the port as unknown.
+    if runner is not None:
+        port = effective_ssh_port(config.paths.sshd_config, runner, exclude=excluded)
+        if port is not None:
+            return [
+                Check(
+                    "SSH configuration",
+                    CheckStatus.OK,
+                    f"port {port} from sshd -T ({reading.detail})",
+                )
+            ]
     return [
         Check(
             "SSH configuration",
@@ -358,6 +374,115 @@ def check_ssh_configuration(config: Config) -> list[Check]:
             f"port could not be determined ({reading.detail}); receipts will omit it",
         )
     ]
+
+
+def check_ssh_forwarding(config: Config, runner: CommandRunner | None = None) -> Check:
+    """Internet tunneling needs sshd to allow TCP forwarding.
+
+    A successful login is not proof that a tunnel works: ``AllowTcpForwarding no``
+    and ``DisableForwarding yes`` both accept the password and then refuse the
+    forwarded channel. The merged ``sshd -T`` view is the only reliable source
+    on a host whose configuration is split across Include files.
+    """
+    if runner is None:
+        return Check(
+            "SSH forwarding",
+            CheckStatus.UNKNOWN,
+            "sshd -T was not run; forwarding policy is unverified",
+        )
+    settings = sshd_effective_settings(config.paths.sshd_config, runner)
+    allowed, detail = forwarding_policy(settings)
+    if allowed is None:
+        return Check("SSH forwarding", CheckStatus.UNKNOWN, detail)
+    if not allowed:
+        return Check(
+            "SSH forwarding",
+            CheckStatus.FAIL,
+            f"TCP forwarding is disabled ({detail}); SSH logins work but internet "
+            "tunneling through SSH/SSH-WS will fail. Set AllowTcpForwarding yes and "
+            "DisableForwarding no in sshd_config, then reload sshd.",
+        )
+    return Check("SSH forwarding", CheckStatus.OK, f"enabled ({detail})")
+
+
+def check_firewall(config: Config, runner: CommandRunner | None = None) -> Check:
+    """Report a host firewall and the exact ports that must be open.
+
+    DEIZZEN never edits firewall rules; provider firewalls and NAT are outside
+    the host, so the check only names what the operator has to allow.
+    """
+    active_runner = runner or SubprocessRunner()
+    labels: list[str] = []
+    ufw_active = False
+    nft_active = False
+    try:
+        result = active_runner.run(
+            Command.of("ufw", "status", description="read the host firewall state")
+        )
+    except DeizzenError:
+        result = None
+    if result is not None and result.ok and "status: active" in result.stdout.lower():
+        ufw_active = True
+        labels.append("ufw active")
+    else:
+        try:
+            if "ENABLED=YES" in Path("/etc/ufw/ufw.conf").read_text(encoding="utf-8").upper():
+                ufw_active = True
+                labels.append("ufw enabled")
+        except OSError:
+            pass
+    try:
+        result = active_runner.run(
+            Command.of("nft", "list", "ruleset", description="read the nftables ruleset")
+        )
+    except DeizzenError:
+        result = None
+    if result is not None and result.ok and "table" in result.stdout:
+        nft_active = True
+        labels.append("nftables rules present")
+    elif not nft_active and Path("/etc/nftables.conf").is_file():
+        labels.append("nftables configured")
+        nft_active = True
+    ports = _firewall_ports(config, _effective_ssh_port(config, active_runner))
+    port_text = ", ".join(str(port) for port in ports)
+    if ufw_active or nft_active:
+        return Check(
+            "Firewall",
+            CheckStatus.WARN,
+            f"{'; '.join(labels)}; allow TCP {port_text} in the host firewall and in "
+            "the provider firewall. DEIZZEN does not change firewall rules.",
+        )
+    return Check(
+        "Firewall",
+        CheckStatus.OK,
+        f"no active host firewall detected; the provider firewall is outside DEIZZEN. "
+        f"Ports in use: TCP {port_text}",
+    )
+
+
+def _effective_ssh_port(config: Config, runner: CommandRunner) -> int:
+    if config.ssh_port is not None:
+        return config.ssh_port
+    excluded = (config.ssh_ws_listener_port,) if config.ssh_ws_listener_port else ()
+    reading = resolve_ssh_port(config.paths.sshd_config, exclude=excluded)
+    if reading.port is not None:
+        return reading.port
+    return effective_ssh_port(config.paths.sshd_config, runner, exclude=excluded) or 22
+
+
+def _firewall_ports(config: Config, ssh_port: int) -> tuple[int, ...]:
+    ports: set[int] = set()
+    ports.add(ssh_port)
+    for value in (
+        config.ssh_ws_port,
+        config.dropbear_port,
+        config.xray_trojan_port,
+        config.xray_vless_port,
+        config.xray_vmess_port,
+    ):
+        if value is not None:
+            ports.add(value)
+    return tuple(sorted(ports))
 
 
 def check_ssh_service(probe: ServiceProbe) -> Check:
@@ -658,6 +783,7 @@ def run_diagnostics(
     database: Database,
     snapshot: SystemSnapshot,
     probe: ServiceProbe,
+    runner: CommandRunner | None = None,
 ) -> list[Check]:
     """Run every read-only check and return them in display order."""
     checks: list[Check] = [
@@ -669,7 +795,9 @@ def run_diagnostics(
     checks.append(check_timezone(config))
     checks.extend(check_database(database))
     checks.append(check_state_directory(config))
-    checks.extend(check_ssh_configuration(config))
+    checks.extend(check_ssh_configuration(config, runner))
+    checks.append(check_ssh_forwarding(config, runner))
+    checks.append(check_firewall(config, runner))
     checks.append(check_ssh_service(probe))
     checks.extend(check_dropbear(config, probe))
     checks.extend(check_login_limits(config))

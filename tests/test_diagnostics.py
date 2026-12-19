@@ -437,3 +437,64 @@ def test_a_manual_run_does_not_prove_automatic_sampling(
     )
     assert check.status is diagnostics.CheckStatus.WARN
     assert "no successful run" in check.detail
+
+
+class _SshdRunner:
+    """Returns the merged `sshd -T` view a real daemon would print."""
+
+    def __init__(self, output: str) -> None:
+        self.output = output
+
+    def run(self, command):  # type: ignore[no-untyped-def]
+        from deizzen.run import CommandResult
+
+        return CommandResult(command=command, returncode=0, stdout=self.output)
+
+
+def test_ssh_port_falls_back_to_the_daemon_view(
+    config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deizzen import ssh_manager
+
+    monkeypatch.setattr(ssh_manager, "find_sshd_binary", lambda binary=None: "/usr/sbin/sshd")
+    check = diagnostics.check_ssh_configuration(
+        config, _SshdRunner("port 2200\nallowtcpforwarding yes\n")
+    )[0]
+    assert check.status is diagnostics.CheckStatus.OK
+    assert "2200" in check.detail
+    assert "sshd -T" in check.detail
+
+
+def test_ssh_forwarding_must_be_enabled_for_tunneling(
+    config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deizzen import ssh_manager
+
+    monkeypatch.setattr(ssh_manager, "find_sshd_binary", lambda binary=None: "/usr/sbin/sshd")
+    check = diagnostics.check_ssh_forwarding(
+        config, _SshdRunner("port 22\nallowtcpforwarding no\n")
+    )
+    assert check.status is diagnostics.CheckStatus.FAIL
+    assert "internet tunneling" in check.detail
+
+
+def test_disable_forwarding_overrides_allow_tcp_forwarding(
+    config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deizzen import ssh_manager
+
+    monkeypatch.setattr(ssh_manager, "find_sshd_binary", lambda binary=None: "/usr/sbin/sshd")
+    check = diagnostics.check_ssh_forwarding(
+        config,
+        _SshdRunner("port 22\nallowtcpforwarding yes\ndisableforwarding yes\n"),
+    )
+    assert check.status is diagnostics.CheckStatus.FAIL
+
+
+def test_firewall_check_lists_every_orbit_port(config: Config) -> None:
+    check = diagnostics.check_firewall(config, _SshdRunner(""))
+    assert "22" in check.detail
+    assert "8443" in check.detail
+    assert "8444" in check.detail
+    assert "8445" in check.detail
+    assert "provider firewall" in check.detail

@@ -143,8 +143,11 @@ run in dependency order and are safe to repeat:
    pair is discovered under `/etc/deizzen/tls`, Let's Encrypt and the common
    acme.sh locations.
 3. Create the VLESS, VMess and Trojan inbounds. Without a certificate the two
-   VLESS/VMess inbounds run without TLS and Trojan is skipped, not faked. Each
-   inbound is validated and its live listener is verified.
+   VLESS/VMess inbounds use plain WebSocket (`security: none`, `network: ws`)
+   and Trojan is skipped, not faked. Each inbound is validated and its live
+   listener is verified. The generated outbound is `freedom` with
+   `domainStrategy: UseIPv4`, so a connected client can actually reach the
+   internet on a host whose IPv6 route is unusable.
 4. Add the dedicated loopback sshd listener, then install the relay on the
    public port.
 5. Install `dropbear-bin` when requested, create one Ed25519 host key, then
@@ -163,27 +166,21 @@ checks the service or listener it just created.
 
 The first installation has no administrator row, so host root remains the gate
 for `deizzen setup`, as it does for the rest of the bootstrap. Once an
-administrator exists, setup is an ordinary privileged operation and is **not**
-allowed to bypass the role check. Before touching a component, `scripts/install.sh`
-runs:
-
-```bash
-deizzen whoami --check
-```
-
-Exit `0` means provisioning is allowed (no administrator, or an owner/admin
-session). Exit `2` means a login is required. The installer prompts for that
-login interactively; a non-interactive run with no session refuses component
-setup with a recovery command instead of failing component-by-component:
+administrator exists, an ordinary `deizzen setup` is a privileged operation and
+requires an owner/admin session:
 
 ```bash
 sudo deizzen login
 sudo deizzen setup --all
 ```
 
-The check is made once, before any component is touched, so a declined or failed
-login cannot leave a half-configured tree. Operators and viewers cannot provision
-components; the check reports the missing permissions.
+During installation, `scripts/install.sh` already runs as root and sets its own
+installer authorization. It calls `deizzen setup --installer` (and marks the
+environment for `deizzen domain set`), so a preserved administrator row cannot
+make the one-command install stop at a login prompt that no one is present to
+answer. Every resulting action is audited as `root`. The installer marker is
+refused unless the process is root; a normal terminal session still goes through
+the role check.
 
 The relay's loopback listener is added to the
 managed sshd configuration on a normal `ssh.service` host, or to a managed
@@ -204,7 +201,7 @@ sudo deizzen setup --schedule
 The individual commands remain available for repair and inspection:
 `deizzen provision plan`, `deizzen provision xray --download`,
 `deizzen xray setup <protocol>`, `deizzen ssh-port ws-add`, `deizzen relay
-set-port`, `deizzen dropbear status|install|set-port`, `deizzen nginx apply`,
+set-port|configure`, `deizzen dropbear status|install|set-port`, `deizzen nginx apply`,
 `deizzen welcome set`, `deizzen tls issue`, `deizzen tls renew` and
 `deizzen client-config`. Dropbear is documented in
 [`DROPBEAR.md`](DROPBEAR.md).
@@ -228,10 +225,13 @@ matters; the database and secrets are not inside them.
 A second run without `--upgrade` is refused when a database already exists; this
 prevents an accidental reinstall from being mistaken for an upgrade. A preserved
 configuration is never rewritten wholesale. If it predates the relay and has no
-`ssh_ws_port` or `ssh_ws_listener_port`, the installer adds only those two keys
-(choosing free ports from real listeners, or using the ports the administrator
-named) and leaves every other setting, comment and value intact. `--dry-run`
-previews the same addition without writing it.
+`ssh_ws_port` or `ssh_ws_listener_port`, or predates managed Xray and has no
+`xray_trojan_port`/`xray_vless_port`/`xray_vmess_port`/`xray_api`, the installer
+adds only the missing keys (choosing free ports from real listeners, or using the
+ports the administrator named) and leaves every other setting, comment and value
+intact. The same backfill runs in `deizzen setup`, so a manual setup on an old
+file no longer stops with a "must be set in deizzen.yaml" message. `--dry-run`
+previews the addition without writing it.
 
 Re-running the component setup is idempotent: an unchanged Xray binary is not
 replaced and an already configured inbound is left alone.

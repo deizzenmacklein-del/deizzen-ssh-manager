@@ -21,10 +21,11 @@ The setup is deliberately sequential and fail-soft:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import os
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import auth, commands
+from . import auth, commands, installer, ssh_manager
 from .auth import Permission
 from .certificates import publish_certificate, validate_pair
 from .config import Config
@@ -125,18 +126,26 @@ class _Collector:
         return True
 
 
-def provisioning_authorization(context: commands.AppContext) -> tuple[bool, str]:
+def provisioning_authorization(
+    context: commands.AppContext, *, installer_mode: bool = False
+) -> tuple[bool, str]:
     """Whether this process may install or change the managed components.
 
     A host with no administrator row is still gated by root, exactly like the
     rest of the pre-authentication bootstrap. Once an administrator exists the
     setup commands are ordinary privileged operations, so the installer must
-    establish a session instead of bypassing the role check. The check is made
-    once, before any component is touched, so an upgrade cannot leave a
-    half-configured tree behind.
+    establish a session instead of bypassing the role check. ``installer_mode``
+    is the narrow exception used by ``scripts/install.sh``: root running the
+    installation may provision the components it just installed, and every
+    action is still audited as ``root``. It is refused for any other user.
     """
     if context.dry_run:
         return True, "dry run: no change is made"
+    environment_installer = os.environ.get("DEIZZEN_INSTALLER") == "1"
+    if installer_mode or environment_installer:
+        if not hasattr(os, "geteuid") or os.geteuid() != 0:
+            return False, "installer mode requires root"
+        return True, "installer mode: root authorization"
     try:
         if not auth.configured(context):
             return True, "no administrator is configured; host root is the gate"
@@ -158,6 +167,80 @@ def provisioning_authorization(context: commands.AppContext) -> tuple[bool, str]
 def _reload_config(context: commands.AppContext) -> Config:
     context.config = Config.load(context.config.paths.config_file)
     return context.config
+
+
+def _ensure_component_settings(context: commands.AppContext, collector: _Collector) -> None:
+    """Persist missing relay/Xray ports before a component reads them.
+
+    ``install.sh`` preserves an existing ``deizzen.yaml``. Older files predate
+    the relay and some Xray keys, so setup would otherwise print the plan and
+    then fail with "ssh_ws_listener_port and ssh_ws_port must be set". Only the
+    missing keys are added; every existing value and comment is kept.
+    """
+    path = context.config.paths.config_file
+    if not path.is_file():
+        return
+    try:
+        occupied = installer.listening_ports_with_owners(context.runner)
+        assignments, warnings = installer.ensure_component_settings(
+            path, occupied, write=not context.dry_run
+        )
+    except (DeizzenError, OSError, ValueError) as exc:
+        collector.add("Configuration ports", "FAIL", str(exc))
+        return
+    collector.warnings.extend(warnings)
+    if assignments:
+        if context.dry_run:
+            # Make the preview coherent: later steps must see the ports that
+            # would have been written, without touching deizzen.yaml.
+            current = context.config
+            public = assignments.get("ssh_ws_port")
+            listener = assignments.get("ssh_ws_listener_port")
+            trojan = assignments.get("xray_trojan_port")
+            vless = assignments.get("xray_vless_port")
+            vmess = assignments.get("xray_vmess_port")
+            api = assignments.get("xray_api")
+            context.config = replace(
+                current,
+                ssh_ws_port=int(public) if public is not None else current.ssh_ws_port,
+                ssh_ws_listener_port=(
+                    int(listener) if listener is not None else current.ssh_ws_listener_port
+                ),
+                xray_trojan_port=(int(trojan) if trojan is not None else current.xray_trojan_port),
+                xray_vless_port=int(vless) if vless is not None else current.xray_vless_port,
+                xray_vmess_port=int(vmess) if vmess is not None else current.xray_vmess_port,
+                xray_api=str(api) if api is not None else current.xray_api,
+            )
+            collector.add(
+                "Configuration ports",
+                "OK",
+                "would add " + ", ".join(f"{key} {value}" for key, value in assignments.items()),
+            )
+        else:
+            _reload_config(context)
+            collector.add(
+                "Configuration ports",
+                "OK",
+                "added " + ", ".join(f"{key} {value}" for key, value in assignments.items()),
+            )
+
+
+def _check_forwarding(context: commands.AppContext, collector: _Collector) -> None:
+    """Fail setup when sshd would accept the login but refuse every tunnel."""
+    settings = ssh_manager.sshd_effective_settings(context.config.paths.sshd_config, context.runner)
+    allowed, detail = ssh_manager.forwarding_policy(settings)
+    if allowed is None:
+        collector.add("SSH forwarding", "WARN", detail)
+    elif not allowed:
+        collector.add(
+            "SSH forwarding",
+            "FAIL",
+            f"TCP forwarding is disabled ({detail}); logins will work but internet "
+            "tunneling will not. Set AllowTcpForwarding yes and DisableForwarding no, "
+            "then reload sshd and re-run setup.",
+        )
+    else:
+        collector.add("SSH forwarding", "OK", f"enabled ({detail})")
 
 
 def _publish_and_configure(
@@ -378,13 +461,29 @@ def _install_dropbear(
     )
 
 
-def run_setup(context: commands.AppContext, options: SetupOptions) -> SetupReport:
+def run_setup(
+    context: commands.AppContext,
+    options: SetupOptions,
+    *,
+    installer_mode: bool = False,
+) -> SetupReport:
     """Configure every requested component, in dependency order."""
     collector = _Collector(dry_run=context.dry_run)
-    authorized, authorization_detail = provisioning_authorization(context)
+    authorized, authorization_detail = provisioning_authorization(
+        context, installer_mode=installer_mode
+    )
     if not authorized:
         collector.add("Administrator session", "FAIL", authorization_detail)
         return SetupReport(tuple(collector.steps), tuple(collector.warnings))
+    if installer_mode or os.environ.get("DEIZZEN_INSTALLER") == "1":
+        # The installer itself is root; component commands then pass their own
+        # role check, and the audit trail records the actor as root.
+        context.actor = "root"
+        context.service_mode = True
+    if options.xray or options.relay:
+        _ensure_component_settings(context, collector)
+    if options.relay:
+        _check_forwarding(context, collector)
     if context.config.primary_domain is None:
         collector.warnings.append(
             "no primary domain is configured; receipts and payloads cannot use a host name"

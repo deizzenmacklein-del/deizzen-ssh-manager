@@ -98,7 +98,13 @@ open work by ID so it cannot disappear between phases.
   the running engine through `adi`, so existing proxy clients are not
   disconnected; a port change restarts the unit. The command verifies that the
   port is really listening and rolls the configuration back on failure. Trojan
-  setup requires TLS paths.
+  setup requires TLS paths. Without a certificate, new VLESS and VMess inbounds
+  use plain WebSocket (`security: none`, `network: ws`) so a client can connect
+  before ACME is arranged; adding a certificate later upgrades them to TLS. A
+  managed configuration always has a `freedom` outbound with
+  `domainStrategy: UseIPv4` by default, so an account that authenticates also has
+  a route to the internet; set `xray_domain_strategy` to `UseIPv6`, `UseIP` or
+  `AsIs` when the host requires it.
 * `create trojan|vless|vmess` creates a genuine Xray client identity and adds it
   to the running engine through the HandlerService. The credential is written to
   a root-only file (`/etc/deizzen/secrets/xray`, mode 0600) and never to the
@@ -165,10 +171,18 @@ open work by ID so it cannot disappear between phases.
   not a general proxy: the CONNECT target is validated but never dialled, and
   the forwarding target always comes from configuration, never from the client.
   There is no DNS lookup or redirect.
-* `relay status`, `restart`, `set-port` and `remove` are in the CLI and the
-  More Actions relay submenu. `set-port` checks the new port, rewrites and
-  restarts the unit, verifies the listener, then saves the setting; a failure
-  restores the old configuration and unit.
+* `relay status`, `restart`, `set-port`, `configure` and `remove` are in the CLI
+  and the More Actions relay submenu. `set-port` checks the new port, rewrites
+  and restarts the unit, verifies the listener, then saves the setting; a
+  failure restores the old configuration and unit. `relay configure` sets the
+  public port, loopback listener, bind address and WebSocket path together and
+  rolls both the configuration and the sshd listener back on failure.
+* A request with `Upgrade: websocket` is accepted with or without
+  `Sec-WebSocket-Key`. After the `101`, the relay detects a raw `SSH-` banner
+  and forwards the unframed stream that HTTP Custom/Injector payloads send;
+  RFC 6455 framed clients, including CDN and browser clients, keep using
+  masked frames. Both forms still forward only to the configured loopback sshd
+  listener.
 * A real OpenSSH login through the relay succeeded. SSH and SSH-WS bytes stay in
   separate ledger rows and both count against the same account quota.
 
@@ -227,9 +241,11 @@ open work by ID so it cannot disappear between phases.
   An upgrade adds missing SSH-WS port settings to an older configuration but
   preserves every existing value. If the preserved domain differs from the one
   supplied, the installer explains both and asks before replacing it; `--yes`
-  keeps the existing domain unless `--set-domain` is also passed. When an
-  administrator already exists, component setup asks for `deizzen login` instead
-  of bypassing the role check, and a failed component is reported with its exact
+  keeps the existing domain unless `--set-domain` is also passed. Component
+  setup runs as the installer's root process and audits every action as `root`;
+  ordinary non-installer setup still requires an owner/admin session. A missing
+  relay or Xray port key is added to an old configuration instead of failing
+  with a manual-edit message. A failed component is reported with its exact
   recovery command. `--upgrade` takes a database safety copy and keeps accounts,
   usage history and settings.
 
@@ -271,7 +287,9 @@ open work by ID so it cannot disappear between phases.
   treats a configuration file as proof that a service runs.
 * `deizzen diagnose` runs the read-only health checks with `ok`, `warn`, `fail`
   and `unknown` results, including whether automatic sampling is installed,
-  active and recording runs.
+  active and recording runs, whether `sshd` allows TCP forwarding (a login
+  otherwise works while every tunnel fails), and which TCP ports a detected
+  UFW/nftables firewall must allow.
 * Every administrative action writes an audit row and a JSON audit log line.
 
 ## Requirements

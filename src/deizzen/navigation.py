@@ -198,10 +198,16 @@ RELAY_MENU: tuple[MenuOption, ...] = (
     MenuOption("2", "INSTALL / UPDATE RELAY", "relay.install", "Write and start the unit"),
     MenuOption("3", "RESTART RELAY", "relay.restart", "Restart and verify the listener"),
     MenuOption("4", "CHANGE PUBLIC PORT", "relay.port", "Rewrite, restart and verify the port"),
-    MenuOption("5", "REMOVE RELAY", "relay.remove", "Stop and remove the unit"),
-    MenuOption("6", "SSHD RELAY LISTENER", "relay.ws", "The second sshd port the relay targets"),
-    MenuOption("7", "ADD RELAY LISTENER", "relay.ws_add", "Validate and reload sshd"),
-    MenuOption("8", "REMOVE RELAY LISTENER", "relay.ws_remove", "Leave direct SSH alone"),
+    MenuOption(
+        "5",
+        "CONFIGURE PORTS, BIND AND PATH",
+        "relay.configure",
+        "Validated ports, address and WebSocket path",
+    ),
+    MenuOption("6", "REMOVE RELAY", "relay.remove", "Stop and remove the unit"),
+    MenuOption("7", "SSHD RELAY LISTENER", "relay.ws", "The second sshd port the relay targets"),
+    MenuOption("8", "ADD RELAY LISTENER", "relay.ws_add", "Validate and reload sshd"),
+    MenuOption("9", "REMOVE RELAY LISTENER", "relay.ws_remove", "Leave direct SSH alone"),
     BACK,
 )
 

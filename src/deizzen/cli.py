@@ -67,6 +67,7 @@ from .commands import (
     read_password_from_stdin,
     recent_audit,
     recent_operations,
+    relay_configure,
     relay_install,
     relay_remove,
     relay_restart,
@@ -319,6 +320,16 @@ def build_parser() -> argparse.ArgumentParser:
         "set-port", help="change the public SSH-WS port with rollback"
     )
     relay_port_parser.add_argument("port", type=int)
+    relay_configure_parser = relay_subparsers.add_parser(
+        "configure",
+        help="set the public/listener ports, bind address and WebSocket path in one change",
+    )
+    relay_configure_parser.add_argument("--port", type=int, help="public SSH-WS port")
+    relay_configure_parser.add_argument(
+        "--listener-port", type=int, help="loopback sshd listener the relay forwards to"
+    )
+    relay_configure_parser.add_argument("--bind", help="relay bind address, e.g. 0.0.0.0")
+    relay_configure_parser.add_argument("--path", help="WebSocket path, e.g. /orbit")
 
     ssh_port_parser = subparsers.add_parser(
         "ssh-port", help="inspect or change the SSH listener port safely"
@@ -533,6 +544,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--dropbear", action="store_true", help="install the managed second SSH daemon"
     )
     setup.add_argument("--schedule", action="store_true", help="install the systemd timers")
+    setup.add_argument(
+        "--installer",
+        action="store_true",
+        help="root installer authorization (set by scripts/install.sh; audited as root)",
+    )
     setup.add_argument("--tls-cert", type=Path, help="existing certificate/full chain PEM")
     setup.add_argument("--tls-key", type=Path, help="private key matching --tls-cert")
     setup.add_argument("--acme-email", help="issue a certificate with certbot using this account")
@@ -647,6 +663,17 @@ def main(argv: list[str] | None = None) -> int:
             audit_log=context.config.paths.audit_log,
             verbose=args.verbose,
         )
+        installer_mode = bool(getattr(args, "installer", False)) or (
+            os.environ.get("DEIZZEN_INSTALLER") == "1"
+        )
+        if installer_mode:
+            if not hasattr(os, "geteuid") or os.geteuid() != 0:
+                raise DeizzenError("installer mode requires root")
+            # scripts/install.sh runs as root. Its work is audited as root; a
+            # normal root shell can still use the same narrow path, but the
+            # administrator role model remains the gate for non-installer runs.
+            context.actor = "root"
+            context.service_mode = True
         if getattr(args, "scheduled", False) and os.environ.get("DEIZZEN_SERVICE") == "1":
             # Only the root-owned unit sets this marker; a manual --scheduled
             # run still has to pass the administrator check.
@@ -976,6 +1003,17 @@ def _dispatch_relay(args: argparse.Namespace, context: AppContext) -> int:
         return EXIT_OK
     if args.action == "set-port":
         print(relay_set_port(context, str(args.port)))
+        return EXIT_OK
+    if args.action == "configure":
+        print(
+            relay_configure(
+                context,
+                port=args.port,
+                listener_port=args.listener_port,
+                bind=args.bind,
+                path=args.path,
+            )
+        )
         return EXIT_OK
     if args.action == "remove":
         if not context.dry_run and not args.yes:
@@ -1454,6 +1492,8 @@ def _dispatch(
                 acme_webroot=args.acme_webroot,
                 acme_standalone=args.acme_standalone,
             ),
+            installer_mode=bool(getattr(args, "installer", False))
+            or os.environ.get("DEIZZEN_INSTALLER") == "1",
         )
         print(setup_report.render())
         return EXIT_OK if setup_report.ok else EXIT_ERROR
