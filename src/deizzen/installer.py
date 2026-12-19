@@ -56,6 +56,12 @@ REQUIRED_COMMANDS = (
     "ss",
     "systemctl",
     "sshd",
+    # Used by the components the installer provisions in the same pass.
+    "openssl",
+    "cmake",
+    "nginx",
+    "certbot",
+    "ufw",
 )
 #: Only reported, never changed. A listener on one of these ports is a conflict
 #: the operator must resolve; the installer does not stop the process.

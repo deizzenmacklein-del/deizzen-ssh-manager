@@ -7,9 +7,12 @@ DEIZZEN command with its existing validation, rollback and audit rows.
 
 The setup is deliberately sequential and fail-soft:
 
-* TLS is acquired/published first, because Trojan refuses to start without it.
-* Xray is installed before the certificate is published, so the service group
-  that must read the private key exists.
+* The engine's service account is created first, so published certificates can
+  be group-readable by it.
+* TLS is acquired/published before Xray is installed or validated, because a
+  configuration that names a certificate must find that file on disk.
+* Xray is installed before its inbounds, because each inbound needs the engine
+  to validate the candidate configuration.
 * The relay listener is added before the relay unit, because the unit refuses a
   target that is not listening.
 * A failed optional component is reported and does not hide the components that
@@ -27,11 +30,11 @@ from pathlib import Path
 from . import commands, ssh_manager
 from .certificates import publish_certificate, validate_pair
 from .config import Config
-from .errors import DeizzenError, ValidationError
+from .errors import BackendError, DeizzenError, ValidationError
 from .integration import discover_certificates
 from .models import Protocol
 from .run import Command
-from .xray_install import unit_path
+from .xray_install import ensure_service_account, unit_path
 
 
 @dataclass(frozen=True)
@@ -347,10 +350,13 @@ def _open_firewall(context: commands.AppContext, collector: _Collector) -> None:
         return
     opened: list[str] = []
     udpgw_opened = False
-    ufw = context.runner.run(
-        Command.of("ufw", "status", description="check ufw", env={"LC_ALL": "C"})
-    )
-    if ufw.ok and "Status: active" in ufw.stdout:
+    try:
+        ufw = context.runner.run(
+            Command.of("ufw", "status", description="check ufw", env={"LC_ALL": "C"})
+        )
+    except BackendError:
+        ufw = None
+    if ufw is not None and ufw.ok and "Status: active" in ufw.stdout:
         for port in sorted(ports):
             result = context.runner.run(
                 Command.of(
@@ -384,10 +390,13 @@ def _open_firewall(context: commands.AppContext, collector: _Collector) -> None:
         )
         udpgw_opened = bool(loopback.ok)
     else:
-        firewalld = context.runner.run(
-            Command.of("firewall-cmd", "--state", description="check firewalld")
-        )
-        if firewalld.ok and "running" in firewalld.stdout:
+        try:
+            firewalld = context.runner.run(
+                Command.of("firewall-cmd", "--state", description="check firewalld")
+            )
+        except BackendError:
+            firewalld = None
+        if firewalld is not None and firewalld.ok and "running" in firewalld.stdout:
             for port in sorted(ports):
                 result = context.runner.run(
                     Command.of(
@@ -540,9 +549,16 @@ def run_setup(context: commands.AppContext, options: SetupOptions) -> SetupRepor
         collector.warnings.append(
             "no primary domain is configured; receipts and payloads cannot use a host name"
         )
-    engine_ready = _install_xray_engine(context, options, collector)
-    if engine_ready or options.certificate is not None or options.acme_email:
+    if options.xray:
+        try:
+            ensure_service_account(context.runner)
+        except (DeizzenError, OSError) as exc:
+            collector.add("Xray service account", "FAIL", str(exc))
+        else:
+            collector.add("Xray service account", "OK", "deizzen-xray user and group exist")
+    if options.xray or options.relay or options.certificate is not None or options.acme_email:
         _configure_tls(context, options, collector)
+    engine_ready = _install_xray_engine(context, options, collector)
     xray_ready = engine_ready and _install_inbounds(context, options, collector)
     _install_relay(context, options, collector)
     _configure_tunnel(context, collector)

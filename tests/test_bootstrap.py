@@ -159,8 +159,8 @@ def test_components_are_configured_in_dependency_order(
     )
     assert not report.failed, report.render()
     assert calls == [
-        "xray.install",
         "tls.configure",
+        "xray.install",
         "xray.setup.vless",
         "xray.setup.vmess",
         "xray.setup.trojan",

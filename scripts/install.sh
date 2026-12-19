@@ -169,7 +169,7 @@ fi
 
 export PYTHONPATH="${SOURCE_DIR}/src"
 
-PACKAGES=(python3-venv python3-pip sqlite3 iproute2 passwd openssh-server ca-certificates tzdata nginx fail2ban certbot build-essential cmake)
+PACKAGES=(python3-venv python3-pip sqlite3 iproute2 passwd openssh-server ca-certificates tzdata nginx fail2ban certbot build-essential cmake ufw openssl)
 
 preflight() {
     "${PYTHON}" -m deizzen.installer preflight --source "${SOURCE_DIR}"
@@ -252,15 +252,6 @@ echo
 echo "Verifying the installed tree..."
 "${PYTHON}" -m deizzen.installer verify
 
-XRAY_STATUS=0
-if [[ "${WITH_XRAY}" -eq 1 ]]; then
-    echo
-    echo "Installing the pinned Xray engine..."
-    if ! "${LAUNCHER}" provision xray --download; then
-        XRAY_STATUS=1
-    fi
-fi
-
 UDPGW_STATUS=0
 echo
 echo "Installing the pinned badvpn UDP gateway on 127.0.0.1:7300..."
@@ -296,7 +287,7 @@ if [[ "${LAUNCH}" -eq 1 ]] && [[ -t 1 ]]; then
     echo "The console is ready. Run 'deizzen' to open the interactive menu."
 fi
 
-if [[ "${SETUP_STATUS}" -ne 0 || "${XRAY_STATUS}" -ne 0 || "${UDPGW_STATUS}" -ne 0 ]]; then
+if [[ "${SETUP_STATUS}" -ne 0 || "${UDPGW_STATUS}" -ne 0 ]]; then
     echo
     echo "Installation finished with component failures. See the FAIL rows above." >&2
     exit 1

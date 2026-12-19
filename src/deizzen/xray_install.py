@@ -388,7 +388,12 @@ def _run(runner: CommandRunner, *argv: str, description: str) -> str:
     return result.stdout
 
 
-def _ensure_service_account(runner: CommandRunner) -> None:
+def ensure_service_account(runner: CommandRunner) -> None:
+    """Create the unprivileged engine user and group, if they are absent.
+
+    Certificates are published to this group, so setup creates the account
+    before it writes a key that the engine must later read.
+    """
     group = runner.run(
         Command.of("getent", "group", SERVICE_GROUP, description="find the Xray group")
     )
@@ -671,7 +676,7 @@ def provision_xray(
         else:
             _validate_config(config, runner)
         if install_unit:
-            _ensure_service_account(runner)
+            ensure_service_account(runner)
             _prepare_permissions(config, runner, manage_group=True)
             target_unit, unit_commands, tls_warnings, backup = _install_unit(
                 config, runner, backup=None
