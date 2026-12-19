@@ -491,7 +491,7 @@ as ORB-008 and ORB-009.
 | SSH-WS / Nginx / Xray routes | `PARTIALLY IMPLEMENTED` | `/`, `/orbit` -> relay; `/vless`, `/vmess`, `/trojan` -> loopback inbounds, TLS upstream where configured. `tests/test_nginx_routes.py`; live four-route guest not run |
 | Tunnel-only SSH accounts | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `deizzen-tunnel` group plus `zz-deizzen-tunnel.conf`: forwarding yes, TTY/X11/agent no, `ForceCommand nologin`. `tests/test_tunnel.py`; no real `ssh -N` host test |
 | UDP gateway | `IMPLEMENTED BUT NOT FULLY VERIFIED` | `deizzen-udpgw.service` on loopback, BadVPN framing, per-client connection ids. `tests/test_udpgw.py`; no real gaming/call client |
-| Xray SSRF protection | `IMPLEMENTED AND VERIFIED` (unit) | freedom + blocked + api outbounds; `geoip:private`, loopback, link-local and RFC1918 blackholed; only `127.0.0.1:7300` excepted. `tests/test_xray.py` |
+| Xray SSRF protection | `IMPLEMENTED AND VERIFIED` (unit) | freedom + blocked + api outbounds; loopback, link-local/metadata, RFC1918, carrier-grade NAT and IPv6 unique-local ranges blackholed using explicit CIDRs (current Xray releases do not ship `geoip.dat`); only `127.0.0.1:7300` excepted. `tests/test_xray.py` |
 | Brute-force login cooldown | `IMPLEMENTED AND VERIFIED` (unit) | Five failures in fifteen minutes lock the actor via the audit table. `tests/test_auth.py` |
 | Cyber-Blue theme | `IMPLEMENTED AND VERIFIED` (unit/QA) | `theme.py`; every console primitive uses the palette and rounded frames. `tests/test_theme.py`, `tests/test_console.py` |
 | Bootstrap TLS | `IMPLEMENTED BUT NOT FULLY VERIFIED` | Self-signed pair generated with real OpenSSL when ACME cannot run; published 0644/0640. `tests/test_certificates_bootstrap.py`; no public CA run |

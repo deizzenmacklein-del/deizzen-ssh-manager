@@ -221,11 +221,24 @@ install_packages() {
         echo "  install these packages first: ${PACKAGES[*]}" >&2
         exit 1
     fi
-    echo
-    echo "Installing required distribution packages..."
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update
-    apt-get install -y --no-install-recommends "${PACKAGES[@]}"
+    local missing=() package
+    for package in "${PACKAGES[@]}"; do
+        if ! dpkg-query -W -f='${Status}' "${package}" 2>/dev/null | grep -q "install ok installed"; then
+            missing+=("${package}")
+        fi
+    done
+    if [[ "${#missing[@]}" -gt 0 ]]; then
+        echo
+        echo "Installing required distribution packages: ${missing[*]}"
+        export DEBIAN_FRONTEND=noninteractive
+        if ! apt-get update; then
+            echo "warning: apt-get update failed; trying the existing package lists" >&2
+        fi
+        apt-get install -y --no-install-recommends "${missing[@]}"
+    else
+        echo
+        echo "Required distribution packages are already installed."
+    fi
     # A stock Nginx default site always takes port 80, while ORBIT's relay is
     # designed to own that port. Remove only the untouched stock symlink, and
     # only when it is the sole enabled site; an existing website is never
@@ -246,23 +259,17 @@ echo "  source : ${SOURCE_DIR}"
 echo "  python : $("${PYTHON}" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
 echo
 
-if ! preflight; then
-    if [[ "${INSTALL_PACKAGES}" -eq 1 ]]; then
-        install_packages
-        echo
-        if ! preflight; then
-            echo "error: the host still fails the preflight checks" >&2
-            exit 1
-        fi
-    else
-        echo
-        echo "error: the host failed the preflight checks." >&2
-        echo "Fix the FAIL rows, or re-run with --install-packages to install them." >&2
-        exit 1
-    fi
+PREFLIGHT_OK=0
+if preflight; then
+    PREFLIGHT_OK=1
 fi
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
+    if [[ "${PREFLIGHT_OK}" -eq 0 ]]; then
+        echo
+        echo "error: the host failed the preflight checks; --dry-run does not install packages." >&2
+        exit 1
+    fi
     args=(apply --source "${SOURCE_DIR}" --timezone "${TIMEZONE}" --dry-run)
     [[ -n "${DOMAIN}" ]] && args+=(--domain "${DOMAIN}")
     [[ "${UPGRADE}" -eq 1 ]] && args+=(--upgrade)
@@ -275,6 +282,25 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     [[ -n "${DROPBEAR_PORT}" ]] && args+=(--dropbear-port "${DROPBEAR_PORT}")
     [[ -n "${ACME_EMAIL}" ]] && args+=(--http-challenge)
     exec "${PYTHON}" -m deizzen.installer "${args[@]}"
+fi
+
+# The base preflight does not require nginx, fail2ban, certbot or dropbear-bin,
+# so it can pass on a host where the optional components have no binaries yet.
+# Install the selected packages on every run, not only when that preflight fails.
+if [[ "${INSTALL_PACKAGES}" -eq 1 ]]; then
+    install_packages
+    if [[ "${PREFLIGHT_OK}" -eq 0 ]]; then
+        echo
+        if ! preflight; then
+            echo "error: the host still fails the preflight checks" >&2
+            exit 1
+        fi
+    fi
+elif [[ "${PREFLIGHT_OK}" -eq 0 ]]; then
+    echo
+    echo "error: the host failed the preflight checks." >&2
+    echo "Fix the FAIL rows, or re-run with --install-packages to install them." >&2
+    exit 1
 fi
 
 if [[ -f /etc/deizzen/deizzen.yaml ]]; then

@@ -1568,3 +1568,78 @@ mypy
 * A third-party HTTP Custom/HTTP Injector/Android client and Termux tap-to-copy.
 * A clean booted Ubuntu install with this exact UI build. No VPS was accessed,
   and nothing was merged or deployed by this run.
+
+## Post-installation failure repair (2026-12-19)
+
+A real Ubuntu 22.04 one-command install completed its core installation but
+three requested components failed and the Nginx TLS step was skipped. Each
+failure had a code cause; none was a missing operator step.
+
+### Root causes and fixes
+
+| Failure in the install | Root cause | Fix |
+| --- | --- | --- |
+| `Xray engine` failed with `illegal ip rule: geoip:private ... geoip.dat: no such file` | DEIZZEN wrote a `geoip:private` routing rule, but Xray 26.x does not bundle `geoip.dat`. The failed first install leaves that invalid configuration behind. | `xray.py` now uses explicit loopback, link-local/metadata, RFC1918, CGNAT and IPv6 local CIDRs. `xray_install._validate_config()` repairs an old `geoip:private` rule in a validated transaction so a re-run recovers instead of failing forever. |
+| `UDP gateway` installed but `127.0.0.1:7300/udp` was not listening | The unit restricted `RestrictAddressFamilies` to `AF_INET AF_INET6`, but Python's selector event loop creates an `AF_UNIX` self-pipe at startup. The process exited before binding. | `deizzen-udpgw.service` now allows `AF_INET AF_INET6 AF_UNIX`, the same correction already used by the relay unit. |
+| `Dropbear SSH` and `fail2ban` missing | `install.sh` installed packages only when the base preflight failed. `nginx`, `fail2ban`, `certbot` and `dropbear-bin` are not base preflight checks, so the installer skipped apt entirely and the component steps had no binaries. | `install.sh` checks the selected packages and installs the missing ones on every non-dry run, then re-runs the preflight only if it originally failed. |
+| `Nginx TLS front end` skipped for lack of a certificate | TLS setup was gated on a successful Xray install, so one engine failure also suppressed the self-signed bootstrap certificate and the relay's HTTPS front end. | Full setup now configures TLS independently of the proxy engine; a DNS mismatch still produces the self-signed bootstrap pair and an explicit warning. |
+
+### Evidence collected
+
+* Generated a fresh configuration with the new explicit CIDRs and validated it
+  with the real pinned engine:
+
+  ```bash
+  /tmp/xray-bin/xray run -test -c /tmp/xray-config-test/config.json
+  # Configuration OK.
+  ```
+
+* Reproduced the old `geoip:private` rule, ran the repair path, and validated the
+  rewritten file with the same engine:
+
+  ```bash
+  /tmp/xray-bin/xray run -test -c /tmp/xray-repair-test/config.json
+  # Configuration OK.
+  ```
+
+* The same engine accepted the fresh rule, the repaired old rule and a config
+  that already had an unrelated custom blocked rule:
+
+  ```bash
+  /tmp/xray-bin/xray run -test -c /tmp/xray-check-custom-rule/config.json
+  # Configuration OK.
+  ```
+
+* A real `--dry-run` against a stale `geoip:private` config validated the
+  repaired candidate and left the live file and its backup path untouched.
+
+* Added regression tests for the fresh rule, the old-rule repair, the custom
+  blocked rule, the installer package path, the UDP gateway address families and
+  TLS proceeding when Xray fails during a full setup.
+
+### Commands
+
+```bash
+python3.12 -m pytest
+# 1108 passed, 8 skipped (the Nginx tests need /usr/sbin/nginx)
+
+python3.10 -m pytest
+# 1108 passed, 8 skipped
+
+ruff check .
+ruff format --check .
+mypy
+# clean on both interpreters
+```
+
+### Still unverified
+
+* A fresh booted Ubuntu 22.04/24.04 run of this exact installer revision. The
+  failures above were reproduced from the reported host output and the repaired
+  Xray configuration was checked with the real pinned engine, not on a VPS.
+* A real `dropbear-bin` login and a real UDP gaming/call client; the package is
+  now installed, but the live services were not available in this environment.
+* The operator's domain was supplied as the literal placeholder
+  `yourdomain.com`, which resolves elsewhere. The installer correctly reported
+  the DNS mismatch. With this repair a mismatch produces the self-signed
+  bootstrap pair; rerun with the real domain to obtain a matching certificate.

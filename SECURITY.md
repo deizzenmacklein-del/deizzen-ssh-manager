@@ -365,10 +365,12 @@ advertised as fully verified:
 
 ## Production integration follow-up (2026-12-19)
 
-* Xray routes `geoip:private`, loopback, link-local, RFC1918 and metadata
-  ranges to a blackhole outbound, so a proxy user cannot reach the Xray API,
-  a local database or a cloud metadata service. The only loopback exception is
-  the local UDP gateway port `7300`.
+* Xray routes loopback, link-local/metadata, RFC1918, carrier-grade NAT and
+  IPv6 unique-local/link-local ranges to a blackhole outbound. The list uses
+  explicit CIDRs rather than `geoip:private`, because current Xray releases no
+  longer bundle `geoip.dat` and a geodata rule makes the whole configuration
+  invalid on a fresh install. The only loopback exception is the local UDP
+  gateway port `7300`.
 * New accounts can join the tunnel-only group: `PermitTTY no`,
   `AllowAgentForwarding no`, `X11Forwarding no` and `ForceCommand
   /usr/sbin/nologin`. `ssh -N` still forwards; an interactive shell does not.

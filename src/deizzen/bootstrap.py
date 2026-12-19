@@ -701,7 +701,9 @@ def run_setup(
     engine_ready = _install_xray_engine(context, options, collector)
     _install_relay(context, options, collector)
     tls_ready = False
-    if engine_ready or options.certificate is not None or options.acme_email:
+    if options.full or engine_ready or options.certificate is not None or options.acme_email:
+        # TLS does not depend on the proxy engine. A failed Xray install must
+        # not leave the SSH-WebSocket relay without its managed Nginx front end.
         tls_ready = _configure_tls(context, options, collector)
     if tls_ready:
         _reload_config(context)

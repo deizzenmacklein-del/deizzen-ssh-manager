@@ -226,7 +226,7 @@ def unit_text(port: int, python: str) -> str:
             "ProtectControlGroups=yes",
             "ProtectKernelModules=yes",
             "ProtectKernelTunables=yes",
-            "RestrictAddressFamilies=AF_INET AF_INET6",
+            "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
             "RestrictRealtime=yes",
             "LockPersonality=yes",
             "SystemCallArchitectures=native",

@@ -590,15 +590,20 @@ def test_api_stage_blocks_private_and_metadata_destinations(
     rules = document["routing"]["rules"]
     blocked = next(rule for rule in rules if rule.get("outboundTag") == "blocked")
     for network in (
-        "geoip:private",
         "127.0.0.0/8",
         "::1/128",
         "169.254.0.0/16",
+        "fe80::/10",
         "10.0.0.0/8",
         "172.16.0.0/12",
         "192.168.0.0/16",
+        "100.64.0.0/10",
+        "fc00::/7",
     ):
         assert network in blocked["ip"]
+    # Current Xray releases do not ship geoip.dat; a geodata rule would make
+    # the whole configuration fail validation on a fresh install.
+    assert not any(str(entry).startswith("geoip:") for entry in blocked["ip"])
     # 127.0.0.1:7300 is inside 127.0.0.0/8, so its exception must come first.
     udp_index = next(
         index
@@ -606,3 +611,76 @@ def test_api_stage_blocks_private_and_metadata_destinations(
         if rule.get("outboundTag") == "direct" and rule.get("port") == "7300"
     )
     assert udp_index < rules.index(blocked)
+
+
+def test_api_stage_repairs_an_old_geoip_rule_instead_of_failing(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    """An install interrupted before the geodata fix must be repairable."""
+    xray, _runner, _config = engine
+    xray.config_file.parent.mkdir(parents=True, exist_ok=True)
+    xray.config_file.write_text(
+        json.dumps(
+            {
+                "inbounds": [],
+                "outbounds": [
+                    {"protocol": "freedom", "tag": "direct"},
+                    {"protocol": "blackhole", "tag": "blocked"},
+                    {"protocol": "blackhole", "tag": "api"},
+                ],
+                "routing": {
+                    "rules": [
+                        {
+                            "type": "field",
+                            "ip": ["geoip:private", "127.0.0.0/8"],
+                            "outboundTag": "blocked",
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    xray.commit(xray.stage_api())
+    document = json.loads(xray.config_file.read_text(encoding="utf-8"))
+    blocked = next(
+        rule for rule in document["routing"]["rules"] if rule.get("outboundTag") == "blocked"
+    )
+    assert "geoip:private" not in blocked["ip"]
+    for network in ("127.0.0.0/8", "::1/128", "10.0.0.0/8", "192.168.0.0/16"):
+        assert network in blocked["ip"]
+
+
+def test_api_stage_keeps_private_ranges_blocked_when_a_custom_rule_exists(
+    engine: tuple[XrayEngine, FakeXrayRunner, Config],
+) -> None:
+    xray, _runner, _config = engine
+    xray.config_file.parent.mkdir(parents=True, exist_ok=True)
+    xray.config_file.write_text(
+        json.dumps(
+            {
+                "inbounds": [],
+                "outbounds": [
+                    {"protocol": "freedom", "tag": "direct"},
+                    {"protocol": "blackhole", "tag": "blocked"},
+                ],
+                "routing": {
+                    "rules": [
+                        {
+                            "type": "field",
+                            "ip": ["198.51.100.0/24"],
+                            "outboundTag": "blocked",
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    xray.commit(xray.stage_api())
+    document = json.loads(xray.config_file.read_text(encoding="utf-8"))
+    blocked = [
+        rule for rule in document["routing"]["rules"] if rule.get("outboundTag") == "blocked"
+    ]
+    assert any("127.0.0.0/8" in rule.get("ip", []) for rule in blocked)
+    assert any("198.51.100.0/24" in rule.get("ip", []) for rule in blocked)

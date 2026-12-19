@@ -28,3 +28,20 @@ def test_installer_installs_every_runtime_package_and_component() -> None:
     ):
         assert package in text
     assert "SETUP_ARGS+=(--all)" in text
+
+
+def test_installer_installs_component_packages_even_when_base_preflight_passes() -> None:
+    """nginx, fail2ban, certbot and dropbear-bin are not base preflight checks.
+
+    A host can pass the base preflight while every optional component package
+    is absent; the installer must still install them.
+    """
+    import re
+
+    text = (REPO / "scripts" / "install.sh").read_text(encoding="utf-8")
+    assert "Install the selected packages on every run" in text
+    assert "dpkg-query" in text
+    assert re.search(
+        r'if \[\[ "\$\{INSTALL_PACKAGES\}" -eq 1 \]\]; then\s+install_packages',
+        text,
+    )

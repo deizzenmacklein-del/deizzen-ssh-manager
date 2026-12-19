@@ -119,3 +119,25 @@ def test_install_verifies_the_udp_socket_not_the_tcp_table(
     manager = udpgw.UdpgwManager(config, Runner(), Path(tmp_path / "systemd"))
     assert "127.0.0.1:7300" in manager.install()
     assert "deizzen.udpgw --bind 127.0.0.1 --port 7300" in manager.unit_path.read_text()
+
+
+def test_unit_allows_the_unix_socket_python_asyncio_needs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deizzen import netcheck
+    from deizzen.config import Config
+    from deizzen.paths import Paths
+    from deizzen.run import Command, CommandResult
+
+    class Runner:
+        def run(self, command: Command) -> CommandResult:
+            return CommandResult(command=command, returncode=0)
+
+    monkeypatch.setattr(netcheck, "udp_listening_ports", lambda: {7300: "udp"})
+    config = Config(paths=Paths(config_file=tmp_path / "deizzen.yaml", state_dir=tmp_path))
+    manager = udpgw.UdpgwManager(config, Runner(), Path(tmp_path / "systemd"))
+    manager.install()
+    text = manager.unit_path.read_text(encoding="utf-8")
+    # SelectorEventLoop creates an AF_UNIX self-pipe at startup; without it the
+    # unit exits immediately and the UDP port never opens.
+    assert "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX" in text

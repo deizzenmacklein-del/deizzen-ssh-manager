@@ -473,3 +473,19 @@ def test_setup_does_not_select_port_80_when_it_is_occupied(
     assert "ssh_ws_port: 80\n" not in written
     assert "ssh_ws_port: 2082" in written
     assert "port 80 is already in use by openlitespeed; using 2082" in report.render()
+
+
+def test_a_failed_xray_install_does_not_skip_tls_during_a_full_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = make_context(tmp_path, monkeypatch)
+    calls: list[str] = []
+    fake_commands(monkeypatch, calls)
+
+    def fail(*args: object, **kwargs: object) -> str:
+        calls.append("xray.install")
+        raise ValidationError("geoip:private is unavailable")
+
+    monkeypatch.setattr(commands, "provision_xray_download", fail)
+    bootstrap.run_setup(context, bootstrap.SetupOptions(xray=True, full=True))
+    assert calls[:2] == ["xray.install", "tls.configure"]

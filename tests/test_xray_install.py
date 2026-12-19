@@ -542,3 +542,94 @@ def test_reinstalling_the_same_binary_is_a_noop(config: Config, tmp_path: Path) 
     assert not any("restart" in warning for warning in second.warnings)
     assert first.changed
     assert second.changed == ()
+
+
+def test_install_repairs_a_stale_geoip_rule_in_an_existing_config(
+    config: Config, tmp_path: Path
+) -> None:
+    """A failed 0.8.0 install left a config Xray 26.x cannot validate."""
+    configured = make_config(tmp_path, config)
+    configured.xray_config.parent.mkdir(parents=True)
+    configured.xray_config.write_text(
+        json.dumps(
+            {
+                "inbounds": [],
+                "outbounds": [
+                    {"protocol": "freedom", "tag": "direct"},
+                    {"protocol": "blackhole", "tag": "blocked"},
+                ],
+                "routing": {
+                    "rules": [
+                        {
+                            "type": "field",
+                            "ip": ["geoip:private"],
+                            "outboundTag": "blocked",
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    runner = InstallRunner()
+    archive, digest = make_archive(tmp_path)
+    xray_install.provision_xray(
+        configured,
+        runner,
+        archive=archive,
+        sha256=digest,
+        install_unit=False,
+    )
+    document = json.loads(configured.xray_config.read_text(encoding="utf-8"))
+    blocked = next(
+        rule for rule in document["routing"]["rules"] if rule.get("outboundTag") == "blocked"
+    )
+    assert "geoip:private" not in blocked["ip"]
+    assert "127.0.0.0/8" in blocked["ip"]
+    assert "10.0.0.0/8" in blocked["ip"]
+
+
+def test_dry_run_does_not_repair_the_live_config(config: Config, tmp_path: Path) -> None:
+    """A dry run may validate a repaired candidate but must not write it."""
+    configured = make_config(tmp_path, config)
+    archive, digest = make_archive(tmp_path)
+    configured.xray_binary.parent.mkdir(parents=True)
+    configured.xray_binary.write_bytes(b"#!/bin/sh\nexit 0\n")
+    configured.xray_binary.chmod(0o755)
+    configured.xray_config.parent.mkdir(parents=True)
+    configured.xray_config.write_text(
+        json.dumps(
+            {
+                "inbounds": [],
+                "outbounds": [
+                    {"protocol": "freedom", "tag": "direct"},
+                    {"protocol": "blackhole", "tag": "blocked"},
+                ],
+                "routing": {
+                    "rules": [
+                        {
+                            "type": "field",
+                            "ip": ["geoip:private"],
+                            "outboundTag": "blocked",
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    original = configured.xray_config.read_bytes()
+    runner = InstallRunner()
+    result = xray_install.provision_xray(
+        configured,
+        runner,
+        archive=archive,
+        sha256=digest,
+        install_unit=False,
+        dry_run=True,
+    )
+    assert result.dry_run
+    assert configured.xray_config.read_bytes() == original
+    assert not configured.xray_config.with_name(
+        configured.xray_config.name + ".deizzen-backup"
+    ).exists()

@@ -56,6 +56,23 @@ PROXY_PROTOCOLS: tuple[Protocol, ...] = (Protocol.TROJAN, Protocol.VLESS, Protoc
 _EMAIL_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,96}$")
 _SECRET_FILE_SUFFIX = ".json"
 
+#: Destination ranges a proxy user must never reach. These are spelled out as
+#: CIDRs instead of ``geoip:private`` because current Xray releases do not ship
+#: ``geoip.dat``; a geodata rule makes the whole configuration fail validation
+#: on a fresh install. The list covers loopback, link-local/metadata, RFC1918,
+#: carrier-grade NAT and IPv6 unique-local/link-local addresses.
+_BLOCKED_NETWORKS = (
+    "127.0.0.0/8",
+    "::1/128",
+    "169.254.0.0/16",
+    "fe80::/10",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "fc00::/7",
+)
+
 
 # --------------------------------------------------------------------------- #
 # Credentials and their protected store
@@ -1023,22 +1040,33 @@ class XrayEngine:
         # exception is deliberate and narrow: SSH clients forward their UDP
         # traffic to 127.0.0.1:7300 inside their own session, not through Xray,
         # so the rule only documents the one loopback port that is expected.
+        blocked_rules = [
+            rule
+            for rule in rules
+            if isinstance(rule, dict) and rule.get("outboundTag") == "blocked"
+        ]
+        # An install interrupted before this change may already carry the old
+        # ``geoip:private`` rule. Replace it in place so a re-run of setup
+        # repairs the file instead of failing validation forever.
+        for rule in blocked_rules:
+            networks = rule.get("ip")
+            if isinstance(networks, list) and "geoip:private" in networks:
+                index = networks.index("geoip:private")
+                replacement = [net for net in _BLOCKED_NETWORKS if net not in networks]
+                networks[index : index + 1] = replacement
+        # A custom blocked rule is not a substitute for the private/metadata
+        # block. Add the managed rule unless some blocked rule already covers
+        # every range, which also avoids duplicates after the repair above.
         if not any(
-            isinstance(rule, dict) and rule.get("outboundTag") == "blocked" for rule in rules
+            isinstance(rule.get("ip"), list)
+            and all(network in rule["ip"] for network in _BLOCKED_NETWORKS)
+            for rule in blocked_rules
         ):
             rules.insert(
                 0,
                 {
                     "type": "field",
-                    "ip": [
-                        "geoip:private",
-                        "127.0.0.0/8",
-                        "::1/128",
-                        "169.254.0.0/16",
-                        "10.0.0.0/8",
-                        "172.16.0.0/12",
-                        "192.168.0.0/16",
-                    ],
+                    "ip": list(_BLOCKED_NETWORKS),
                     "outboundTag": "blocked",
                 },
             )

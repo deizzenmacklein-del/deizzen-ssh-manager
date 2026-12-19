@@ -554,16 +554,25 @@ def _prepare_permissions(
         )
 
 
-def _validate_config(config: Config, runner: CommandRunner) -> None:
+def _validate_config(config: Config, runner: CommandRunner, *, dry_run: bool = False) -> None:
     engine = XrayEngine(config, runner)
     if not config.xray_config.is_file():
         transaction = engine.stage_api()
-        engine.commit(transaction)
+        if not dry_run:
+            engine.commit(transaction)
         return
     try:
         text = config.xray_config.read_text(encoding="utf-8")
     except OSError as exc:
         raise BackendError(f"cannot read {config.xray_config}: {exc}") from exc
+    if "geoip:private" in text:
+        # Xray 26.x no longer bundles geoip.dat, so the rule an earlier DEIZZEN
+        # release wrote makes the entire configuration invalid. Validate the
+        # repaired candidate in a transaction; only a real run commits it.
+        transaction = engine.stage_api()
+        if not dry_run:
+            engine.commit(transaction)
+        return
     engine.validate_text(text)
 
 
@@ -634,7 +643,7 @@ def provision_xray(
     # Do not replace a working binary when the configuration it serves is
     # already invalid; that would turn one failure into two.
     if config.xray_config.is_file() and config.xray_binary.is_file():
-        _validate_config(config, runner)
+        _validate_config(config, runner, dry_run=dry_run)
     if dry_run:
         return XrayInstallResult(
             target,
